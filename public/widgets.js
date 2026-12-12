@@ -264,6 +264,13 @@ if(hexb.length&&!calm)setInterval(()=>{const i=hexb[Math.floor(Math.random()*hex
 document.addEventListener('pointermove',e=>{const m=e.target.closest&&e.target.closest('.mod');if(!m)return;const r=m.getBoundingClientRect();
   m.style.setProperty('--mx',(e.clientX-r.left)+'px');m.style.setProperty('--my',(e.clientY-r.top)+'px')},{passive:true});
 
+// light and dark mode switch
+const tg=$('#theme'),root=document.documentElement;
+const setLabel=()=>{if(tg)tg.setAttribute('aria-label',root.dataset.theme==='light'?'Switch to dark mode':'Switch to light mode')};
+setLabel();
+if(tg)tg.addEventListener('click',()=>{const t=root.dataset.theme==='light'?'dark':'light';root.dataset.theme=t;
+  try{localStorage.setItem('sh-theme',t)}catch(e){}
+  const m=$('meta[name=theme-color]');if(m)m.content=t==='light'?'#f6f4ef':'#05060a';setLabel()});
 $$('.pipe').forEach(pipe);$$('.stepper').forEach(stepper);$$('.mmap').forEach(memmap);$$('.quiz').forEach(quiz);
 
 document.addEventListener('click',e=>{
