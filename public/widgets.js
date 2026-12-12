@@ -219,10 +219,13 @@ function draw(){
   const pts=(mods,x0,x1,y)=>mods.map((m,i)=>[m[0],m[1],x0+(x1-x0)*i/(mods.length-1),y]);
   const lines=[[`M${pad} ${yT}H${xs}`,'l-f'],[`M${xs} ${yT}L${xb} ${yK}H${xe}`,'l-k'],[`M${xs} ${yT}H${xe}`,'l-p'],[`M${xs} ${yT}L${xb} ${yC}H${xe}`,'l-c']];
   const sets=[pts(tracks[0].mods,pad,xs-18,yT),pts(tracks[1].mods,xb+12,xe,yC),pts(tracks[2].mods,xb+12,xe,yT),pts(tracks[3].mods,xb+12,xe,yK)];
-  const labels=[[pad,yT+32,'Foundations','f'],[xb+12,yC-18,'C','c'],[xb+12,yT-18,'C++',''],[xb+12,yK+32,sm?'Core':'Core: how it works underneath','']];
+  const labels=[[pad,yT+32,'Foundations','f'],[xb+12,yC-18,'C','c'],[xb+12,yT-18,'C++','p'],[xb+12,yK+32,sm?'Core':'Core: how it works underneath','k']];
   svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.style.height=H+'px';
-  svg.innerHTML=lines.map(([d,c])=>`<path class="${c}" d="${d}"/>`).join('')+`<circle class="hub" cx="${xs}" cy="${yT}" r="9"/>`+
-    sets.flat().map(([id,t,x,y])=>`<circle class="dot${done.has(id)?' on':''}" cx="${x.toFixed(1)}" cy="${y}" r="${r}" data-m="${id}"><title>${esc(t)}</title></circle>`).join('')+
+  svg.innerHTML=`<defs><filter id="glow" x="-10%" y="-60%" width="120%" height="220%"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>`+
+    lines.map(([d,c])=>`<path class="${c}" d="${d}" filter="url(#glow)"/>`).join('')+
+    lines.map(([d,c])=>`<path class="flow ${c}" d="${d}"/>`).join('')+
+    `<circle class="hub" cx="${xs}" cy="${yT}" r="9" filter="url(#glow)"/>`+
+    sets.flatMap((s,i)=>s.map(p=>[...p,'fcpk'[i]])).map(([id,t,x,y,tr])=>`<circle class="dot t-${tr}${done.has(id)?' on':''}" cx="${x.toFixed(1)}" cy="${y}" r="${r}" data-m="${id}"><title>${esc(t)}</title></circle>`).join('')+
     labels.map(([x,y,t,c])=>`<text class="rl ${c}" x="${x}" y="${y}">${esc(t)}</text>`).join('');
 }
 if(svg){const ro=new ResizeObserver(draw);ro.observe(svg)}
@@ -234,6 +237,32 @@ function sync(){
   const tot=$('#tot');if(tot)tot.textContent=`${done.size} of ${tot.dataset.total} modules done`;
   draw();
 }
+
+// hero: typed terminal, flickering hex dump and card spotlight
+const calm=!window.matchMedia||matchMedia('(prefers-reduced-motion: reduce)').matches;
+const term=$('#term');
+if(term&&!calm){
+  const lines=$$('p',term).map(p=>[p.className,p.innerHTML,p.textContent]);
+  term.style.minHeight=term.offsetHeight+'px';
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const caret=document.createElement('span');caret.className='caret';
+  (async()=>{for(;;){
+    term.textContent='';
+    for(const [cls,html,text] of lines){
+      const p=document.createElement('p');p.className=cls;term.append(p);
+      if(cls==='cmd'){p.append(caret);await wait(420);
+        for(const ch of text){caret.before(ch);await wait(32+Math.random()*55)}
+        await wait(260);caret.remove()}
+      else{await wait(110);p.innerHTML=html}
+    }
+    const last=document.createElement('p');last.className='cmd';last.append(caret);term.append(last);
+    await wait(7000);
+  }})();
+}
+const hexb=$$('#hex .hb i');
+if(hexb.length&&!calm)setInterval(()=>{const i=hexb[Math.floor(Math.random()*hexb.length)];i.classList.add('flash');setTimeout(()=>i.classList.remove('flash'),700)},260);
+document.addEventListener('pointermove',e=>{const m=e.target.closest&&e.target.closest('.mod');if(!m)return;const r=m.getBoundingClientRect();
+  m.style.setProperty('--mx',(e.clientX-r.left)+'px');m.style.setProperty('--my',(e.clientY-r.top)+'px')},{passive:true});
 
 $$('.pipe').forEach(pipe);$$('.stepper').forEach(stepper);$$('.mmap').forEach(memmap);$$('.quiz').forEach(quiz);
 

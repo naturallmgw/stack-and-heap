@@ -1,6 +1,6 @@
 ---
 import Base from '../layouts/Base.astro';
-import { T, LEVELS } from '../data/curriculum.js';
+import { T, LEVELS, ALL } from '../data/curriculum.js';
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 const steps = [
   ['Read', 'A short explanation that says why, not just how.'],
@@ -9,26 +9,69 @@ const steps = [
   ['Practise', 'Exercises with hints and full solutions.'],
   ['Build', 'One project per module that uses everything so far.'],
 ];
+const tags = { f: 'BASICS', c: 'C', p: 'C++', k: 'CORE' };
+
+// A small hex dump for the hero, made at build time.
+const bytes = [...'int main(void) { puts("Stack & Heap"); return 0; }  '].map((ch) => ch.charCodeAt(0));
+const rows = [];
+for (let i = 0; i < bytes.length; i += 8) {
+  const chunk = bytes.slice(i, i + 8);
+  rows.push({
+    addr: '0x7ffd9a3c' + (0x1e40 + i).toString(16).padStart(4, '0'),
+    hex: chunk.map((b) => b.toString(16).padStart(2, '0')),
+    asc: chunk.map((b) => String.fromCharCode(b)).join(''),
+  });
+}
 ---
 <Base title="Stack & Heap: learn C and C++">
-  <div class="wrap hero">
-    <h1>Learn C and C++, from your first program down to the machine</h1>
-    <p class="lede">Everyone starts on the shared Foundations line. It splits into a C line and a C++ line, and the Core line runs underneath both to show how compiling, memory and objects really work.</p>
-    <div class="btns">
-      <a class="btn pri" href={`${base}lessons/c-hello/`}>Start with lesson 1</a>
-      <a class="btn" href={`${base}lessons/cpp-refs/`}>Know C already? Try a C++ lesson</a>
+  <section class="hero"><div class="wrap hero-g">
+    <div class="hero-l">
+      <p class="eyebrow"><span>//</span> C and C++, from <b>hello.c</b> to the bare metal</p>
+      <h1>Learn C and C++, from your first program <em>down to the machine</em></h1>
+      <p class="lede">Everyone starts on the shared Foundations line. It splits into a C line and a C++ line, and the Core line runs underneath both to show how compiling, memory and objects really work.</p>
+      <div class="btns">
+        <a class="btn pri" href={`${base}lessons/c-hello/`}>Start with lesson 1 <span aria-hidden="true">→</span></a>
+        <a class="btn" href={`${base}lessons/cpp-refs/`}>Know C already? Try a C++ lesson</a>
+      </div>
+      <dl class="stats">
+        <div><dt>Modules</dt><dd>{ALL.length}</dd></div>
+        <div><dt>Tracks</dt><dd>4</dd></div>
+        <div><dt>Up to</dt><dd>C23 · C++23</dd></div>
+      </dl>
     </div>
-    <svg id="route" role="img" aria-label="Course map: the Foundations line splits into the C, C++ and Core lines"></svg>
-    <p class="hint">Each stop is a module. Tap one to jump to it; finished modules turn green.</p>
-  </div>
+    <div class="hero-r" aria-hidden="true">
+      <div class="term">
+        <div class="chrome"><i></i><i></i><i></i><span>~/stack-and-heap</span></div>
+        <div class="term-b" id="term">
+          <p class="cmd">gcc -Wall hello.c -o hello</p>
+          <p class="cmd">./hello</p>
+          <p class="out">Hello, world!</p>
+          <p class="cmd">./where_do_i_live</p>
+          <p class="out"><b class="k-t">text </b> 0x55d0c3a01149</p>
+          <p class="out"><b class="k-h">heap </b> 0x55d0c4f2b2a0</p>
+          <p class="out"><b class="k-s">stack</b> 0x7ffd9a3c1e5c</p>
+        </div>
+      </div>
+      <div class="hex" id="hex">
+        {rows.map((r) => (
+          <p><span class="ha">{r.addr}</span> <span class="hb">{r.hex.map((h) => <i>{h}</i>)}</span> <span class="hs">{r.asc}</span></p>
+        ))}
+      </div>
+    </div>
+  </div></section>
 
-  <div class="how"><div class="wrap">
-    <h2>How every lesson works</h2>
-    <ol>{steps.map(([b, t]) => <li><b>{b}</b>{t}</li>)}</ol>
-  </div></div>
+  <section class="wrap mapbox">
+    <div class="mb-head"><p class="eyebrow"><span>//</span> route map</p><p class="hint">Each stop is a module. Tap one to jump to it; finished stops turn green.</p></div>
+    <svg id="route" role="img" aria-label="Course map: the Foundations line splits into the C, C++ and Core lines"></svg>
+  </section>
+
+  <section class="how"><div class="wrap">
+    <p class="eyebrow"><span>//</span> how every lesson works</p>
+    <ol>{steps.map(([b, t], i) => <li><span class="hn">0{i + 1}</span><b>{b}</b>{t}</li>)}</ol>
+  </div></section>
 
   {T.map((t) => (
-    <section class={`track ${t.cls}`} id={`track-${t.id}`}><div class="wrap">
+    <section class={`track ${t.cls}`} id={`track-${t.id}`} data-tag={tags[t.id]}><div class="wrap">
       <div class="thead">
         <h2>{t.name}</h2>
         <p>{t.blurb}</p>
@@ -36,18 +79,19 @@ const steps = [
       </div>
       <div class="mods">
         {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
-          <article class="mod" id={`m-${id}`}>
-            <div class="num">{id.slice(1)}</div>
-            <div>
-              <p class="lv">{LEVELS[lv]}{lesson && <> · <b>lesson ready</b></>}</p>
-              <h3>{title}</h3>
-              <p class="tops">{topics}</p>
-              <p class="pj"><b>Build:</b> {build}</p>
-              {after && <p class="af">Take after {after}</p>}
-              <div class="act">
-                <button class="done" type="button" data-m={id} aria-pressed="false">Mark done</button>
-                {lesson && <a class="go" href={`${base}lessons/${lesson}/`}>Open lesson</a>}
-              </div>
+          <article class={`mod${lesson ? ' ready' : ''}`} id={`m-${id}`}>
+            <div class="mtop">
+              <div class="num"><small>{t.id}</small>{id.slice(1).padStart(2, '0')}</div>
+              <p class="lv">{LEVELS[lv]}</p>
+              {lesson && <span class="chip">lesson ready</span>}
+            </div>
+            <h3>{title}</h3>
+            <p class="tops">{topics}</p>
+            <p class="pj"><b>Build</b> {build}</p>
+            {after && <p class="af">Take after {after}</p>}
+            <div class="act">
+              <button class="done" type="button" data-m={id} aria-pressed="false">Mark done</button>
+              {lesson && <a class="go" href={`${base}lessons/${lesson}/`}>Open lesson →</a>}
             </div>
           </article>
         ))}

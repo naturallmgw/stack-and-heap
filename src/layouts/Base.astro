@@ -4,25 +4,27 @@ const { title, description = 'Learn C and C++ from your first program down to ho
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 ---
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#05060a">
 <title>{title}</title>
 <meta name="description" content={description}>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500..900&family=Space+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400;600;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href={`${base}styles.css`}>
 </head>
 <body>
+<div class="aura" aria-hidden="true"><i></i><i></i><i></i></div>
 <header class="top"><div class="wrap">
-  <a class="brand" href={base}>Stack &amp; Heap</a>
+  <a class="brand" href={base}><span class="mark" aria-hidden="true">&gt;_</span>Stack <em>&amp;</em> Heap</a>
   <nav aria-label="Tracks">
-    <a href={`${base}#track-f`}>Foundations</a>
-    <a href={`${base}#track-c`}>C</a>
-    <a href={`${base}#track-p`}>C++</a>
-    <a href={`${base}#track-k`}>Core</a>
+    <a class="n-f" href={`${base}#track-f`}>Foundations</a>
+    <a class="n-c" href={`${base}#track-c`}>C</a>
+    <a class="n-p" href={`${base}#track-p`}>C++</a>
+    <a class="n-k" href={`${base}#track-k`}>Core</a>
   </nav>
   <span id="tot" data-total={ALL.length}></span>
 </div></header>
@@ -30,9 +32,10 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 <main><slot /></main>
 
 <footer class="site"><div class="wrap">
-  <p><b>Stack &amp; Heap</b> (working title)</p>
+  <p class="fbrand">Stack <em>&amp;</em> Heap <span>(working title)</span></p>
   <p>{ALL.filter((m) => m[5]).length} of the {ALL.length} lessons are written so far. The course map shows what each of the others will cover and what you'll build.</p>
   <p>Your progress is saved in this browser only.</p>
+  <p class="eof" aria-hidden="true">return 0;</p>
 </div></footer>
 <script is:inline src={`${base}widgets.js`}></script>
 </body>

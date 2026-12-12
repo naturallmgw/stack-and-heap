@@ -10,9 +10,9 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
     <div class="lhead"><div class="wrap">
       <a class="back" href={`${base}#track-${f.track}`}>← Course map</a>
       <div class="lh">
-        <div class="bignum">{f.num}</div>
+        <div class="bignum">{String(f.num).padStart(2, '0')}</div>
         <div>
-          <p class="lv">{f.meta}</p>
+          <p class="meta">{f.meta.split(' · ').map((m) => <span>{m}</span>)}</p>
           <h1>{f.title}</h1>
           <p class="lede">{f.lede}</p>
         </div>
@@ -22,7 +22,7 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
       <slot />
       <div class="lfoot">
         <button class="done" type="button" data-m={f.module} aria-pressed="false">Mark done</button>
-        {f.next && <a class="btn pri" href={`${base}${f.next.href}`}>{f.next.label}</a>}
+        {f.next && <a class="btn pri" href={`${base}${f.next.href}`}>{f.next.label} <span aria-hidden="true">→</span></a>}
       </div>
     </div>
   </article>
