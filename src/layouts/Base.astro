@@ -2,6 +2,7 @@
 import { ALL } from '../data/curriculum.js';
 const { title, description = 'Learn C and C++ from your first program down to how the languages work underneath.' } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const ver = Date.now().toString(36);
 ---
 <!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -14,7 +15,7 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500..900&family=Space+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400;600;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href={`${base}styles.css`}>
+<link rel="stylesheet" href={`${base}styles.css?v=${ver}`}>
 </head>
 <body>
 <div class="aura" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -37,6 +38,6 @@ const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
   <p>Your progress is saved in this browser only.</p>
   <p class="eof" aria-hidden="true">return 0;</p>
 </div></footer>
-<script is:inline src={`${base}widgets.js`}></script>
+<script is:inline src={`${base}widgets.js?v=${ver}`}></script>
 </body>
 </html>
