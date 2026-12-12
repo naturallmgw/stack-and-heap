@@ -1,0 +1,130 @@
+---
+layout: ../../layouts/Lesson.astro
+title: References vs pointers
+track: p
+num: 1
+module: p1
+meta: C++ · Intermediate · about 30 minutes · after Foundations 7
+lede: A pointer is a variable that holds an address. A reference is a second name for an object that already exists. Almost every difference follows from that.
+---
+
+## Step through it
+
+Press Next line and watch memory on the right. Pay attention to the line near the end: it is the most common mistake people make with references.
+
+<div class="stepper" data-s="refs"></div>
+
+## Side by side
+
+| | Pointer `int* p` | Reference `int& r` |
+|---|---|---|
+| Must be set when created | No, but leaving it unset is a bug waiting to happen | Yes, always |
+| Can be null | Yes, `nullptr` | No |
+| Can be re-pointed | Yes, `p = &other;` | No. `r = other;` copies the value |
+| Reaching the object | `*p`, `p->member` | `r`, `r.member` |
+| Arithmetic like `p + 1` | Yes | No |
+| `sizeof` gives | Size of the pointer, 8 on 64-bit | Size of the object |
+| Can go in a `std::vector` | Yes | No, use `std::reference_wrapper` |
+
+## Which one for function parameters
+
+```cpp
+#include <string>
+#include <vector>
+
+void print_all(const std::vector<std::string>& names); // read a big object, no copy
+void normalise(std::string& s);                         // change the caller's object
+void maybe_log(const char* message);                    // nullptr means "no message"
+void take_small(int n);                                 // small values: copying is fine
+```
+
+Here is the same swap written both ways. The reference version can't be handed a null pointer, and the call site reads like normal code.
+
+```cpp
+void swap_ptr(int* a, int* b) { int t = *a; *a = *b; *b = t; }
+void swap_ref(int& a, int& b) { int t = a;  a = b;  b = t; }
+
+// calling them:
+swap_ptr(&x, &y);
+swap_ref(x, y);
+```
+
+## The dangling reference trap
+
+```cpp
+const std::string& bad() {
+    std::string s = "temp";
+    return s;        // s is destroyed here, so the caller gets a reference to nothing
+}
+
+std::string good() {
+    std::string s = "temp";
+    return s;        // returned by value; the compiler moves or elides the copy
+}
+```
+
+Never return a reference or pointer to a local variable. Compile with `-Wall` and the compiler will usually catch this one for you.
+
+## Under the hood
+
+Compilers usually implement a reference as a hidden pointer, so `swap_ptr` and `swap_ref` compile to the same machine code. The difference is in the rules the compiler enforces, not in speed. You'll see this for yourself in Core 7, Reading assembly.
+
+## Check yourself
+
+<div class="quiz" data-q="refs"></div>
+
+## Exercises
+
+### 1. Predict the output
+
+```cpp
+int a = 1, b = 2;
+int& r = a;
+r = b;
+b = 3;
+std::cout << a << b << r;
+```
+
+<details>
+<summary>Show the answer</summary>
+
+It prints `232`. `r = b` copies 2 into `a`; changing `b` afterwards doesn't touch `a`, and `r` is still `a`.
+
+</details>
+
+### 2. Write clamp
+
+Write `void clamp(int& v, int lo, int hi)` that forces `v` into the range lo to hi.
+
+<details>
+<summary>Show a solution</summary>
+
+```cpp
+void clamp(int& v, int lo, int hi) {
+    if (v < lo) v = lo;
+    else if (v > hi) v = hi;
+}
+```
+
+</details>
+
+### 3. Make it safer
+
+Rewrite `void find_max(const int* data, int n, int* out)` so it uses a reference for `out` and `std::span` for the data. What can no longer go wrong?
+
+<details>
+<summary>Show a solution</summary>
+
+```cpp
+#include <span>
+
+void find_max(std::span<const int> data, int& out) {
+    out = data[0];
+    for (int x : data)
+        if (x > out) out = x;
+}
+```
+
+The caller can't pass a null `out`, and the length can't get out of step with the data. An empty span still needs a check before `data[0]`.
+
+</details>

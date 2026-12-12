@@ -1,0 +1,57 @@
+---
+import Base from '../layouts/Base.astro';
+import { T, LEVELS } from '../data/curriculum.js';
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const steps = [
+  ['Read', 'A short explanation that says why, not just how.'],
+  ['Step through it', 'Watch the code run line by line, with memory drawn beside it.'],
+  ['Check yourself', 'A quick quiz that explains every answer.'],
+  ['Practise', 'Exercises with hints and full solutions.'],
+  ['Build', 'One project per module that uses everything so far.'],
+];
+---
+<Base title="Stack & Heap: learn C and C++">
+  <div class="wrap hero">
+    <h1>Learn C and C++, from your first program down to the machine</h1>
+    <p class="lede">Everyone starts on the shared Foundations line. It splits into a C line and a C++ line, and the Core line runs underneath both to show how compiling, memory and objects really work.</p>
+    <div class="btns">
+      <a class="btn pri" href={`${base}lessons/c-hello/`}>Start with lesson 1</a>
+      <a class="btn" href={`${base}lessons/cpp-refs/`}>Know C already? Try a C++ lesson</a>
+    </div>
+    <svg id="route" role="img" aria-label="Course map: the Foundations line splits into the C, C++ and Core lines"></svg>
+    <p class="hint">Each stop is a module. Tap one to jump to it; finished modules turn green.</p>
+  </div>
+
+  <div class="how"><div class="wrap">
+    <h2>How every lesson works</h2>
+    <ol>{steps.map(([b, t]) => <li><b>{b}</b>{t}</li>)}</ol>
+  </div></div>
+
+  {T.map((t) => (
+    <section class={`track ${t.cls}`} id={`track-${t.id}`}><div class="wrap">
+      <div class="thead">
+        <h2>{t.name}</h2>
+        <p>{t.blurb}</p>
+        <div class="prog"><div class="bar"><i></i></div><span class="cnt"></span></div>
+      </div>
+      <div class="mods">
+        {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
+          <article class="mod" id={`m-${id}`}>
+            <div class="num">{id.slice(1)}</div>
+            <div>
+              <p class="lv">{LEVELS[lv]}{lesson && <> · <b>lesson ready</b></>}</p>
+              <h3>{title}</h3>
+              <p class="tops">{topics}</p>
+              <p class="pj"><b>Build:</b> {build}</p>
+              {after && <p class="af">Take after {after}</p>}
+              <div class="act">
+                <button class="done" type="button" data-m={id} aria-pressed="false">Mark done</button>
+                {lesson && <a class="go" href={`${base}lessons/${lesson}/`}>Open lesson</a>}
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    </div></section>
+  ))}
+</Base>

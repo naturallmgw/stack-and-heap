@@ -1,0 +1,39 @@
+---
+import { ALL } from '../data/curriculum.js';
+const { title, description = 'Learn C and C++ from your first program down to how the languages work underneath.' } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<meta name="description" content={description}>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href={`${base}styles.css`}>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href={base}>Stack &amp; Heap</a>
+  <nav aria-label="Tracks">
+    <a href={`${base}#track-f`}>Foundations</a>
+    <a href={`${base}#track-c`}>C</a>
+    <a href={`${base}#track-p`}>C++</a>
+    <a href={`${base}#track-k`}>Core</a>
+  </nav>
+  <span id="tot" data-total={ALL.length}></span>
+</div></header>
+
+<main><slot /></main>
+
+<footer class="site"><div class="wrap">
+  <p><b>Stack &amp; Heap</b> (working title)</p>
+  <p>{ALL.filter((m) => m[5]).length} of the {ALL.length} lessons are written so far. The course map shows what each of the others will cover and what you'll build.</p>
+  <p>Your progress is saved in this browser only.</p>
+</div></footer>
+<script is:inline src={`${base}widgets.js`}></script>
+</body>
+</html>

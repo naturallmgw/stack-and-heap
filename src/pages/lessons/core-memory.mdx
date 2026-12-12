@@ -1,0 +1,112 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Stack vs heap: where your variables live"
+track: k
+num: 3
+module: k3
+meta: Core · Internals · about 35 minutes · after Foundations 7
+lede: Every variable in a C or C++ program lives in one of a few regions of memory. Knowing which one tells you how long it lives, who cleans it up and what can go wrong.
+next:
+  href: lessons/cpp-refs/
+  label: "Next: references vs pointers"
+---
+
+## The map of a running program
+
+This is a typical layout on Linux. Pick a region to see what lives there.
+
+<div class="mmap"></div>
+
+## Step through it
+
+Watch frames appear on the stack when a function is called and vanish when it returns, while the heap block stays until it is freed.
+
+<div class="stepper" data-s="mem"></div>
+
+## Stack and heap compared
+
+| | Stack | Heap |
+|---|---|---|
+| Who frees it | Happens by itself when the function returns | You: `free` or `delete`, or RAII in C++ |
+| Lives until | The function returns | It is freed |
+| Size | Small and fixed per thread, often 8 MB on Linux and 1 MB on Windows | As much as RAM and address space allow |
+| Cost to get | Almost free: one register moves | Slower: the allocator has to find a block |
+| When it runs out | Stack overflow crash | `malloc` returns `NULL`; `new` throws `std::bad_alloc` |
+| Typical bug | Returning a pointer to a local | Leaks, double free, use after free |
+
+## In C++, most heap use is hidden
+
+```cpp
+#include <vector>
+
+void f() {
+    std::vector<int> v(1000); // v itself (three pointers) is on the stack;
+                              // the 1000 ints are on the heap
+}                             // v's destructor frees the heap block here
+```
+
+This pattern, where a stack object owns heap memory and frees it in its destructor, is called RAII. It's the main way C++ avoids the leaks you saw in C, and it gets its own module in C++ 3.
+
+## Check yourself
+
+<div class="quiz" data-q="mem"></div>
+
+## Exercises
+
+### 1. See the regions for yourself
+
+Run this a few times and compare the addresses.
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+int global = 1;
+
+int main(void) {
+    int local = 2;
+    int *heap = malloc(sizeof *heap);
+    printf("text   %p\n", (void *)main);
+    printf("data   %p\n", (void *)&global);
+    printf("heap   %p\n", (void *)heap);
+    printf("stack  %p\n", (void *)&local);
+    free(heap);
+    return 0;
+}
+```
+
+<details>
+<summary>Show what to look for</summary>
+
+On Linux you'll usually see text lowest, then data, then heap, with the stack far above. The numbers change every run because of address space layout randomisation (ASLR), a security feature. The cast of `main` to `void *` works on Linux, macOS and Windows but isn't guaranteed by the C standard.
+
+</details>
+
+### 2. Find the bug
+
+Find the bug and fix it two ways.
+
+```c
+int *make_array(void) {
+    int arr[4] = {1, 2, 3, 4};
+    return arr;
+}
+```
+
+<details>
+<summary>Show the answer</summary>
+
+`arr` lives in `make_array`'s stack frame, which is gone once it returns. Either allocate with `malloc` and have the caller `free` it, or have the caller pass in a buffer to fill.
+
+</details>
+
+### 3. Overflow the stack on purpose
+
+Write a recursive function with no base case, run it, and see what happens. Then check your stack limit with `ulimit -s`.
+
+<details>
+<summary>Show the answer</summary>
+
+Each call adds a frame until the stack runs out and the program crashes with a segmentation fault. `ulimit -s` prints the limit in kilobytes, typically 8192. With optimisation on, a compiler may turn some recursion into a loop, so try it with `-O0`.
+
+</details>

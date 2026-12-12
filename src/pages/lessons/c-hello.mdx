@@ -1,0 +1,114 @@
+---
+layout: ../../layouts/Lesson.astro
+title: Hello, World, and what happens when you build it
+track: f
+num: 1
+module: f1
+meta: Foundations · Beginner · in C · about 25 minutes
+lede: You'll write your first C program, build and run it, then take the build apart into its steps so none of it is magic.
+next:
+  href: lessons/core-memory/
+  label: "Next: where your variables live"
+---
+
+## The program
+
+Save this as `hello.c`:
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    printf("Hello, World!\n");
+    return 0;
+}
+```
+
+- `#include <stdio.h>` pastes in the standard input/output header, which tells the compiler that `printf` exists and what it takes.
+- `int main(void)` is where every C program starts. It hands an `int` back to the operating system, and `(void)` means it takes no arguments.
+- `printf("Hello, World!\n");` prints the text. `\n` is the newline character.
+- `return 0;` ends `main` and reports success to whoever started the program.
+
+## Build it and run it
+
+```console
+$ gcc -Wall -Wextra -std=c17 hello.c -o hello
+$ ./hello
+Hello, World!
+$ echo $?
+0
+```
+
+`-Wall -Wextra` turn on the warnings you want from day one, and `-std=c17` picks the language version. Clang takes the same flags. On Windows with Visual Studio, open a Developer Command Prompt and run `cl /W4 hello.c`, then `hello.exe`.
+
+## Watch the build, one step at a time
+
+That one `gcc` command really runs four tools in a row. Pick a step to see what goes in, what comes out and the command that stops right after it.
+
+<div class="pipe"></div>
+
+## Mistakes everyone makes
+
+- Writing `void main()`. Standard C requires `main` to return `int`.
+- Forgetting `\n`, so your shell prompt ends up glued to the output.
+- Ignoring warnings. In C, a warning is often a real bug that happens to compile.
+- Running `hello` instead of `./hello` on Linux and macOS. The shell doesn't look in the current folder unless you say so.
+
+## Check yourself
+
+<div class="quiz" data-q="hello"></div>
+
+## Exercises
+
+### 1. Count what the preprocessor made
+
+Run `gcc -E hello.c | wc -l` to count the lines the preprocessor produced from your 6-line file.
+
+<details>
+<summary>Show the answer</summary>
+
+Several hundred lines on Linux with glibc, and more with other C libraries. Nearly all of it is declarations from `stdio.h` and the headers it includes.
+
+</details>
+
+### 2. Take the include away
+
+Delete the `#include` line, build with `-Wall`, and read the message. Then put it back.
+
+<details>
+<summary>Show the answer</summary>
+
+Recent compilers stop with an error about an implicit declaration of `printf`; older ones only warn. Either way, the include is what tells the compiler that `printf` exists and what arguments it takes.
+
+</details>
+
+### 3. Change the exit status
+
+Change `return 0;` to `return 42;`, rebuild, run, and print `$?`.
+
+<details>
+<summary>Show the answer</summary>
+
+The shell prints `42`. Scripts use this exit status to tell whether a program succeeded.
+
+</details>
+
+### 4. Print two values
+
+Print a name and an age on two lines with a single `printf`, using `%s` and `%d`.
+
+<details>
+<summary>Show a solution</summary>
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    const char *name = "Ada";
+    int age = 20;
+    printf("%s\n%d\n", name, age);
+    return 0;
+}
+```
+
+</details>

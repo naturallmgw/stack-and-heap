@@ -1,0 +1,29 @@
+---
+// Layout for every lesson. Each lesson is an .mdx file in src/pages/lessons/
+// whose frontmatter sets: title, track (f, c, p or k), num, meta, lede, module, and optionally next.
+import Base from './Base.astro';
+const { frontmatter: f } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+---
+<Base title={`${f.title} · Stack & Heap`} description={f.lede}>
+  <article class={`lesson tr-${f.track}`}>
+    <div class="lhead"><div class="wrap">
+      <a class="back" href={`${base}#track-${f.track}`}>← Course map</a>
+      <div class="lh">
+        <div class="bignum">{f.num}</div>
+        <div>
+          <p class="lv">{f.meta}</p>
+          <h1>{f.title}</h1>
+          <p class="lede">{f.lede}</p>
+        </div>
+      </div>
+    </div></div>
+    <div class="wrap lbody">
+      <slot />
+      <div class="lfoot">
+        <button class="done" type="button" data-m={f.module} aria-pressed="false">Mark done</button>
+        {f.next && <a class="btn pri" href={`${base}${f.next.href}`}>{f.next.label}</a>}
+      </div>
+    </div>
+  </article>
+</Base>
