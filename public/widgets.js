@@ -221,7 +221,7 @@ function draw(){
   const sets=[pts(tracks[0].mods,pad,xs-18,yT),pts(tracks[1].mods,xb+12,xe,yC),pts(tracks[2].mods,xb+12,xe,yT),pts(tracks[3].mods,xb+12,xe,yK)];
   const labels=[[pad,yT+32,'Foundations','f'],[xb+12,yC-18,'C','c'],[xb+12,yT-18,'C++','p'],[xb+12,yK+32,sm?'Core':'Core: how it works underneath','k']];
   svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.style.height=H+'px';
-  svg.innerHTML=`<defs><filter id="glow" x="-10%" y="-60%" width="120%" height="220%"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>`+
+  svg.innerHTML=`<defs><filter id="glow" filterUnits="userSpaceOnUse" x="-20" y="-20" width="${W+40}" height="${H+40}"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>`+
     lines.map(([d,c])=>`<path class="${c}" d="${d}" filter="url(#glow)"/>`).join('')+
     lines.map(([d,c])=>`<path class="flow ${c}" d="${d}"/>`).join('')+
     `<circle class="hub" cx="${xs}" cy="${yT}" r="9" filter="url(#glow)"/>`+

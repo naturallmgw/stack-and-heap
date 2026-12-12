@@ -81,7 +81,7 @@ for (let i = 0; i < bytes.length; i += 8) {
         {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
           <article class={`mod${lesson ? ' ready' : ''}`} id={`m-${id}`}>
             <div class="mtop">
-              <div class="num"><small>{t.id}</small>{id.slice(1).padStart(2, '0')}</div>
+              <div class="num">{id.slice(1).padStart(2, '0')}</div>
               <p class="lv">{LEVELS[lv]}</p>
               {lesson && <span class="chip">lesson ready</span>}
             </div>
