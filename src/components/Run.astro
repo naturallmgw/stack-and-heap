@@ -11,8 +11,13 @@
 // lang: c (default, C17) or cpp (C++23). flags: extra compiler flags. stdin: text fed to the program.
 // tools/check.py compiles and runs every Run block and compares the output.
 const { title, lang = 'c', flags = '', stdin = '' } = Astro.props;
+// The badge names the language standard; a -std flag in flags overrides the default.
+const std = (flags.match(/-std=(?:c|gnu|c\+\+|gnu\+\+)(\w+)/) || [])[1];
+const names = { '89': 'C89', '90': 'C90', '99': 'C99', '11': 'C11', '17': 'C17', '2x': 'C23', '23': 'C23' };
+const cppNames = { '11': 'C++11', '14': 'C++14', '17': 'C++17', '20': 'C++20', '2b': 'C++23', '23': 'C++23', '2c': 'C++26', '26': 'C++26' };
+const badge = lang === 'cpp' ? (cppNames[std] || 'C++23') : (names[std] || 'C17');
 ---
 <div class="run" data-lang={lang} data-flags={flags} data-stdin={stdin}>
-  <div class="run-h"><span class="run-t">{title}</span><span class="run-l">{lang === 'cpp' ? 'C++23' : 'C17'}</span></div>
+  <div class="run-h"><span class="run-t">{title}</span><span class="run-l">{badge}</span></div>
   <slot />
 </div>
