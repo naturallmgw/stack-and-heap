@@ -1,0 +1,893 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Concurrency in C"
+track: c
+num: 11
+module: c11
+meta: C · Advanced · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Threads let one program do several things at once and use every core of the machine. They also share all their memory, which makes a new kind of bug possible: two threads touching the same data at the same moment. This lesson covers POSIX threads and C11 threads, mutexes, condition variables and atomics, and ends with a thread pool, the engine inside most servers."
+next:
+  href: lessons/modern-c/
+  label: "Next: modern C, C99 to C23"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Shared memory, shared trouble
+
+<Fig name="c11-race" wide caption="counter = counter + 1 is three steps for the CPU: load, add, store. When two threads interleave those steps, one increment overwrites the other. A mutex makes the three steps run as one, so the second thread waits its turn." />
+
+Three ideas carry this lesson:
+
+1. **Threads share everything except their stacks.** Globals, the heap and open files are visible to every thread in the process. That makes passing data between threads cheap, and makes every shared variable a possible race.
+2. **A data race is undefined behaviour.** If two threads access the same memory at the same time and at least one writes, without synchronisation, the C standard says nothing about what happens. It's not just a wrong count: the compiler may assume it never happens and optimise accordingly.
+3. **Synchronise, use atomics, or don't share.** Protect shared data with a mutex, use atomic operations for simple counters and flags, or give each thread its own data and combine the results at the end. The last option is the fastest and the easiest to get right.
+
+## <span class="sec-tag">The theory</span>Threads and how to coordinate them
+
+### Two APIs for the same thing
+
+**POSIX threads** (`pthread.h`) are available on Linux, macOS and the BSDs: `pthread_create` starts a thread running a function `void *f(void *arg)`, and `pthread_join` waits for it and collects its return value. **C11 threads** (`threads.h`) are the standard's own, smaller version: `thrd_create`, `thrd_join`, `mtx_t`, `cnd_t`. They map almost one to one. Pthreads have more features (read-write locks, barriers, thread attributes) and wider support; C11 threads are portable to any platform with a complete C11 library, including Windows with recent compilers. Compile with `-pthread` for either.
+
+### Mutexes
+
+A mutex (mutual exclusion lock) lets one thread at a time into a *critical section*. Lock it before touching the shared data and unlock it after. Rules that keep you out of trouble:
+
+- Every access to the shared data, reads included, happens with the lock held.
+- Keep critical sections short: no I/O or long computation while holding a lock.
+- When a thread needs two locks, every thread takes them in the same order. Two threads each holding one lock and waiting for the other is a **deadlock**, and they wait forever.
+
+### Condition variables
+
+A condition variable lets a thread sleep until something changes: "wait until the queue isn't empty". It's always used with a mutex and a condition you can test, in a loop:
+
+```c
+pthread_mutex_lock(&m);
+while (queue_is_empty(&q))           // a loop, never a plain if
+    pthread_cond_wait(&not_empty, &m); // unlocks m while asleep, relocks before returning
+item = queue_pop(&q);
+pthread_mutex_unlock(&m);
+```
+
+The loop is required because a thread can wake without the condition being true (a *spurious wakeup*), or another thread can get to the item first. The thread that changes the condition calls `pthread_cond_signal` (wake one waiter) or `pthread_cond_broadcast` (wake all).
+
+### Atomics
+
+`<stdatomic.h>` provides types like `atomic_int` and operations like `atomic_fetch_add` and `atomic_compare_exchange_strong` that the hardware performs indivisibly, with no lock. They're ideal for counters, flags and reference counts. Each operation takes a *memory order*; the default, sequentially consistent, is the safe choice, and weaker orders such as `memory_order_relaxed` are an optimisation for experts (Core 11 explains them).
+
+### Not sharing
+
+The fastest synchronisation is none. Split the work so each thread writes only its own part of an array, or its own local total, and combine the parts after `join`. `pthread_join` itself synchronises: everything a thread wrote before it ended is visible to the thread that joined it.
+
+<Callout kind="core">
+A mutex is usually an atomic integer plus a way to sleep. Locking tries an atomic compare-and-swap from 0 (unlocked) to 1 (locked). If that succeeds, which is the common case, no system call happens at all. Only when the lock is taken does the thread ask the kernel to sleep it, on Linux with the <code>futex</code> system call, and unlocking wakes a sleeper only if there is one. Atomic operations themselves are single instructions with a <code>lock</code> prefix on x86 (<code>lock xadd</code>, <code>lock cmpxchg</code>), or load-linked/store-conditional loops on ARM, which make the cache line holding the variable exclusive to one core for the duration. That's also why heavily shared atomics are slow: the line bounces between cores. Core 11 covers the memory model that defines all this.
+</Callout>
+
+## <span class="sec-tag">The code</span>Threads in practice
+
+Every program here is compiled with `-pthread`. Results that depend on timing are kept out of the printed output, except in the race demonstration, whose numbers will differ every time you run it.
+
+<Run title="1. Creating threads, passing arguments, collecting results" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <pthread.h>
+
+typedef struct {
+    int id;
+    long from, to;      // input: the range to sum
+    long long sum;      // output: written by the thread, read after join
+} Job;
+
+static void *sum_range(void *arg) {
+    Job *job = arg;     // each thread gets its own Job: nothing is shared
+    long long s = 0;
+    for (long i = job->from; i <= job->to; i++) s += i;
+    job->sum = s;
+    return job;         // a return value pthread_join can collect
+}
+
+int main(void) {
+    enum { N = 4 };
+    const long total = 100000000;
+    pthread_t threads[N];
+    Job jobs[N];
+    for (int i = 0; i < N; i++) {
+        jobs[i] = (Job){ .id = i, .from = i * (total / N) + 1, .to = (i + 1) * (total / N) };
+        if (pthread_create(&threads[i], NULL, sum_range, &jobs[i]) != 0) { perror("pthread_create"); return 1; }
+    }
+    long long grand = 0;
+    for (int i = 0; i < N; i++) {
+        void *ret;
+        pthread_join(threads[i], &ret);           // waits; afterwards job->sum is safe to read
+        Job *done = ret;
+        printf("thread %d summed %ld..%ld = %lld\n", done->id, done->from, done->to, done->sum);
+        grand += done->sum;
+    }
+    printf("total %lld, formula n(n+1)/2 gives %lld\n", grand, (long long)total * (total + 1) / 2);
+    return 0;
+}
+```
+
+```text
+thread 0 summed 1..25000000 = 312500012500000
+thread 1 summed 25000001..50000000 = 937500012500000
+thread 2 summed 50000001..75000000 = 1562500012500000
+thread 3 summed 75000001..100000000 = 2187500012500000
+total 5000000050000000, formula n(n+1)/2 gives 5000000050000000
+```
+
+</Run>
+
+Each thread works on its own `Job`, so no locking is needed, and the threads are joined in order, so the output is always the same even though the threads finish in any order. Never pass `&i` from the loop as the argument: by the time the thread reads it, the loop may have moved on.
+
+<Run title="2. A data race (your numbers will differ)" flags="-pthread -O0" check="skip">
+
+```c
+#include <stdio.h>
+#include <pthread.h>
+
+long counter = 0;                       // shared, unprotected
+
+static void *bump(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000000; i++)
+        counter = counter + 1;          // load, add, store: three steps, not one
+    return NULL;
+}
+
+int main(void) {
+    for (int trial = 1; trial <= 3; trial++) {
+        counter = 0;
+        pthread_t a, b;
+        pthread_create(&a, NULL, bump, NULL);
+        pthread_create(&b, NULL, bump, NULL);
+        pthread_join(a, NULL);
+        pthread_join(b, NULL);
+        printf("trial %d: counter = %ld (expected 2000000), lost %ld updates\n", trial, counter, 2000000 - counter);
+    }
+    return 0;
+}
+```
+
+```text
+trial 1: counter = 1108542 (expected 2000000), lost 891458 updates
+trial 2: counter = 1263027 (expected 2000000), lost 736973 updates
+trial 3: counter = 1044195 (expected 2000000), lost 852805 updates
+```
+
+</Run>
+
+This is compiled with `-O0` so each increment really is a load, add and store; at `-O2` the compiler, assuming no race exists, may turn the loop into a single `counter += 1000000`, which hides the bug without fixing it. On a machine with one core, or in a sandbox that runs threads one at a time, you may even get the right answer. That's what makes races dangerous: they pass tests. Compile with `-fsanitize=thread` and ThreadSanitizer reports the race the first time the two threads touch `counter`, whether or not an update was lost:
+
+```text
+WARNING: ThreadSanitizer: data race (pid=4012)
+  Write of size 8 at 0x55d4c1a3e018 by thread T2:
+    #0 bump example.c:8
+  Previous write of size 8 at 0x55d4c1a3e018 by thread T1:
+    #0 bump example.c:8
+  Location is global 'counter' of size 8 at 0x55d4c1a3e018
+```
+
+<Run title="3. Fixing it with a mutex, or by not sharing" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <pthread.h>
+
+enum { THREADS = 4, PER_THREAD = 1000000 };
+
+// Fix 1: a mutex around the shared counter.
+static long counter = 0;
+static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *bump_locked(void *arg) {
+    (void)arg;
+    for (int i = 0; i < PER_THREAD; i++) {
+        pthread_mutex_lock(&counter_lock);
+        counter++;
+        pthread_mutex_unlock(&counter_lock);
+    }
+    return NULL;
+}
+
+// Fix 2: each thread counts privately, and adds its total once at the end.
+static void *bump_local(void *arg) {
+    long mine = 0;
+    for (int i = 0; i < PER_THREAD; i++) mine++;
+    pthread_mutex_lock(&counter_lock);    // one lock per thread instead of a million
+    counter += mine;
+    pthread_mutex_unlock(&counter_lock);
+    (void)arg;
+    return NULL;
+}
+
+static long run(void *(*fn)(void *)) {
+    counter = 0;
+    pthread_t t[THREADS];
+    for (int i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, fn, NULL);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
+    return counter;
+}
+
+int main(void) {
+    printf("mutex on every increment: %ld\n", run(bump_locked));
+    printf("private counts, merged:   %ld\n", run(bump_local));
+    printf("expected:                 %d\n", THREADS * PER_THREAD);
+    return 0;
+}
+```
+
+```text
+mutex on every increment: 4000000
+private counts, merged:   4000000
+expected:                 4000000
+```
+
+</Run>
+
+Both are correct. The second is many times faster on a real machine, because the first makes the threads fight over one lock four million times.
+
+<Run title="4. Condition variables: a producer and consumers" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <stdbool.h>
+#include <pthread.h>
+
+// A bounded queue: producers wait when it's full, consumers when it's empty.
+enum { CAP = 8 };
+typedef struct {
+    int items[CAP];
+    int head, count;
+    bool closed;                         // no more items will come
+    pthread_mutex_t lock;
+    pthread_cond_t not_empty, not_full;
+} Queue;
+
+static void queue_push(Queue *q, int x) {
+    pthread_mutex_lock(&q->lock);
+    while (q->count == CAP)                              // always a loop
+        pthread_cond_wait(&q->not_full, &q->lock);
+    q->items[(q->head + q->count) % CAP] = x;
+    q->count++;
+    pthread_cond_signal(&q->not_empty);                  // wake one consumer
+    pthread_mutex_unlock(&q->lock);
+}
+
+// Returns false once the queue is closed and empty.
+static bool queue_pop(Queue *q, int *out) {
+    pthread_mutex_lock(&q->lock);
+    while (q->count == 0 && !q->closed)
+        pthread_cond_wait(&q->not_empty, &q->lock);
+    bool got = q->count > 0;
+    if (got) {
+        *out = q->items[q->head];
+        q->head = (q->head + 1) % CAP;
+        q->count--;
+        pthread_cond_signal(&q->not_full);
+    }
+    pthread_mutex_unlock(&q->lock);
+    return got;
+}
+
+static void queue_close(Queue *q) {
+    pthread_mutex_lock(&q->lock);
+    q->closed = true;
+    pthread_cond_broadcast(&q->not_empty);               // wake every consumer so they can finish
+    pthread_mutex_unlock(&q->lock);
+}
+
+typedef struct { Queue *q; long sum; int taken; } Consumer;
+
+static void *consume(void *arg) {
+    Consumer *c = arg;
+    int x;
+    while (queue_pop(c->q, &x)) { c->sum += x; c->taken++; }
+    return NULL;
+}
+
+int main(void) {
+    Queue q = { .lock = PTHREAD_MUTEX_INITIALIZER, .not_empty = PTHREAD_COND_INITIALIZER, .not_full = PTHREAD_COND_INITIALIZER };
+    enum { CONSUMERS = 3, ITEMS = 1000 };
+    pthread_t t[CONSUMERS];
+    Consumer c[CONSUMERS];
+    for (int i = 0; i < CONSUMERS; i++) {
+        c[i] = (Consumer){ .q = &q };
+        pthread_create(&t[i], NULL, consume, &c[i]);
+    }
+    for (int i = 1; i <= ITEMS; i++) queue_push(&q, i);   // the main thread produces
+    queue_close(&q);
+
+    long total = 0; int taken = 0;
+    for (int i = 0; i < CONSUMERS; i++) { pthread_join(t[i], NULL); total += c[i].sum; taken += c[i].taken; }
+    printf("%d items consumed by %d threads, sum %ld (expected %d)\n", taken, CONSUMERS, total, ITEMS * (ITEMS + 1) / 2);
+    printf("how the work was split varies from run to run; the totals never do\n");
+    return 0;
+}
+```
+
+```text
+1000 items consumed by 3 threads, sum 500500 (expected 500500)
+how the work was split varies from run to run; the totals never do
+```
+
+</Run>
+
+The queue holds only eight items, so the producer regularly waits for consumers to make room, and consumers wait for items: the two condition variables pass control back and forth. Closing the queue with `broadcast` is how the consumers learn to stop; without it they'd wait forever on an empty queue.
+
+<Run title="5. Atomics: counters, maximums and a spinlock" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <stdatomic.h>
+#include <pthread.h>
+
+static atomic_long hits = 0;
+static atomic_int  biggest = 0;
+static atomic_flag spin = ATOMIC_FLAG_INIT;
+static long guarded_total = 0;                     // protected by the spinlock
+
+// Store v into *m if it's larger, even if other threads race to do the same.
+static void atomic_max(atomic_int *m, int v) {
+    int cur = atomic_load(m);
+    while (v > cur && !atomic_compare_exchange_weak(m, &cur, v)) {
+        // compare_exchange failed: another thread changed *m, and cur now holds its value. Try again.
+    }
+}
+
+static void *work(void *arg) {
+    int id = *(int *)arg;
+    for (int i = 0; i < 100000; i++) {
+        atomic_fetch_add(&hits, 1);                 // one indivisible read-modify-write
+        int value = (i * 7919 + id * 104729) % 1000003;
+        atomic_max(&biggest, value);
+    }
+    while (atomic_flag_test_and_set(&spin)) { }    // spin until we get the flag
+    guarded_total += id;                           // critical section
+    atomic_flag_clear(&spin);
+    return NULL;
+}
+
+int main(void) {
+    enum { N = 4 };
+    pthread_t t[N];
+    int ids[N];
+    for (int i = 0; i < N; i++) { ids[i] = i + 1; pthread_create(&t[i], NULL, work, &ids[i]); }
+    for (int i = 0; i < N; i++) pthread_join(t[i], NULL);
+    printf("hits = %ld (expected %d)\n", atomic_load(&hits), N * 100000);
+    printf("largest value seen = %d\n", atomic_load(&biggest));
+    printf("sum of ids under the spinlock = %ld\n", guarded_total);
+    printf("atomic_long is lock-free here: %s\n", atomic_is_lock_free(&hits) ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+hits = 400000 (expected 400000)
+largest value seen = 1000002
+sum of ids under the spinlock = 10
+atomic_long is lock-free here: yes
+```
+
+</Run>
+
+`atomic_compare_exchange_weak(m, &cur, v)` says "if `*m` still equals `cur`, set it to `v`; otherwise put its current value into `cur` and fail". That loop is the general recipe for any atomic update that isn't a built-in operation. The spinlock shows what a lock is at heart, but it burns CPU while waiting; use a real mutex in practice.
+
+<Run title="6. The same ideas with C11 threads" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <threads.h>
+
+static mtx_t lock;
+static cnd_t ready_cv;
+static int ready = 0;
+static long shared_sum = 0;
+static once_flag init_once = ONCE_FLAG_INIT;
+static int init_calls = 0;
+
+static void init_tables(void) { init_calls++; }   // runs exactly once, however many threads call it
+
+static int worker(void *arg) {
+    int id = *(int *)arg;
+    call_once(&init_once, init_tables);
+
+    mtx_lock(&lock);
+    while (!ready) cnd_wait(&ready_cv, &lock);     // wait for the start signal
+    shared_sum += id * id;
+    mtx_unlock(&lock);
+    return id * 10;                                // thrd_join receives this int
+}
+
+int main(void) {
+    mtx_init(&lock, mtx_plain);
+    cnd_init(&ready_cv);
+    enum { N = 5 };
+    thrd_t t[N];
+    int ids[N];
+    for (int i = 0; i < N; i++) {
+        ids[i] = i + 1;
+        if (thrd_create(&t[i], worker, &ids[i]) != thrd_success) { puts("thrd_create failed"); return 1; }
+    }
+    mtx_lock(&lock);
+    ready = 1;
+    cnd_broadcast(&ready_cv);                      // start them all at once
+    mtx_unlock(&lock);
+
+    int results = 0;
+    for (int i = 0; i < N; i++) { int r; thrd_join(t[i], &r); results += r; }
+    printf("sum of squares = %ld, sum of return values = %d\n", shared_sum, results);
+    printf("init_tables ran %d time(s)\n", init_calls);
+    mtx_destroy(&lock);
+    cnd_destroy(&ready_cv);
+    return 0;
+}
+```
+
+```text
+sum of squares = 55, sum of return values = 150
+init_tables ran 1 time(s)
+```
+
+</Run>
+
+The names change but the patterns don't: `mtx_lock` for `pthread_mutex_lock`, `cnd_wait` for `pthread_cond_wait`, and thread functions that return an `int` instead of a `void *`. `call_once` (`pthread_once` in POSIX) is the safe way to do one-time initialisation that several threads might trigger.
+
+<Run title="7. Deadlock, and the lock-ordering rule" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <pthread.h>
+
+typedef struct { int id; long balance; pthread_mutex_t lock; } Account;
+
+// Wrong: locks "from" then "to". If one thread moves A->B while another moves B->A,
+// each can hold one lock and wait for the other forever.
+// Right: always lock the account with the smaller id first.
+static void transfer(Account *from, Account *to, long amount) {
+    Account *first = from->id < to->id ? from : to;
+    Account *second = from->id < to->id ? to : from;
+    pthread_mutex_lock(&first->lock);
+    pthread_mutex_lock(&second->lock);
+    if (from->balance >= amount) { from->balance -= amount; to->balance += amount; }
+    pthread_mutex_unlock(&second->lock);
+    pthread_mutex_unlock(&first->lock);
+}
+
+static Account acct[3];
+
+static void *shuffle(void *arg) {
+    int dir = *(int *)arg;
+    for (int i = 0; i < 200000; i++) {
+        int a = (i + dir) % 3;
+        int b = (a + 1 + dir % 2) % 3;          // even threads pay "forward", odd ones "backward"
+        transfer(&acct[a], &acct[b], 1 + i % 7);
+    }
+    return NULL;
+}
+
+int main(void) {
+    for (int i = 0; i < 3; i++) {
+        acct[i] = (Account){ .id = i, .balance = 1000 };
+        pthread_mutex_init(&acct[i].lock, NULL);
+    }
+    pthread_t t[4];
+    int dirs[4] = { 0, 1, 2, 3 };
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, shuffle, &dirs[i]);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    long total = 0;
+    for (int i = 0; i < 3; i++) total += acct[i].balance;
+    printf("800000 transfers in both directions finished without deadlock\n");
+    printf("money is conserved: total %ld (started with 3000)\n", total);
+
+    // trylock lets a thread back off instead of waiting forever.
+    pthread_mutex_lock(&acct[0].lock);
+    int r = pthread_mutex_trylock(&acct[0].lock);
+    printf("trylock on a held lock returns %s\n", r == 0 ? "0 (got it)" : "EBUSY (busy, try later)");
+    pthread_mutex_unlock(&acct[0].lock);
+    return 0;
+}
+```
+
+```text
+800000 transfers in both directions finished without deadlock
+money is conserved: total 3000 (started with 3000)
+trylock on a held lock returns EBUSY (busy, try later)
+```
+
+</Run>
+
+The four threads transfer in every direction at once. Because every thread locks the lower-numbered account first, no cycle of waiting threads can form. Remove the ordering, lock `from` then `to`, and the program will sooner or later freeze. The final balances depend on timing, so only the total is printed: transfers move money, never create or destroy it.
+
+## <span class="sec-tag">Build it</span>A thread pool
+
+Starting a thread for every small job is slow. A thread pool starts a fixed number of worker threads once; jobs go into a queue, and idle workers take them. `pool_submit` adds a job, `pool_wait` blocks until every submitted job is finished, and `pool_destroy` tells the workers to exit and joins them. This version counts the primes in 16 ranges using 4 workers.
+
+<Run title="8. Project: a thread pool" flags="-pthread" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <pthread.h>
+
+typedef void (*JobFn)(void *arg);
+typedef struct Job { JobFn fn; void *arg; struct Job *next; } Job;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t has_work;     // signalled when a job arrives or the pool shuts down
+    pthread_cond_t all_done;     // signalled when the last pending job finishes
+    Job *head, *tail;
+    int pending;                 // submitted but not finished
+    bool stopping;
+    int nthreads;
+    pthread_t *threads;
+} Pool;
+
+static void *worker_main(void *arg) {
+    Pool *p = arg;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        while (!p->head && !p->stopping) pthread_cond_wait(&p->has_work, &p->lock);
+        if (!p->head && p->stopping) { pthread_mutex_unlock(&p->lock); return NULL; }
+        Job *job = p->head;
+        p->head = job->next;
+        if (!p->head) p->tail = NULL;
+        pthread_mutex_unlock(&p->lock);
+
+        job->fn(job->arg);                        // run it without holding the lock
+        free(job);
+
+        pthread_mutex_lock(&p->lock);
+        if (--p->pending == 0) pthread_cond_broadcast(&p->all_done);
+        pthread_mutex_unlock(&p->lock);
+    }
+}
+
+Pool *pool_create(int nthreads) {
+    Pool *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    pthread_mutex_init(&p->lock, NULL);
+    pthread_cond_init(&p->has_work, NULL);
+    pthread_cond_init(&p->all_done, NULL);
+    p->threads = calloc((size_t)nthreads, sizeof *p->threads);
+    for (int i = 0; i < nthreads; i++) {
+        if (pthread_create(&p->threads[i], NULL, worker_main, p) != 0) break;
+        p->nthreads++;
+    }
+    return p;
+}
+
+bool pool_submit(Pool *p, JobFn fn, void *arg) {
+    Job *job = malloc(sizeof *job);
+    if (!job) return false;
+    *job = (Job){ fn, arg, NULL };
+    pthread_mutex_lock(&p->lock);
+    if (p->tail) p->tail->next = job; else p->head = job;
+    p->tail = job;
+    p->pending++;
+    pthread_cond_signal(&p->has_work);
+    pthread_mutex_unlock(&p->lock);
+    return true;
+}
+
+void pool_wait(Pool *p) {
+    pthread_mutex_lock(&p->lock);
+    while (p->pending > 0) pthread_cond_wait(&p->all_done, &p->lock);
+    pthread_mutex_unlock(&p->lock);
+}
+
+void pool_destroy(Pool *p) {
+    pthread_mutex_lock(&p->lock);
+    p->stopping = true;
+    pthread_cond_broadcast(&p->has_work);         // wake every idle worker so it can exit
+    pthread_mutex_unlock(&p->lock);
+    for (int i = 0; i < p->nthreads; i++) pthread_join(p->threads[i], NULL);
+    pthread_mutex_destroy(&p->lock);
+    pthread_cond_destroy(&p->has_work);
+    pthread_cond_destroy(&p->all_done);
+    free(p->threads);
+    free(p);
+}
+
+// ---- the work: count primes in a range ----
+typedef struct { long from, to; int primes; } Range;
+
+static bool is_prime(long n) {
+    if (n < 2) return false;
+    for (long d = 2; d * d <= n; d++) if (n % d == 0) return false;
+    return true;
+}
+
+static void count_primes(void *arg) {
+    Range *r = arg;                               // each job writes only its own Range
+    for (long n = r->from; n < r->to; n++) r->primes += is_prime(n);
+}
+
+int main(void) {
+    enum { JOBS = 16, STEP = 25000 };
+    Pool *pool = pool_create(4);
+    if (!pool) return 1;
+    Range ranges[JOBS];
+    for (int i = 0; i < JOBS; i++) {
+        ranges[i] = (Range){ i * STEP, (i + 1) * STEP, 0 };
+        pool_submit(pool, count_primes, &ranges[i]);
+    }
+    pool_wait(pool);
+    int total = 0;
+    for (int i = 0; i < JOBS; i++) {
+        if (i < 4 || i == JOBS - 1) printf("[%6ld, %6ld): %d primes\n", ranges[i].from, ranges[i].to, ranges[i].primes);
+        else if (i == 4) printf("...\n");
+        total += ranges[i].primes;
+    }
+    printf("%d primes below %d, counted by %d jobs on %d threads\n", total, JOBS * STEP, JOBS, pool->nthreads);
+
+    // The pool can be reused for a second batch.
+    Range again = { 0, 100, 0 };
+    pool_submit(pool, count_primes, &again);
+    pool_wait(pool);
+    printf("second batch: %d primes below 100\n", again.primes);
+    pool_destroy(pool);
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+[     0,  25000): 2762 primes
+[ 25000,  50000): 2371 primes
+[ 50000,  75000): 2260 primes
+[ 75000, 100000): 2199 primes
+...
+[375000, 400000): 1956 primes
+33860 primes below 400000, counted by 16 jobs on 4 threads
+second batch: 25 primes below 100
+```
+
+</Run>
+
+The pool's invariants are worth reading slowly: the queue and `pending` are only touched with the lock held, workers release the lock while running a job (otherwise only one job could run at a time), and both waits are `while` loops around a condition. The run uses AddressSanitizer as well, so a job leaked by the queue or a pool not freed would be reported.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Which of these is shared between the threads of one process?", o:["Their stacks","Their registers","Global variables and the heap","Nothing: threads copy memory like fork"], a:2, w:"Threads share the whole address space except each one's own stack and registers. That's what makes them cheap, and what makes races possible."},
+{q:"Why is counter++ from two threads a bug even though it's one line of C?", o:["++ is not allowed in threads","It is a load, an add and a store; two threads can interleave them and lose an update, and it's undefined behaviour","It only fails on 32-bit machines","The compiler refuses to compile it"], a:1, w:"Without a mutex or an atomic, two threads both read the same old value and both write old+1."},
+{q:"Why must pthread_cond_wait be called in a while loop?", o:["For speed","The thread can wake when the condition is still false (spurious wakeup, or another thread took the item first), so it must check again","Because cond_wait returns an error code","It needs to be called twice"], a:1, w:"The pattern is: lock, while (!condition) wait, act, unlock."},
+{q:"Two threads each lock mutex A then B, while a third locks B then A. What can happen?", o:["Nothing, mutexes prevent all problems","Deadlock: one holds A waiting for B, another holds B waiting for A","A data race","The locks are taken twice"], a:1, w:"Take locks in one global order everywhere and a cycle of waiting can't form."},
+{q:"What does atomic_fetch_add(&x, 1) guarantee?", o:["That x is never read by other threads","That the read, add and write happen as one indivisible step, so no increment is lost","That x is stored in a register","That the threads run in order"], a:1, w:"It's a single hardware read-modify-write. Ideal for counters and reference counts."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Parallel maximum and average
+
+Fill an array of 1,000,000 numbers with a fixed pseudo-random formula. Find its maximum and its average with 4 threads, where each thread scans one quarter and writes into its own result struct, with no locks at all. Check the answer against a single-threaded scan.
+
+<details>
+<summary>Show a solution</summary>
+
+Each thread writes only its own `Part`; the main thread combines the parts after joining, which is all the synchronisation needed.
+
+<Run title="parallel max and average without locks" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
+
+enum { N = 1000000, T = 4 };
+static int data[N];
+
+typedef struct { int from, to; int max; long long sum; } Part;
+
+static void *scan(void *arg) {
+    Part *p = arg;
+    p->max = data[p->from];
+    p->sum = 0;
+    for (int i = p->from; i < p->to; i++) {
+        if (data[i] > p->max) p->max = data[i];
+        p->sum += data[i];
+    }
+    return NULL;
+}
+
+int main(void) {
+    unsigned x = 12345;
+    for (int i = 0; i < N; i++) { x = x * 1103515245u + 12345u; data[i] = (int)((x >> 8) % 1000000); }
+
+    pthread_t t[T];
+    Part parts[T];
+    for (int i = 0; i < T; i++) {
+        parts[i] = (Part){ .from = i * (N / T), .to = (i + 1) * (N / T) };
+        pthread_create(&t[i], NULL, scan, &parts[i]);
+    }
+    int max = data[0];
+    long long sum = 0;
+    for (int i = 0; i < T; i++) {
+        pthread_join(t[i], NULL);
+        if (parts[i].max > max) max = parts[i].max;
+        sum += parts[i].sum;
+    }
+    printf("threads: max %d, average %.3f\n", max, (double)sum / N);
+
+    Part whole = { 0, N, 0, 0 };
+    scan(&whole);
+    printf("single:  max %d, average %.3f\n", whole.max, (double)whole.sum / N);
+    printf("%s\n", whole.max == max && whole.sum == sum ? "they agree" : "MISMATCH");
+    return 0;
+}
+```
+
+```text
+threads: max 999999, average 494803.064
+single:  max 999999, average 494803.064
+they agree
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A countdown latch
+
+Build a `Latch`: it starts at a count, `latch_count_down` lowers it by one, and `latch_wait` blocks until it reaches zero. Use it so the main thread waits for 5 workers to finish their setup before it continues, without joining them, and have the workers then wait on a second latch of 1 as a "go" signal.
+
+<details>
+<summary>Show a solution</summary>
+
+A latch is a counter, a mutex and a condition variable; reaching zero broadcasts to every waiter.
+
+<Run title="a countdown latch" flags="-pthread">
+
+```c
+#include <stdio.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+typedef struct { int count; pthread_mutex_t m; pthread_cond_t zero; } Latch;
+
+void latch_init(Latch *l, int n) {
+    l->count = n;
+    pthread_mutex_init(&l->m, NULL);
+    pthread_cond_init(&l->zero, NULL);
+}
+void latch_count_down(Latch *l) {
+    pthread_mutex_lock(&l->m);
+    if (l->count > 0 && --l->count == 0) pthread_cond_broadcast(&l->zero);
+    pthread_mutex_unlock(&l->m);
+}
+void latch_wait(Latch *l) {
+    pthread_mutex_lock(&l->m);
+    while (l->count > 0) pthread_cond_wait(&l->zero, &l->m);
+    pthread_mutex_unlock(&l->m);
+}
+
+static Latch ready, go;
+static atomic_int set_up = 0, started_early = 0, finished = 0;
+
+static void *worker(void *arg) {
+    (void)arg;
+    atomic_fetch_add(&set_up, 1);          // "setup work"
+    latch_count_down(&ready);
+    latch_wait(&go);                       // nobody passes this before main says go
+    if (atomic_load(&set_up) != 5) atomic_fetch_add(&started_early, 1);
+    atomic_fetch_add(&finished, 1);
+    return NULL;
+}
+
+int main(void) {
+    latch_init(&ready, 5);
+    latch_init(&go, 1);
+    pthread_t t[5];
+    for (int i = 0; i < 5; i++) pthread_create(&t[i], NULL, worker, NULL);
+    latch_wait(&ready);
+    printf("all %d workers set up; finished so far: %d\n", atomic_load(&set_up), atomic_load(&finished));
+    latch_count_down(&go);
+    for (int i = 0; i < 5; i++) pthread_join(t[i], NULL);
+    printf("finished: %d, started before everyone was ready: %d\n", atomic_load(&finished), atomic_load(&started_early));
+    return 0;
+}
+```
+
+```text
+all 5 workers set up; finished so far: 0
+finished: 5, started before everyone was ready: 0
+```
+
+</Run>
+
+C++20 has this built in as `std::latch`; POSIX has the related `pthread_barrier_t`, which makes a group of threads wait for each other repeatedly.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Atomic reference counting
+
+Write a reference-counted, immutable `Message` with `msg_retain` and `msg_release`, where the count is an `atomic_int` and the last release frees the message. Hand one message to 8 threads, each of which retains it, reads it, and releases it, while the main thread releases its own reference straight after starting them. Run it with AddressSanitizer to show nothing leaks and nothing is freed early.
+
+<details>
+<summary>Show a solution</summary>
+
+The thread that drops the count from 1 to 0 is the only one that sees `atomic_fetch_sub` return 1, so exactly one thread frees the message. The main thread retains once per worker *before* starting it, so the message can't be freed before a worker gets its reference.
+
+<Run title="atomic reference counting" flags="-pthread" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+#include <pthread.h>
+
+typedef struct {
+    atomic_int refs;
+    size_t len;
+    char text[];               // flexible array member: the text lives in the same block
+} Message;
+
+static atomic_int frees = 0;
+
+Message *msg_new(const char *s) {
+    size_t n = strlen(s);
+    Message *m = malloc(sizeof *m + n + 1);
+    if (!m) return NULL;
+    atomic_init(&m->refs, 1);
+    m->len = n;
+    memcpy(m->text, s, n + 1);
+    return m;
+}
+Message *msg_retain(Message *m) { atomic_fetch_add(&m->refs, 1); return m; }
+void msg_release(Message *m) {
+    if (atomic_fetch_sub(&m->refs, 1) == 1) {   // we dropped it from 1 to 0
+        atomic_fetch_add(&frees, 1);
+        free(m);
+    }
+}
+
+static atomic_long letters = 0;
+
+static void *reader(void *arg) {
+    Message *m = arg;                          // this thread owns one reference
+    long count = 0;
+    for (size_t i = 0; i < m->len; i++) count += (m->text[i] >= 'a' && m->text[i] <= 'z');
+    atomic_fetch_add(&letters, count);
+    msg_release(m);
+    return NULL;
+}
+
+int main(void) {
+    Message *m = msg_new("shared between eight threads, freed exactly once");
+    pthread_t t[8];
+    for (int i = 0; i < 8; i++) pthread_create(&t[i], NULL, reader, msg_retain(m));
+    msg_release(m);                            // main is done with it; workers may still be reading
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    printf("letters counted: %ld (8 x %ld)\n", atomic_load(&letters), atomic_load(&letters) / 8);
+    printf("message freed %d time(s)\n", atomic_load(&frees));
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+letters counted: 328 (8 x 41)
+message freed 1 time(s)
+```
+
+</Run>
+
+This is the scheme behind C++'s `std::shared_ptr` (C++ 3) and many C libraries' object handles. Retaining in the main thread before handing over, instead of in the worker, is the important detail: otherwise the main thread's release could free the message before the worker's retain runs.
+
+</details>
+</div>

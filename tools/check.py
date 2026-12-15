@@ -6,7 +6,7 @@
   python3 tools/check.py --fill pointers # write real output into fences that say FILL
 
 A <Run> holds a ```c or ```cpp fence, then a ```text fence with what it prints.
-Props read here: lang (c|cpp), flags, stdin, check ("skip" to only compile, "nowarn" to allow warnings).
+Props read here: lang (c|cpp), flags, stdin (in 'single quotes' if it holds a "), check ("skip" to only compile, "nowarn" to allow warnings).
 Also checks that every <Fig name> exists and every <Quiz> answer index is in range.
 """
 import json, os, re, subprocess, sys, tempfile, pathlib
@@ -14,15 +14,15 @@ FILL = '--fill' in sys.argv
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LES = ROOT / 'src/pages/lessons'
 FIGS = ROOT / 'src/figs'
-RUN = re.compile(r'<Run\b((?:[^>"]|"[^"]*")*)>(.*?)</Run>', re.S)
-PROP = re.compile(r'(\w+)="([^"]*)"')
+RUN = re.compile(r'<Run\b((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>(.*?)</Run>', re.S)
+PROP = re.compile(r'(\w+)=(?:"([^"]*)"|\'([^\']*)\')')  # "double" or 'single' quotes (stdin with " in it)
 FENCE = re.compile(r'```(\w+)[^\n]*\n(.*?)\n```', re.S)
 
 def check_file(path):
     src = path.read_text()
     errs, n, fills = [], 0, []
     for m in RUN.finditer(src):
-        props = dict(PROP.findall(m.group(1)))
+        props = {k: a or b for k, a, b in PROP.findall(m.group(1))}
         fences = FENCE.findall(m.group(2))
         title = props.get('title', '?')
         if len(fences) < 2:

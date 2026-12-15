@@ -1,0 +1,839 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Modern C: from C99 to C23"
+track: c
+num: 12
+module: c12
+meta: C · Advanced · about 75 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "C keeps changing. Each standard since 1989 has added features that make programs shorter, clearer and safer, and C23, the newest, brings things C++ programmers take for granted: nullptr, constexpr, type inference and attributes. This lesson tours what each version added, and ends by upgrading a C89 program to C23 line by line."
+next:
+  href: lessons/embedded-c/
+  label: "Next: embedded and bare-metal C"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A language that grows slowly
+
+<Fig name="c12-versions" wide caption="The five versions of standard C. C99 and C23 were the big updates; C11 added concurrency and generic selection; C17 only fixed defects. Code written for an older version almost always compiles under a newer one." />
+
+Three ideas carry this lesson:
+
+1. **You choose the version.** `-std=c17` or `-std=c23` tells the compiler which rules to apply, and `__STDC_VERSION__` lets code check at compile time. Pick one deliberately for every project rather than taking whatever the compiler defaults to.
+2. **New features mostly replace macros and conventions.** `bool` replaces `#define TRUE 1`, `constexpr` replaces `#define N 10`, `_Generic` replaces a family of `print_int`, `print_double` functions, `static_assert` replaces runtime checks of things known at compile time. Each moves a rule from a comment into the compiler.
+3. **Not every compiler has every feature yet.** C23 support is still arriving. GCC 13, used for every runnable example here, has nearly all of it under `-std=c2x` (GCC 14 accepts `-std=c23`); `#embed` needs GCC 15 or Clang 19.
+
+## <span class="sec-tag">The theory</span>What each version added
+
+### C99: the big modernisation
+
+C99 is the C most people write without thinking about it. It added `//` comments; declarations anywhere in a block, including `for (int i = 0; ...)`; **designated initializers** (`struct P p = { .x = 1, .y = 2 }`, `int a[10] = { [3] = 7 }`); **compound literals**, unnamed objects written inline (`draw((struct P){ 1, 2 })`); **variable-length arrays**, whose size is set at run time; `inline` functions; the `restrict` qualifier, a promise that a pointer is the only way to reach its object; `<stdbool.h>`, `<stdint.h>` and `long long`; `snprintf`; and flexible array members (`char data[];` at the end of a struct).
+
+### C11: concurrency and generics
+
+C11 added threads and atomics (C 11), **`_Generic`**, which picks an expression based on the type of its argument and makes type-generic macros possible; **`_Static_assert`**, a compile-time check; `_Alignas` and `_Alignof` for alignment; `_Noreturn` for functions that never return; anonymous structs and unions inside other structs; `aligned_alloc`; and Unicode string literals. It also made VLAs optional, because some compilers never supported them.
+
+### C17: fixes only
+
+C17 (sometimes C18) clarified wording and fixed defects. It adds nothing new, which makes it a good, stable default.
+
+### C23: catching up
+
+C23 is the largest change since C99:
+
+- **`nullptr`**, a null pointer constant with its own type, so it can't be mistaken for the integer 0.
+- **`bool`, `true`, `false`** become keywords, with no header needed. Also `static_assert`, `alignas`, `alignof` and `thread_local` lose their underscores.
+- **`constexpr`** objects: constants the compiler must be able to evaluate, usable for array sizes and in `static_assert`, with real types and scopes, unlike `#define`.
+- **`typeof` and `typeof_unqual`** give the type of an expression; **`auto`** infers a variable's type from its initialiser.
+- **Attributes** in double brackets: `[[nodiscard]]`, `[[maybe_unused]]`, `[[deprecated]]`, `[[fallthrough]]`, `[[noreturn]]`.
+- **Binary literals** `0b1010` and **digit separators** `1'000'000`.
+- **Empty initialisers** `= {}` that zero everything, and `static_assert` with no message.
+- **Enums with a fixed underlying type**, `enum Color : unsigned char { ... }`.
+- **`unreachable()`** in `<stddef.h>`, **`#elifdef`** and **`__has_include`**, **`#embed`** to include a binary file as an array, **`<stdbit.h>`** for bit operations, and **`memset_explicit`** for wiping secrets.
+
+It also removed old features: function definitions with untyped parameter lists (K&R style) and `()` meaning "any arguments". In C23, `int f()` means the same as `int f(void)`.
+
+<Callout kind="core">
+Most new C features cost nothing at run time, because they're resolved by the compiler. <code>_Generic</code> chooses a branch during compilation, so only the chosen expression ends up in the program. <code>constexpr</code> and <code>static_assert</code> are evaluated by the compiler and produce no instructions. <code>restrict</code> is the exception that changes the generated code: by promising two pointers never overlap, you let the optimiser keep values in registers and vectorise loops it otherwise couldn't, which is why <code>memcpy</code> is declared with <code>restrict</code> and <code>memmove</code> isn't. Break that promise and the result is undefined. Core 12 shows the difference in assembly.
+</Callout>
+
+## <span class="sec-tag">The code</span>The features, one version at a time
+
+<Run title="1. C99: initializers, compound literals and flexible arrays">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct { int x, y; } Point;
+typedef struct { Point min, max; const char *name; } Box;
+
+static int area(Box b) { return (b.max.x - b.min.x) * (b.max.y - b.min.y); }
+
+// A flexible array member: the struct ends with an array of unknown size.
+typedef struct { size_t len; char text[]; } Note;
+
+static Note *note_new(const char *s) {
+    size_t n = strlen(s);
+    Note *note = malloc(sizeof *note + n + 1);     // one block holds both
+    if (!note) return NULL;
+    note->len = n;
+    memcpy(note->text, s, n + 1);
+    return note;
+}
+
+int main(void) {
+    // Designated initializers: name the fields, in any order; the rest become zero.
+    Box b = { .name = "garden", .max = { .x = 12, .y = 5 } };
+    printf("%s: from (%d,%d) to (%d,%d), area %d\n", b.name, b.min.x, b.min.y, b.max.x, b.max.y, area(b));
+
+    // ...and for arrays: only the listed indexes are set, the others are 0.
+    int days_in[13] = { [1] = 31, [2] = 28, [3] = 31, [12] = 31 };
+    printf("January %d, February %d, June %d (not filled in)\n", days_in[1], days_in[2], days_in[6]);
+
+    // Compound literals: a temporary struct or array written inline.
+    printf("area of an unnamed box: %d\n", area((Box){ .min = { 1, 1 }, .max = { 4, 3 } }));
+    int *evens = (int[]){ 2, 4, 6, 8 };
+    printf("third even number: %d\n", evens[2]);
+
+    // Declarations where you need them, fixed-width types, bool.
+    printf("even values, wrapping past 255:");
+    for (uint8_t i = 250; i != 4; i++) {           // uint8_t wraps from 255 to 0
+        if (i % 2 == 0) printf(" %u", (unsigned)i);
+    }
+    printf("\n");
+    bool found = false;
+    int64_t big = INT64_C(9000000000);
+    printf("found = %d, big = %lld\n", found, (long long)big);
+
+    Note *n = note_new("flexible array members keep header and data together");
+    printf("note of %zu chars: %s\n", n->len, n->text);
+    free(n);
+    return 0;
+}
+```
+
+```text
+garden: from (0,0) to (12,5), area 60
+January 31, February 28, June 0 (not filled in)
+area of an unnamed box: 6
+third even number: 6
+even values, wrapping past 255: 250 252 254 0 2
+found = 0, big = 9000000000
+note of 52 chars: flexible array members keep header and data together
+```
+
+</Run>
+
+Anything a designated initializer doesn't mention is set to zero, so `b.min` is `(0, 0)`. Compound literals live until the end of the enclosing block, so `evens` stays valid for the rest of `main`.
+
+<Run title="2. Variable-length arrays and variably modified types">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+// The parameter's type mentions rows and cols, so m[i][j] does the index maths for us.
+static void print_matrix(int rows, int cols, const double m[rows][cols]) {
+    for (int i = 0; i < rows; i++) {
+        for (int j = 0; j < cols; j++) printf("%6.1f", m[i][j]);
+        printf("\n");
+    }
+}
+
+static void transpose(int rows, int cols, const double in[rows][cols], double out[cols][rows]) {
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) out[j][i] = in[i][j];
+}
+
+int main(void) {
+    int rows = 2, cols = 3;                      // sizes known only at run time
+
+    double small[rows][cols];                    // a VLA: on the stack, size fixed when declared
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) small[i][j] = i * 10 + j;
+    printf("a %dx%d VLA, sizeof = %zu bytes:\n", rows, cols, sizeof small);
+    print_matrix(rows, cols, small);
+
+    // The safer pattern: a pointer to a VLA row type, with the data on the heap.
+    double (*t)[rows] = malloc(sizeof(double[cols][rows]));
+    if (!t) return 1;
+    transpose(rows, cols, small, t);
+    printf("its transpose, on the heap:\n");
+    print_matrix(cols, rows, t);
+    free(t);
+
+    // A large n would overflow the stack as a VLA; the heap version just fails cleanly.
+    long n = 1L << 40;
+    double (*huge)[n] = malloc(sizeof(double[n]));
+    printf("asking the heap for %ld doubles: %s\n", n, huge ? "got it" : "malloc returned NULL, handled");
+    free(huge);
+    return 0;
+}
+```
+
+```text
+a 2x3 VLA, sizeof = 48 bytes:
+   0.0   1.0   2.0
+  10.0  11.0  12.0
+its transpose, on the heap:
+   0.0  10.0
+   1.0  11.0
+   2.0  12.0
+asking the heap for 1099511627776 doubles: malloc returned NULL, handled
+```
+
+</Run>
+
+The parameter `const double m[rows][cols]` is the most useful part of VLAs: it lets functions take matrices of any size with natural indexing. VLA *variables*, on the other hand, live on the stack with no way to detect failure, so a large or attacker-controlled size crashes the program. Use them only for small, bounded sizes, or allocate with `malloc` through a pointer to a VLA type, as `t` does. The Linux kernel banned VLA variables for this reason.
+
+<Run title="3. C11: _Generic, _Static_assert, alignment and anonymous members">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+#include <stdalign.h>
+#include <stdlib.h>
+
+// _Generic picks an expression by the type of x, at compile time.
+#define type_name(x) _Generic((x), \
+    int: "int", unsigned: "unsigned", long: "long", double: "double", float: "float", \
+    char *: "char *", const char *: "const char *", default: "something else")
+
+static void print_int(int v)            { printf("int %d\n", v); }
+static void print_double(double v)      { printf("double %.3f\n", v); }
+static void print_str(const char *v)    { printf("string \"%s\"\n", v); }
+#define print(x) _Generic((x), int: print_int, double: print_double, char *: print_str, const char *: print_str)(x)
+
+// Checked when compiling: a wrong assumption stops the build instead of corrupting data.
+typedef struct { unsigned char tag; unsigned int value; } Pair;
+_Static_assert(sizeof(int) == 4, "this code assumes 32-bit int");
+_Static_assert(offsetof(Pair, value) == 4, "padding after tag should be 3 bytes");
+
+// Anonymous struct and union members: access the fields directly.
+typedef struct {
+    enum { NUM, TEXT } kind;
+    union { double num; const char *text; };   // no name: v.num, not v.u.num
+} Value;
+
+static void show(Value v) {
+    if (v.kind == NUM) printf("value: %g\n", v.num);
+    else printf("value: %s\n", v.text);
+}
+
+int main(void) {
+    printf("%s, %s, %s, %s\n", type_name(42), type_name(4.2), type_name(4.2f), type_name("hi"));
+    print(7);
+    print(3.14159);
+    print("generic");
+
+    alignas(64) static char cache_line[64];     // starts on a 64-byte boundary
+    printf("alignof(double) = %zu, cache_line aligned to 64: %s\n",
+           alignof(double), ((size_t)cache_line % 64 == 0) ? "yes" : "no");
+    double *buf = aligned_alloc(32, 32 * sizeof(double));
+    printf("aligned_alloc(32, ...) gave a 32-byte aligned block: %s\n", ((size_t)buf % 32 == 0) ? "yes" : "no");
+    free(buf);
+
+    show((Value){ .kind = NUM, .num = 2.5 });
+    show((Value){ .kind = TEXT, .text = "anonymous union" });
+    return 0;
+}
+```
+
+```text
+int, double, float, char *
+int 7
+double 3.142
+string "generic"
+alignof(double) = 8, cache_line aligned to 64: yes
+aligned_alloc(32, ...) gave a 32-byte aligned block: yes
+value: 2.5
+value: anonymous union
+```
+
+</Run>
+
+A string literal has type `char *` in C (not `const char *` as in C++), which is why `type_name("hi")` says `char *` and why both cases appear in `print`. `alignas` and `alignof` are spelled `_Alignas` and `_Alignof` in C11 itself; `<stdalign.h>` provides the nicer names, which C23 makes keywords.
+
+<Run title="4. C23: nullptr, constexpr, typeof, auto and friendlier literals" flags="-std=c2x">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+constexpr int GRID = 4;                          // a typed, scoped constant, usable as an array size
+constexpr double TAU = 6.283185307179586;
+static_assert(GRID * GRID == 16);                // no message needed in C23
+
+// A swap macro that works for any type, thanks to typeof.
+#define SWAP(a, b) do { typeof(a) tmp_ = (a); (a) = (b); (b) = tmp_; } while (0)
+
+static int *find(int *xs, int n, int want) {
+    for (int i = 0; i < n; i++) if (xs[i] == want) return &xs[i];
+    return nullptr;                              // has type nullptr_t, never confused with 0
+}
+
+int main(void) {
+    int grid[GRID][GRID] = {};                   // empty initializer: all zero
+    grid[1][2] = 7;
+    printf("grid has %zu cells, grid[1][2] = %d, grid[3][3] = %d\n", sizeof grid / sizeof grid[0][0], grid[1][2], grid[3][3]);
+
+    bool ok = true;                              // no #include <stdbool.h> needed
+    auto population = 8'100'000'000LL;           // auto infers long long; ' separates digits
+    auto mask = 0b1111'0000;                     // binary literal: 240
+    printf("ok = %d, population = %lld, mask = %d (0x%X)\n", ok, population, mask, mask);
+    printf("circle of radius 2 has circumference %.4f\n", TAU * 2);
+
+    double a = 1.5, b = -2.25;
+    SWAP(a, b);
+    char s[] = "left", t[] = "rite";
+    SWAP(s[0], t[0]);
+    printf("after swaps: a = %g, b = %g, s = %s, t = %s\n", a, b, s, t);
+
+    const int limit = 10;
+    typeof_unqual(limit) counter = 0;            // int, without the const
+    for (; counter < limit; counter += 3) { }
+    printf("counter stopped at %d\n", counter);
+
+    int data[] = { 4, 8, 15, 16, 23, 42 };
+    int *hit = find(data, 6, 23), *miss = find(data, 6, 99);
+    printf("found 23 at index %td; 99 %s\n", hit - data, miss == nullptr ? "is not there" : "found");
+    printf("__STDC_VERSION__ = %ld\n", __STDC_VERSION__);
+    return 0;
+}
+```
+
+```text
+grid has 16 cells, grid[1][2] = 7, grid[3][3] = 0
+ok = 1, population = 8100000000, mask = 240 (0xF0)
+circle of radius 2 has circumference 12.5664
+after swaps: a = -2.25, b = 1.5, s = reft, t = lite
+counter stopped at 12
+found 23 at index 4; 99 is not there
+__STDC_VERSION__ = 202000
+```
+
+</Run>
+
+`__STDC_VERSION__` is `202311L` for finished C23 support; GCC 13 reports the interim value `202000L` because its support predates the final standard. Use `auto` sparingly: it's handy in macros and for long type names, but an explicit type is often clearer to the reader.
+
+<Run title="5. C23: attributes, fixed-size enums and unreachable" flags="-std=c2x">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The enum's values are stored in a uint8_t: one byte, guaranteed.
+enum Opcode : uint8_t { OP_PUSH = 1, OP_ADD, OP_MUL, OP_PRINT, OP_HALT = 0xFF };
+
+typedef struct { enum Opcode op; int8_t arg; } Instr;    // 2 bytes, not 8
+
+[[nodiscard]] static int parse_digit(char c, int *out) {   // ignoring the result is a warning
+    if (c < '0' || c > '9') return -1;
+    *out = c - '0';
+    return 0;
+}
+
+[[deprecated("use run() instead"), maybe_unused]] static void old_run(void) { }   // calling it warns
+
+static void run(const Instr *code) {
+    int stack[16], sp = 0;
+    for (const Instr *ip = code;; ip++) {
+        switch (ip->op) {
+        case OP_PUSH: stack[sp++] = ip->arg; break;
+        case OP_ADD:  sp--; stack[sp - 1] += stack[sp]; break;
+        case OP_MUL:  sp--; stack[sp - 1] *= stack[sp]; break;
+        case OP_PRINT:
+            printf("top of stack: %d\n", stack[sp - 1]);
+            [[fallthrough]];                    // deliberate: printing also checks the stack
+        case OP_HALT:
+            if (ip->op == OP_HALT) return;
+            break;
+        default:
+            unreachable();                      // promise: no other opcode can appear
+        }
+    }
+}
+
+int main(void) {
+    printf("sizeof(enum Opcode) = %zu, sizeof(Instr) = %zu\n", sizeof(enum Opcode), sizeof(Instr));
+    // (2 + 3) * 4, then print
+    Instr program[] = { { OP_PUSH, 2 }, { OP_PUSH, 3 }, { OP_ADD, 0 }, { OP_PUSH, 4 }, { OP_MUL, 0 }, { OP_PRINT, 0 }, { OP_HALT, 0 } };
+    run(program);
+
+    int d;
+    if (parse_digit('7', &d) == 0) printf("parsed digit %d\n", d);
+    if (parse_digit('x', &d) != 0) printf("'x' is not a digit\n");
+    [[maybe_unused]] int debug_only = 0;        // no "unused variable" warning
+
+#if __has_include(<threads.h>)
+    printf("this system has <threads.h>\n");
+#endif
+    return 0;
+}
+```
+
+```text
+sizeof(enum Opcode) = 1, sizeof(Instr) = 2
+top of stack: 20
+parsed digit 7
+'x' is not a digit
+this system has <threads.h>
+```
+
+</Run>
+
+`unreachable()` is a promise to the compiler, not a check: if control does reach it, behaviour is undefined, and the optimiser may remove the code around it entirely. It lets the compiler skip the range check on the `switch`; in a debug build you'd put `assert(0)` there instead. Attributes the compiler doesn't recognise are ignored, so they're safe to use for documentation even on older compilers.
+
+<Run title="6. Writing code that works across versions">
+
+```c
+#include <stdio.h>
+
+// Detect the version at compile time and fall back gracefully.
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202000L
+    #define VERSION_NAME "C23"
+    #define NODISCARD [[nodiscard]]
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201710L
+    #define VERSION_NAME "C17"
+    #define NODISCARD __attribute__((warn_unused_result))
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    #define VERSION_NAME "C11"
+    #define NODISCARD
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+    #define VERSION_NAME "C99"
+    #define NODISCARD
+#else
+    #define VERSION_NAME "C89/C90"
+    #define NODISCARD
+#endif
+
+// Static assertions in any version: a negative array size is a compile error.
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    #define STATIC_CHECK(cond, name) _Static_assert(cond, #name)
+#else
+    #define STATIC_CHECK(cond, name) typedef char static_check_##name[(cond) ? 1 : -1]
+#endif
+
+STATIC_CHECK(sizeof(long) >= 4, long_has_32_bits);
+
+NODISCARD static int add(int a, int b) { return a + b; }
+
+int main(void) {
+    printf("compiled as %s", VERSION_NAME);
+#ifdef __STDC_VERSION__
+    printf(" (__STDC_VERSION__ = %ldL)", (long)__STDC_VERSION__);
+#endif
+    printf("\n2 + 3 = %d\n", add(2, 3));
+#ifdef __GNUC__
+    printf("compiler: GCC-compatible (GCC, Clang and others define __GNUC__)\n");
+#endif
+    return 0;
+}
+```
+
+```text
+compiled as C17 (__STDC_VERSION__ = 201710L)
+2 + 3 = 5
+compiler: GCC-compatible (GCC, Clang and others define __GNUC__)
+```
+
+</Run>
+
+This compiles under every version from C89 to C23; change the `-std` flag in Compiler Explorer and watch the name change. Libraries use exactly this pattern so that one header serves old and new compilers.
+
+Here is `#embed`, the one C23 feature GCC 13 doesn't support yet. It includes the bytes of any file as a comma-separated list, replacing tools like `xxd -i` that generate such arrays:
+
+```c
+// C23, GCC 15+ or Clang 19+: put an image, font or shader in the program at compile time.
+static const unsigned char logo_png[] = {
+#embed "logo.png"
+};
+static const char shader_src[] = {
+#embed "blur.glsl"
+    , '\0'                     // add a terminator so it's a usable string
+};
+// With options: read at most 4 bytes, the file's "magic number".
+static const unsigned char magic[] = {
+#embed "logo.png" limit(4)
+};
+```
+
+## <span class="sec-tag">Build it</span>Upgrade a C89 program to C23
+
+Here is a small grade-book program written the way C was written in 1990: comments in `/* */`, every declaration at the top of a block, constants and booleans as macros, a `MAX` macro that evaluates its arguments twice, and structs filled field by field. It compiles today with `-std=c89 -pedantic`.
+
+<Run title="7a. Project, before: the C89 version" flags="-std=c89 -pedantic">
+
+```c
+/* gradebook.c -- C89 style */
+#include <stdio.h>
+#include <string.h>
+
+#define MAX_STUDENTS 8
+#define NAME_LEN 16
+#define TRUE 1
+#define FALSE 0
+#define PASS_MARK 50
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+
+struct student {
+    char name[NAME_LEN];
+    int scores[3];
+    int passed;           /* TRUE or FALSE */
+};
+
+static int average(const struct student *s)
+{
+    int i;
+    int total;
+    total = 0;
+    for (i = 0; i < 3; i++)
+        total += s->scores[i];
+    return total / 3;
+}
+
+static void add(struct student *list, int *count, const char *name, int a, int b, int c)
+{
+    struct student *s;
+    if (*count >= MAX_STUDENTS) return;
+    s = &list[*count];
+    strncpy(s->name, name, NAME_LEN - 1);
+    s->name[NAME_LEN - 1] = '\0';
+    s->scores[0] = a;
+    s->scores[1] = b;
+    s->scores[2] = c;
+    s->passed = average(s) >= PASS_MARK ? TRUE : FALSE;
+    (*count)++;
+}
+
+int main(void)
+{
+    struct student list[MAX_STUDENTS];
+    int count;
+    int i;
+    int best;
+    int passed;
+
+    count = 0;
+    add(list, &count, "Amina", 78, 85, 91);
+    add(list, &count, "Bilal", 45, 52, 38);
+    add(list, &count, "Chen", 66, 71, 59);
+    add(list, &count, "Dara", 30, 41, 55);
+
+    best = 0;
+    passed = 0;
+    for (i = 0; i < count; i++) {
+        printf("%-6s avg %3d  %s\n", list[i].name, average(&list[i]), list[i].passed ? "pass" : "FAIL");
+        best = MAX(best, average(&list[i]));   /* average() may run twice */
+        if (list[i].passed == TRUE) passed++;
+    }
+    printf("%d of %d passed, best average %d\n", passed, count, best);
+    return 0;
+}
+```
+
+```text
+Amina  avg  84  pass
+Bilal  avg  45  FAIL
+Chen   avg  65  pass
+Dara   avg  42  FAIL
+2 of 4 passed, best average 84
+```
+
+</Run>
+
+The upgrade, change by change: `constexpr` constants with real types instead of `#define`; `bool` instead of `TRUE`/`FALSE`; an `enum` and `static_assert` to tie the array size to the number of scores; a function for `max`, so arguments are evaluated once; a designated-initializer compound literal to build each student in one expression; `snprintf` instead of the `strncpy` dance; `[[nodiscard]]` on `add`, since ignoring a full gradebook is a bug; loop variables declared in the loop; and `nullptr`, used by a new `best_student` function. The output is the same, plus that function's one extra line.
+
+<Run title="7b. Project, after: the same program in C23" flags="-std=c2x">
+
+```c
+// gradebook.c -- C23 style
+#include <stdio.h>
+
+constexpr int MAX_STUDENTS = 8;
+constexpr int NAME_LEN = 16;
+constexpr int PASS_MARK = 50;
+enum { SCORES = 3 };
+
+typedef struct {
+    char name[NAME_LEN];
+    int scores[SCORES];
+    bool passed;
+} Student;
+
+typedef struct {
+    Student list[MAX_STUDENTS];
+    int count;
+} Gradebook;
+
+static_assert(sizeof((Student){}.scores) / sizeof(int) == SCORES);
+
+static inline int max_int(int a, int b) { return a > b ? a : b; }   // each argument evaluated once
+
+static int average(const Student *s) {
+    int total = 0;
+    for (int i = 0; i < SCORES; i++) total += s->scores[i];
+    return total / SCORES;
+}
+
+[[nodiscard]] static bool add(Gradebook *gb, const char *name, int a, int b, int c) {
+    if (gb->count >= MAX_STUDENTS) return false;
+    Student *s = &gb->list[gb->count++];
+    *s = (Student){ .scores = { a, b, c } };                  // everything else zeroed
+    snprintf(s->name, sizeof s->name, "%s", name);           // always terminated
+    s->passed = average(s) >= PASS_MARK;
+    return true;
+}
+
+static const Student *best_student(const Gradebook *gb) {
+    const Student *best = nullptr;
+    for (int i = 0; i < gb->count; i++)
+        if (!best || average(&gb->list[i]) > average(best)) best = &gb->list[i];
+    return best;
+}
+
+int main(void) {
+    Gradebook gb = {};
+    struct { const char *name; int a, b, c; } input[] = {
+        { "Amina", 78, 85, 91 }, { "Bilal", 45, 52, 38 }, { "Chen", 66, 71, 59 }, { "Dara", 30, 41, 55 },
+    };
+    for (size_t i = 0; i < sizeof input / sizeof input[0]; i++)
+        if (!add(&gb, input[i].name, input[i].a, input[i].b, input[i].c)) printf("gradebook full\n");
+
+    int best = 0, passed = 0;
+    for (int i = 0; i < gb.count; i++) {
+        const Student *s = &gb.list[i];
+        int avg = average(s);
+        printf("%-6s avg %3d  %s\n", s->name, avg, s->passed ? "pass" : "FAIL");
+        best = max_int(best, avg);
+        passed += s->passed;
+    }
+    printf("%d of %d passed, best average %d\n", passed, gb.count, best);
+    const Student *top = best_student(&gb);
+    if (top != nullptr) printf("(top student: %s)\n", top->name);
+    return 0;
+}
+```
+
+```text
+Amina  avg  84  pass
+Bilal  avg  45  FAIL
+Chen   avg  65  pass
+Dara   avg  42  FAIL
+2 of 4 passed, best average 84
+(top student: Amina)
+```
+
+</Run>
+
+The C23 version is about the same length but says more: the compiler now knows the constants' types, checks the array size, warns if a caller ignores `add`'s result, and can't evaluate `average` twice by accident. Upgrade real code the same way, in small steps, with the tests passing after each one: first switch `-std`, fix any warnings, then modernise one idea at a time.
+
+## Check yourself
+
+<Quiz q={[
+{q:"In Box b = { .name = \"garden\", .max = { .x = 12, .y = 5 } }; what is b.min.x?", o:["Uninitialised garbage","0, because members not named in an initializer are zeroed","12","It doesn't compile"], a:1, w:"With any initializer at all, unmentioned members are set to zero, as with static storage."},
+{q:"Why are large VLA variables dangerous?", o:["They're slow to index","They live on the stack, and a size that's too large overflows it with no way to detect or recover","They can't be passed to functions","They're always zero-sized"], a:1, w:"malloc can return NULL; a VLA just crashes. Bound the size, or allocate through a pointer to a VLA type."},
+{q:"What does _Generic do?", o:["Generates code at run time","Chooses one of several expressions based on the type of its controlling expression, at compile time","Creates generic containers","Converts any type to void *"], a:1, w:"It's how type-generic macros like the <tgmath.h> math functions are written."},
+{q:"What's an advantage of constexpr int N = 10; over #define N 10?", o:["It's shorter","It has a type and scope and is checked by the compiler, while a macro is plain text substitution","It can change at run time","It works in C89"], a:1, w:"Macros ignore scope and types; constexpr objects behave like ordinary variables that happen to be known at compile time."},
+{q:"What happens if execution reaches unreachable()?", o:["The program prints an error and exits","Undefined behaviour: the compiler assumed it couldn't happen","It returns 0","It's ignored"], a:1, w:"It's an optimisation hint, not a check. Use assert for checks."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A type-generic max
+
+Write a macro `max(a, b)` using `_Generic` that calls `max_int`, `max_long`, `max_double` or `max_str` (comparing with `strcmp`) depending on the type of `a`. Show it working for each type, and show that `max(i++, 0)` increments `i` only once, unlike the C89 `MAX` macro.
+
+<details>
+<summary>Show a solution</summary>
+
+`_Generic` selects a function; the call `(a, b)` follows it, so each argument is evaluated exactly once, by the function call.
+
+<Run title="a type-generic max with _Generic">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+static int         max_int(int a, int b)          { return a > b ? a : b; }
+static long        max_long(long a, long b)       { return a > b ? a : b; }
+static double      max_double(double a, double b) { return a > b ? a : b; }
+static const char *max_str(const char *a, const char *b) { return strcmp(a, b) >= 0 ? a : b; }
+
+#define max(a, b) _Generic((a), \
+    int: max_int, long: max_long, double: max_double, \
+    char *: max_str, const char *: max_str)((a), (b))
+
+#define OLD_MAX(a, b) ((a) > (b) ? (a) : (b))
+
+int main(void) {
+    printf("max(3, 9) = %d\n", max(3, 9));
+    printf("max(70000L, -5L) = %ld\n", max(70000L, -5L));
+    printf("max(2.5, 2.25) = %g\n", max(2.5, 2.25));
+    printf("max(\"pear\", \"apple\") = %s\n", max("pear", "apple"));
+
+    int i = 5, j = 5;
+    int r1 = max(i++, 0);
+    int r2 = OLD_MAX(j++, 0);
+    printf("generic: result %d, i is now %d\n", r1, i);
+    printf("old macro: result %d, j is now %d (incremented twice)\n", r2, j);
+    return 0;
+}
+```
+
+```text
+max(3, 9) = 9
+max(70000L, -5L) = 70000
+max(2.5, 2.25) = 2.5
+max("pear", "apple") = pear
+generic: result 5, i is now 6
+old macro: result 6, j is now 7 (incremented twice)
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Matrix multiplication with VLA parameters
+
+Write `void matmul(int n, int m, int p, const double a[n][m], const double b[m][p], double c[n][p])`. Allocate a 2×3 and a 3×2 matrix on the heap through pointers to VLA types, multiply them, print the 2×2 result, and free everything.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="matmul with variably modified parameters" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+static void matmul(int n, int m, int p, const double a[n][m], const double b[m][p], double c[n][p]) {
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < p; j++) {
+            double sum = 0;
+            for (int k = 0; k < m; k++) sum += a[i][k] * b[k][j];
+            c[i][j] = sum;
+        }
+}
+
+static void print(int rows, int cols, const double m[rows][cols]) {
+    for (int i = 0; i < rows; i++) {
+        for (int j = 0; j < cols; j++) printf("%8.1f", m[i][j]);
+        printf("\n");
+    }
+}
+
+int main(void) {
+    int n = 2, m = 3, p = 2;
+    double (*a)[m] = malloc(sizeof(double[n][m]));
+    double (*b)[p] = malloc(sizeof(double[m][p]));
+    double (*c)[p] = malloc(sizeof(double[n][p]));
+    if (!a || !b || !c) { free(a); free(b); free(c); return 1; }
+
+    for (int i = 0; i < n; i++) for (int k = 0; k < m; k++) a[i][k] = i + k + 1;     // 1 2 3 / 2 3 4
+    for (int k = 0; k < m; k++) for (int j = 0; j < p; j++) b[k][j] = (k + 1) * (j + 1); // 1 2 / 2 4 / 3 6
+    printf("A (%dx%d):\n", n, m); print(n, m, a);
+    printf("B (%dx%d):\n", m, p); print(m, p, b);
+    matmul(n, m, p, a, b, c);
+    printf("A x B (%dx%d):\n", n, p); print(n, p, c);
+    free(a); free(b); free(c);
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+A (2x3):
+     1.0     2.0     3.0
+     2.0     3.0     4.0
+B (3x2):
+     1.0     2.0
+     2.0     4.0
+     3.0     6.0
+A x B (2x2):
+    14.0    28.0
+    20.0    40.0
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A checked binary header
+
+A file format starts with a 16-byte header: a 4-byte magic number, a 2-byte version, a 2-byte flags field, and an 8-byte length. Define the struct with exact-width types, use `static_assert` with `offsetof` and `sizeof` to prove the layout has no surprise padding, store the magic number as a `constexpr`, and write and re-read a header through a byte buffer.
+
+<details>
+<summary>Show a solution</summary>
+
+If someone later reorders the fields or changes a type, the build fails instead of silently writing files nobody can read.
+
+<Run title="a binary header checked at compile time" flags="-std=c2x">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+constexpr uint32_t MAGIC = 0x48'45'41'50;    // "HEAP" in ASCII
+constexpr uint16_t VERSION = 2;
+enum : uint16_t { FLAG_COMPRESSED = 0b01, FLAG_SIGNED = 0b10 };
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;
+    uint64_t length;
+} Header;
+
+static_assert(sizeof(Header) == 16, "header must be exactly 16 bytes");
+static_assert(offsetof(Header, version) == 4);
+static_assert(offsetof(Header, flags) == 6);
+static_assert(offsetof(Header, length) == 8);
+
+int main(void) {
+    Header out = { .magic = MAGIC, .version = VERSION, .flags = FLAG_COMPRESSED | FLAG_SIGNED, .length = 1'048'576 };
+    unsigned char bytes[sizeof out];
+    memcpy(bytes, &out, sizeof out);         // what fwrite would put in the file
+
+    printf("bytes:");
+    for (size_t i = 0; i < sizeof bytes; i++) printf(" %02X", bytes[i]);
+    printf("\n");
+
+    Header in;
+    memcpy(&in, bytes, sizeof in);           // what fread would get back
+    if (in.magic != MAGIC) { printf("not our file\n"); return 1; }
+    printf("magic ok, version %u, length %llu, compressed %s, signed %s\n",
+           (unsigned)in.version, (unsigned long long)in.length,
+           in.flags & FLAG_COMPRESSED ? "yes" : "no", in.flags & FLAG_SIGNED ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+bytes: 50 41 45 48 02 00 03 00 00 00 10 00 00 00 00 00
+magic ok, version 2, length 1048576, compressed yes, signed yes
+```
+
+</Run>
+
+The bytes come out least-significant first because x86 and most ARM systems are little-endian: `50 41 45 48` is the magic number stored backwards. A real file format fixes the byte order and converts explicitly, which C 13 and Core 3 come back to.
+
+</details>
+</div>

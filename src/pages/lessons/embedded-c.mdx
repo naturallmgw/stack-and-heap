@@ -1,0 +1,894 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Embedded C"
+track: c
+num: 13
+module: c13
+meta: C · Advanced · about 90 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Most of the world's C runs on microcontrollers: in washing machines, cars, pacemakers and keyboards. There's no operating system, often no heap and no floating-point unit, and the program talks to hardware by reading and writing special memory addresses. This lesson covers the techniques that work there: bit manipulation, volatile, memory-mapped registers, interrupts, fixed-point maths, static memory, startup code and linker scripts. The project runs an LED and a button on a simulated chip."
+next:
+  href: lessons/c-capstone/
+  label: "Next: C capstone"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Everything is an address
+
+<Fig name="c13-memory-map" wide caption="A typical 32-bit microcontroller (this layout is an ARM Cortex-M, such as an STM32). Code and constants live in flash; variables and the stack live in a small SRAM; and hardware such as pins, timers and serial ports appears as registers at fixed addresses. Before main runs, startup code copies initial values for .data from flash into RAM and zeroes .bss." />
+
+Three ideas carry this lesson:
+
+1. **Hardware is memory you don't own.** Writing a 1 to bit 5 of the 32-bit word at `0x40020014` might light an LED. Reading another address returns whether a button is pressed *right now*. The compiler must not cache, reorder or skip those accesses, which is what `volatile` tells it.
+2. **Resources are tiny and fixed.** A chip might have 32 KB of RAM and 128 KB of flash. Programs avoid `malloc`, allocate everything statically so the linker can check it fits, and use integers instead of floating point where the hardware has no FPU.
+3. **Interrupts make it concurrent.** A timer or a pin change can stop `main` between any two instructions and run an interrupt handler. Data shared between the two needs the same care as data shared between threads (C 11), with simpler tools.
+
+## <span class="sec-tag">The theory</span>The embedded toolbox
+
+### Bit manipulation
+
+Registers pack many settings into one word, so embedded C is full of masks and shifts. With `REG` a register and `n` a bit number:
+
+| Operation | Code |
+|---|---|
+| set bit n | `REG \|= 1u << n;` |
+| clear bit n | `REG &= ~(1u << n);` |
+| toggle bit n | `REG ^= 1u << n;` |
+| test bit n | `if (REG & (1u << n))` |
+| write a 2-bit field at bit 2n | `REG = (REG & ~(3u << 2*n)) \| (mode << 2*n);` |
+
+Always use unsigned types for bit work: shifting a 1 into the sign bit of a signed `int` is undefined, and right-shifting negative numbers is implementation-defined.
+
+### volatile
+
+`volatile` tells the compiler that a variable can change, or that reading or writing it has an effect, outside the program's view. Every access in the source becomes exactly one access in the machine code, in order. Use it for memory-mapped registers, for variables shared with an interrupt handler, and for variables set by a signal handler on a hosted system. It does **not** make operations atomic and does **not** synchronise threads; that's what C 11's atomics are for.
+
+### Memory-mapped I/O
+
+A peripheral's registers are laid out as consecutive words, so they're described with a struct of `volatile` fields placed at the peripheral's base address:
+
+```c
+typedef struct {
+    volatile uint32_t MODER;   // 0x00: mode of each pin, 2 bits per pin
+    volatile uint32_t OTYPER;  // 0x04
+    volatile uint32_t OSPEEDR; // 0x08
+    volatile uint32_t PUPDR;   // 0x0C: pull-up / pull-down
+    volatile uint32_t IDR;     // 0x10: input data, read-only
+    volatile uint32_t ODR;     // 0x14: output data
+    volatile uint32_t BSRR;    // 0x18: write 1 to set (bits 0-15) or reset (16-31) a pin
+} GPIO_Regs;
+#define GPIOA ((GPIO_Regs *)0x40020000u)
+
+GPIOA->MODER = (GPIOA->MODER & ~(3u << 10)) | (1u << 10);  // pin 5 as output
+GPIOA->BSRR = 1u << 5;                                      // LED on
+```
+
+Chip vendors ship headers full of these definitions, generated from the chip's documentation.
+
+### Interrupts
+
+An interrupt is the hardware calling a function: when a timer expires or a pin changes, the CPU saves its state, jumps to the handler whose address is in the **vector table**, and returns to where it was. Handlers must be short. A common shape is: the handler records what happened in a `volatile` variable or a ring buffer, and `main`'s loop does the real work. When `main` reads a multi-byte value an interrupt might change halfway, it briefly disables interrupts around the read.
+
+### Fixed point
+
+Without an FPU, a `float` multiply becomes a library call taking dozens of cycles. **Fixed-point** numbers store a value scaled by a power of two in an integer: in Q16.16, the integer `x` means `x / 65536`. Addition is ordinary integer addition; multiplication needs a wider intermediate and a shift back.
+
+### Startup code and linker scripts
+
+On a microcontroller nothing runs before your code, so someone has to set up the C environment. The **linker script** says where flash and RAM are and which sections go where. The **startup code**, usually `Reset_Handler`, runs first: it copies `.data`'s initial values from flash to RAM, zeroes `.bss`, sets up the clock, and calls `main`, which never returns. Both are shown below.
+
+<Callout kind="core">
+<code>volatile</code> is implemented by not optimising: the compiler emits one load or store per access, in program order, and never keeps the value in a register. Without it, a loop like <code>while (!(GPIOA-&gt;IDR &amp; 1)) {}</code> compiles to one load followed by an infinite loop, because nothing in the loop changes the value as far as the compiler can see. On ARM Cortex-M, the core itself pushes eight registers onto the stack when an interrupt fires, in exactly the layout the C calling convention expects, which is why interrupt handlers there can be ordinary C functions with no special keyword. Core 4 covers calling conventions, and Core 7 shows the load the compiler keeps or drops.
+</Callout>
+
+## <span class="sec-tag">The code</span>Embedded techniques, runnable anywhere
+
+These programs run on an ordinary computer, with a block of ordinary memory standing in for the peripheral registers and a "hardware" function standing in for the chip. The firmware code is written exactly as it would be for a real microcontroller.
+
+<Run title="1. Bit manipulation: masks, fields and packing">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+#define BIT(n)              (1u << (n))
+#define SET_BIT(r, n)       ((r) |= BIT(n))
+#define CLEAR_BIT(r, n)     ((r) &= ~BIT(n))
+#define TOGGLE_BIT(r, n)    ((r) ^= BIT(n))
+#define TEST_BIT(r, n)      (((r) >> (n)) & 1u)
+// Fields: width bits starting at bit pos.
+#define FIELD_MASK(pos, width)       (((1u << (width)) - 1u) << (pos))
+#define FIELD_GET(r, pos, width)     (((r) & FIELD_MASK(pos, width)) >> (pos))
+#define FIELD_SET(r, pos, width, v)  ((r) = ((r) & ~FIELD_MASK(pos, width)) | (((uint32_t)(v) << (pos)) & FIELD_MASK(pos, width)))
+
+static void show(const char *label, uint32_t v) {
+    printf("%-22s 0x%08X  ", label, (unsigned)v);
+    for (int i = 15; i >= 0; i--) putchar(TEST_BIT(v, i) ? '1' : '.');   // low 16 bits
+    putchar('\n');
+}
+
+// RGB565: 5 bits red, 6 bits green, 5 bits blue in 16 bits, the usual format for small screens.
+static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+}
+
+int main(void) {
+    uint32_t reg = 0;
+    SET_BIT(reg, 0);  SET_BIT(reg, 5);   show("set bits 0 and 5", reg);
+    TOGGLE_BIT(reg, 5); TOGGLE_BIT(reg, 7); show("toggle 5 and 7", reg);
+    CLEAR_BIT(reg, 0);                   show("clear bit 0", reg);
+
+    // A GPIO mode register: 2 bits per pin (00 input, 01 output, 10 alternate, 11 analog).
+    uint32_t moder = 0;
+    FIELD_SET(moder, 2 * 5, 2, 1);       // pin 5: output
+    FIELD_SET(moder, 2 * 3, 2, 3);       // pin 3: analog
+    show("MODER after setup", moder);
+    printf("pin 5 mode = %u, pin 3 mode = %u, pin 0 mode = %u\n",
+           (unsigned)FIELD_GET(moder, 10, 2), (unsigned)FIELD_GET(moder, 6, 2), (unsigned)FIELD_GET(moder, 0, 2));
+
+    uint16_t orange = rgb565(255, 165, 0);
+    printf("orange as RGB565 = 0x%04X: red %u/31, green %u/63, blue %u/31\n", orange,
+           (unsigned)FIELD_GET(orange, 11, 5), (unsigned)FIELD_GET(orange, 5, 6), (unsigned)FIELD_GET(orange, 0, 5));
+
+    uint32_t x = 0x12345678;
+    uint32_t swapped = (x >> 24) | ((x >> 8) & 0xFF00) | ((x << 8) & 0xFF0000) | (x << 24);
+    printf("byte swap 0x%08X -> 0x%08X (big-endian <-> little-endian)\n", (unsigned)x, (unsigned)swapped);
+
+    int ones = 0;
+    for (uint32_t v = 0xF0F0; v; v &= v - 1) ones++;     // clears the lowest set bit each time
+    printf("0xF0F0 has %d bits set\n", ones);
+    return 0;
+}
+```
+
+```text
+set bits 0 and 5       0x00000021  ..........1....1
+toggle 5 and 7         0x00000081  ........1......1
+clear bit 0            0x00000080  ........1.......
+MODER after setup      0x000004C0  .....1..11......
+pin 5 mode = 1, pin 3 mode = 3, pin 0 mode = 0
+orange as RGB565 = 0xFD20: red 31/31, green 41/63, blue 0/31
+byte swap 0x12345678 -> 0x78563412 (big-endian <-> little-endian)
+0xF0F0 has 8 bits set
+```
+
+</Run>
+
+`v &= v - 1` clears the lowest set bit, so the loop runs once per 1 bit: a classic trick. On a real chip you'd use the compiler's `__builtin_popcount` or C23's `stdc_count_ones`, which map to a single instruction where the CPU has one.
+
+<Run title="2. volatile: memory that changes behind the compiler's back">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <signal.h>
+#include <sys/time.h>
+
+// Set by a "hardware event": here a timer signal, on a chip an interrupt.
+static volatile sig_atomic_t ticks = 0;
+static volatile sig_atomic_t data_ready = 0;
+
+static void timer_isr(int sig) {
+    (void)sig;
+    ticks++;
+    if (ticks == 3) data_ready = 1;
+}
+
+int main(void) {
+    struct sigaction sa = { 0 };
+    sa.sa_handler = timer_isr;
+    sigaction(SIGALRM, &sa, NULL);
+    struct itimerval every_10ms = { { 0, 10000 }, { 0, 10000 } };
+    setitimer(ITIMER_REAL, &every_10ms, NULL);
+
+    // Busy-wait for the flag, as firmware polls a status register.
+    // Without volatile, -O2 may read data_ready once and spin forever.
+    long spins = 0;
+    while (!data_ready) spins++;
+
+    struct itimerval off = { 0 };
+    setitimer(ITIMER_REAL, &off, NULL);
+    printf("data ready after %d timer interrupts (main loop spun %s)\n", (int)ticks, spins > 0 ? "many times" : "zero times");
+
+    // volatile also stops the compiler merging or removing writes,
+    // which matters when each write to a register does something.
+    volatile unsigned fake_uart_data = 0;
+    const char *msg = "OK\n";
+    int writes = 0;
+    for (const char *p = msg; *p; p++) { fake_uart_data = (unsigned char)*p; writes++; }
+    printf("%d separate writes to the data register, last value 0x%02X\n", writes, fake_uart_data);
+    return 0;
+}
+```
+
+```text
+data ready after 3 timer interrupts (main loop spun many times)
+3 separate writes to the data register, last value 0x0A
+```
+
+</Run>
+
+Try it in Compiler Explorer with `volatile` removed from `data_ready` and look at the assembly: at `-O2` the loop becomes a single test followed by a jump to itself. On real hardware that's a device that hangs. Note the `sig_atomic_t` type: the one integer type the standard guarantees can be written by a handler and read by `main` without tearing.
+
+<Run title="3. Memory-mapped registers on a simulated chip">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+// The register layout of an STM32-style GPIO port.
+typedef struct {
+    volatile uint32_t MODER;   // 0x00
+    volatile uint32_t OTYPER;  // 0x04
+    volatile uint32_t OSPEEDR; // 0x08
+    volatile uint32_t PUPDR;   // 0x0C
+    volatile uint32_t IDR;     // 0x10 input data
+    volatile uint32_t ODR;     // 0x14 output data
+    volatile uint32_t BSRR;    // 0x18 bit set/reset
+} GPIO_Regs;
+
+_Static_assert(sizeof(GPIO_Regs) == 0x1C, "registers must be packed exactly");
+
+// On the real chip:  #define GPIOA ((GPIO_Regs *)0x40020000u)
+// Here, a block of RAM stands in for the hardware.
+static uint32_t fake_gpioa[7];
+#define GPIOA ((GPIO_Regs *)fake_gpioa)
+
+// What the silicon does when BSRR is written: set or clear ODR bits, then BSRR reads back 0.
+static void hardware_update(void) {
+    uint32_t bsrr = GPIOA->BSRR;
+    GPIOA->ODR = (GPIOA->ODR | (bsrr & 0xFFFF)) & ~(bsrr >> 16);
+    GPIOA->BSRR = 0;
+}
+
+enum { LED_PIN = 5, BUTTON_PIN = 13 };
+
+static void gpio_init(void) {
+    GPIOA->MODER = (GPIOA->MODER & ~(3u << (2 * LED_PIN))) | (1u << (2 * LED_PIN));   // output
+    GPIOA->MODER &= ~(3u << (2 * BUTTON_PIN));                                        // input
+    GPIOA->PUPDR = (GPIOA->PUPDR & ~(3u << (2 * BUTTON_PIN))) | (1u << (2 * BUTTON_PIN)); // pull-up
+}
+
+static void led_on(void)  { GPIOA->BSRR = 1u << LED_PIN; hardware_update(); }
+static void led_off(void) { GPIOA->BSRR = 1u << (LED_PIN + 16); hardware_update(); }
+static int  led_is_on(void) { return (GPIOA->ODR >> LED_PIN) & 1u; }
+
+int main(void) {
+    gpio_init();
+    printf("MODER = 0x%08X, PUPDR = 0x%08X\n", (unsigned)GPIOA->MODER, (unsigned)GPIOA->PUPDR);
+    printf("register offsets: IDR at 0x%02zX, ODR at 0x%02zX, BSRR at 0x%02zX\n",
+           (size_t)((char *)&GPIOA->IDR - (char *)GPIOA), (size_t)((char *)&GPIOA->ODR - (char *)GPIOA),
+           (size_t)((char *)&GPIOA->BSRR - (char *)GPIOA));
+    led_on();  printf("after led_on:  ODR = 0x%04X, LED %s\n", (unsigned)GPIOA->ODR, led_is_on() ? "on" : "off");
+    GPIOA->ODR |= 1u << 7;  // another pin, set by other code
+    led_off(); printf("after led_off: ODR = 0x%04X, LED %s, pin 7 untouched\n", (unsigned)GPIOA->ODR, led_is_on() ? "on" : "off");
+
+    // The button pulls the pin low when pressed (it has a pull-up resistor).
+    GPIOA->IDR = 1u << BUTTON_PIN;        // "hardware": released
+    printf("button %s\n", (GPIOA->IDR >> BUTTON_PIN) & 1u ? "released" : "pressed");
+    GPIOA->IDR = 0;                       // "hardware": pressed
+    printf("button %s\n", (GPIOA->IDR >> BUTTON_PIN) & 1u ? "released" : "pressed");
+    return 0;
+}
+```
+
+```text
+MODER = 0x00000400, PUPDR = 0x04000000
+register offsets: IDR at 0x10, ODR at 0x14, BSRR at 0x18
+after led_on:  ODR = 0x0020, LED on
+after led_off: ODR = 0x0080, LED off, pin 7 untouched
+button released
+button pressed
+```
+
+</Run>
+
+`BSRR` exists so that turning one pin on or off is a single write, with no read-modify-write of `ODR`. If an interrupt changed another pin of `ODR` between your read and your write, a plain `ODR |= ...` would undo its change; `BSRR` can't.
+
+<Run title="4. Fixed-point maths without a floating-point unit">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+typedef int32_t q16;                       // Q16.16: 16 integer bits, 16 fraction bits
+#define Q16_ONE        (1 << 16)
+#define Q16_FROM_INT(x) ((q16)(x) * Q16_ONE)
+
+static q16 q16_from_ratio(int32_t num, int32_t den) { return (q16)(((int64_t)num << 16) / den); }
+static q16 q16_mul(q16 a, q16 b) { return (q16)(((int64_t)a * b) >> 16); }      // widen, multiply, shift back
+static q16 q16_div(q16 a, q16 b) { return (q16)(((int64_t)a << 16) / b); }
+
+// Print without floating point: integer part, then 3 decimal places.
+static void q16_print(const char *label, q16 v) {
+    int neg = v < 0;
+    uint32_t u = neg ? (uint32_t)-v : (uint32_t)v;
+    uint32_t whole = u >> 16, frac = (uint32_t)(((uint64_t)(u & 0xFFFF) * 1000 + Q16_ONE / 2) >> 16);
+    if (frac == 1000) { whole++; frac = 0; }
+    printf("%-30s %s%u.%03u\n", label, neg ? "-" : "", (unsigned)whole, (unsigned)frac);
+}
+
+int main(void) {
+    // A temperature sensor: 12-bit ADC (0..4095) over 0..3.3 V; the sensor outputs 10 mV per degree, 0.5 V at 0 C.
+    const q16 VREF = q16_from_ratio(33, 10);              // 3.3
+    const q16 OFFSET = q16_from_ratio(1, 2);              // 0.5 V
+    const q16 PER_DEGREE = q16_from_ratio(1, 100);        // 0.01 V/C
+    uint16_t readings[] = { 620, 1024, 1700, 300 };
+
+    for (int i = 0; i < 4; i++) {
+        q16 volts = q16_mul(q16_from_ratio(readings[i], 4095), VREF);
+        q16 celsius = q16_div(volts - OFFSET, PER_DEGREE);
+        char label[40];
+        snprintf(label, sizeof label, "ADC %4u -> volts", (unsigned)readings[i]);
+        q16_print(label, volts);
+        snprintf(label, sizeof label, "             -> degrees C");
+        q16_print(label, celsius);
+    }
+    q16_print("2.5 * 1.25 =", q16_mul(q16_from_ratio(5, 2), q16_from_ratio(5, 4)));
+    q16_print("1 / 3 =", q16_div(Q16_ONE, Q16_FROM_INT(3)));
+    printf("range: -32768 up to just under 32768, in steps of 1/65536\n");
+    return 0;
+}
+```
+
+```text
+ADC  620 -> volts              0.500
+             -> degrees C      -0.040
+ADC 1024 -> volts              0.825
+             -> degrees C      32.537
+ADC 1700 -> volts              1.370
+             -> degrees C      87.040
+ADC  300 -> volts              0.242
+             -> degrees C      -25.840
+2.5 * 1.25 =                   3.125
+1 / 3 =                        0.333
+range: -32768 up to just under 32768, in steps of 1/65536
+```
+
+</Run>
+
+The whole calculation uses only integer instructions, which every microcontroller has. The cost is range and precision: Q16.16 covers about ±32768 in steps of 1/65536, and you choose the split between integer and fraction bits to suit the data. Many chips, from the Cortex-M4 up, do have an FPU, so check before giving up `float`.
+
+<Run title="5. No heap: static buffers and an interrupt-safe ring buffer">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+// A ring buffer filled by an interrupt (the producer) and emptied by main (the consumer).
+// Size is a power of two so wrapping is a cheap mask instead of a division.
+#define RB_SIZE 16u
+_Static_assert((RB_SIZE & (RB_SIZE - 1)) == 0, "RB_SIZE must be a power of two");
+
+typedef struct {
+    uint8_t data[RB_SIZE];
+    volatile uint32_t head;      // written only by the producer
+    volatile uint32_t tail;      // written only by the consumer
+    uint32_t dropped;
+} Ring;
+
+static Ring uart_rx;             // static: allocated at link time, size checked by the linker
+
+static bool rb_put(Ring *r, uint8_t byte) {                     // called from the "interrupt"
+    if (r->head - r->tail == RB_SIZE) { r->dropped++; return false; }   // full
+    r->data[r->head & (RB_SIZE - 1)] = byte;
+    r->head++;                                                  // publish after writing the data
+    return true;
+}
+
+static bool rb_get(Ring *r, uint8_t *out) {                     // called from main
+    if (r->head == r->tail) return false;                       // empty
+    *out = r->data[r->tail & (RB_SIZE - 1)];
+    r->tail++;
+    return true;
+}
+
+// Simulated UART receive interrupt: delivers bytes of a message in bursts.
+static const char *incoming = "LED ON\nLED OFF\nSTATUS\nTHIS LINE IS FAR TOO LONG FOR THE BUFFER\nLED ON\n";
+static void uart_rx_isr(int burst) { for (int i = 0; i < burst && *incoming; i++) rb_put(&uart_rx, (uint8_t)*incoming++); }
+
+int main(void) {
+    char line[32];
+    int len = 0, lines = 0;
+    uint32_t seen_dropped = 0;
+    bool discarding = false;                                    // resynchronising after an overrun
+    int bursts[] = { 7, 8, 7, 24, 10, 7, 7 };                   // bytes per interrupt; 24 overflows
+    for (int b = 0; b < (int)(sizeof bursts / sizeof bursts[0]); b++) {
+        uart_rx_isr(bursts[b]);                                 // an interrupt fires
+        if (uart_rx.dropped != seen_dropped) {                  // bytes were lost: this line is damaged
+            printf("overrun: %u bytes lost\n", (unsigned)(uart_rx.dropped - seen_dropped));
+            seen_dropped = uart_rx.dropped;
+            discarding = true;
+        }
+        uint8_t c;
+        while (rb_get(&uart_rx, &c)) {                          // main loop drains the buffer
+            if (c == '\n') {
+                line[len] = '\0';
+                if (discarding) printf("damaged line discarded\n");
+                else printf("command %d: \"%s\"\n", ++lines, line);
+                len = 0;
+                discarding = false;
+            } else if (len < (int)sizeof line - 1) {
+                line[len++] = (char)c;
+            }
+        }
+    }
+    printf("bytes dropped because the buffer was full: %u\n", (unsigned)uart_rx.dropped);
+    printf("static RAM used by the buffer: %zu bytes, no malloc anywhere\n", sizeof uart_rx);
+    return 0;
+}
+```
+
+```text
+command 1: "LED ON"
+command 2: "LED OFF"
+command 3: "STATUS"
+overrun: 8 bytes lost
+damaged line discarded
+command 4: "LED ON"
+bytes dropped because the buffer was full: 8
+static RAM used by the buffer: 28 bytes, no malloc anywhere
+```
+
+</Run>
+
+With one producer and one consumer, and each index written by only one side, this ring buffer needs no locks: the interrupt only moves `head`, `main` only moves `tail`. The 24-byte burst overflows the 16-byte buffer, as a real UART does when `main` is too slow. The excess bytes are counted rather than written over unread data, and `main` notices the count change, throws away the damaged line up to the next newline, and carries on with the next command intact. Real serial protocols do the same, or add checksums to catch damage.
+
+<Run title="6. Sections and linker-defined symbols">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+int initialised = 42;              // .data: has a value, so it's stored in the file and copied to RAM
+int zeroed;                        // .bss: starts at zero, takes no space in the file
+const char banner[] = "firmware";  // .rodata: read-only, stays in flash
+static void handler(void) { }      // .text: code
+
+// Place objects in a section of our own. The GNU linker then defines
+// __start_<name> and __stop_<name> around it, as a linker script defines _sdata and _edata.
+typedef struct { const char *name; int priority; } Task;
+#define REGISTER_TASK(n, p) \
+    static const Task task_##n __attribute__((used, section("tasks"), aligned(8))) = { #n, p }
+
+REGISTER_TASK(blink_led, 3);
+REGISTER_TASK(read_sensor, 1);
+REGISTER_TASK(send_report, 2);
+
+extern const Task __start_tasks[], __stop_tasks[];
+
+int main(void) {
+    printf("&initialised (.data)   %s &zeroed (.bss)\n", (void *)&initialised < (void *)&zeroed ? "<" : ">");
+    printf("initialised = %d, zeroed = %d, banner = \"%s\"\n", initialised, zeroed, banner);
+    (void)handler;
+
+    size_t n = (size_t)(__stop_tasks - __start_tasks);
+    printf("the linker collected %zu tasks from the \"tasks\" section:\n", n);
+    for (int p = 1; p <= 3; p++)                       // the linker's order isn't guaranteed: sort by priority
+        for (const Task *t = __start_tasks; t < __stop_tasks; t++)
+            if (t->priority == p) printf("  priority %d: %s\n", t->priority, t->name);
+    return 0;
+}
+```
+
+```text
+&initialised (.data)   < &zeroed (.bss)
+initialised = 42, zeroed = 0, banner = "firmware"
+the linker collected 3 tasks from the "tasks" section:
+  priority 1: read_sensor
+  priority 2: send_report
+  priority 3: blink_led
+```
+
+</Run>
+
+Nothing in `main` lists the tasks: each `REGISTER_TASK` drops a record into the `tasks` section, and the linker gathers them and marks the ends. The same mechanism builds driver tables in the Linux kernel and test lists in some test frameworks. On a microcontroller, the linker script below defines symbols such as `_sdata` and `_ebss` in exactly this way, so the startup code can find the sections it must initialise.
+
+Here is the other half on a real Cortex-M chip: a minimal linker script and startup file. These can't run in the browser, but every embedded project contains a version of them.
+
+```c
+/* minimal.ld: where everything goes (GNU ld syntax) */
+MEMORY {
+    FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 128K
+    RAM   (rwx) : ORIGIN = 0x20000000, LENGTH = 32K
+}
+_estack = ORIGIN(RAM) + LENGTH(RAM);          /* stack starts at the top of RAM */
+
+SECTIONS {
+    .isr_vector : { KEEP(*(.isr_vector)) } > FLASH          /* must be first */
+    .text   : { *(.text*) *(.rodata*) _etext = .; } > FLASH
+    .data   : { _sdata = .; *(.data*) _edata = .; } > RAM AT > FLASH   /* runs in RAM, stored in flash */
+    _sidata = LOADADDR(.data);
+    .bss    : { _sbss = .; *(.bss*) *(COMMON) _ebss = .; } > RAM
+}
+```
+
+```c
+// startup.c: runs before main
+#include <stdint.h>
+
+extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;   // from the linker script
+int main(void);
+void SysTick_Handler(void);
+
+void Reset_Handler(void) {
+    uint32_t *src = &_sidata, *dst = &_sdata;
+    while (dst < &_edata) *dst++ = *src++;      // copy .data from flash to RAM
+    for (dst = &_sbss; dst < &_ebss; ) *dst++ = 0;   // zero .bss
+    main();
+    for (;;) { }                                 // main should never return
+}
+
+void Default_Handler(void) { for (;;) { } }      // unexpected interrupt: stop here for the debugger
+
+// The vector table: the CPU reads the initial stack pointer and reset address from here.
+__attribute__((section(".isr_vector"), used))
+const void *vector_table[] = {
+    &_estack,              // 0: initial stack pointer
+    Reset_Handler,         // 1: reset
+    Default_Handler,       // 2: NMI
+    Default_Handler,       // 3: hard fault
+    // ... entries 4 to 14 ...
+    [15] = SysTick_Handler // 15: the system timer, every millisecond
+};
+```
+
+## <span class="sec-tag">Build it</span>An LED and a button on a simulated microcontroller
+
+The project is the "hello world" of embedded systems, done properly. A button on pin 13 toggles an LED on pin 5; holding the button for a second switches to blink mode. A 1 ms timer interrupt (SysTick) drives everything. Real buttons **bounce**: for a few milliseconds after a press, the contact makes and breaks many times, so the firmware only accepts a new state once it has been stable for 20 ms.
+
+The "chip" here is a simulation: `hw_tick` advances time by 1 ms, sets the button pin from a scripted timeline that includes bounce, calls the interrupt handler, and logs whenever the LED pin changes. The firmware part is written against the registers exactly as on hardware.
+
+<Run title="7. Project: debounced button, LED toggle and blink mode">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+// ===================== the "chip" (simulation) =====================
+typedef struct {
+    volatile uint32_t MODER, OTYPER, OSPEEDR, PUPDR, IDR, ODR, BSRR;
+} GPIO_Regs;
+static uint32_t gpioa_mem[7];
+#define GPIOA ((GPIO_Regs *)gpioa_mem)
+
+static uint32_t now_ms = 0;
+static int last_led = 0;
+void SysTick_Handler(void);
+
+// Button script: { start ms, end ms } of each press. Each edge bounces for a few ms.
+static const struct { uint32_t down, up; } presses[] = {
+    { 100, 300 },     // short press: toggle on
+    { 600, 640 },     // short press: toggle off
+    { 1000, 2400 },   // long press: blink mode
+    { 3000, 3100 },   // short press: leave blink mode, LED off
+};
+
+static bool button_physically_down(uint32_t t) {
+    for (size_t i = 0; i < sizeof presses / sizeof presses[0]; i++) {
+        uint32_t d = presses[i].down, u = presses[i].up;
+        if (t >= d && t < d + 6) return (t - d) % 2 == 0;      // bounce on press
+        if (t >= u && t < u + 6) return (t - u) % 2 == 1;      // bounce on release
+        if (t >= d && t < u) return true;
+    }
+    return false;
+}
+
+static void hw_tick(void) {
+    now_ms++;
+    uint32_t bsrr = GPIOA->BSRR;                                // apply BSRR writes
+    GPIOA->ODR = (GPIOA->ODR | (bsrr & 0xFFFF)) & ~(bsrr >> 16);
+    GPIOA->BSRR = 0;
+    // The button connects pin 13 to ground: pressed reads 0.
+    if (button_physically_down(now_ms)) GPIOA->IDR &= ~(1u << 13); else GPIOA->IDR |= 1u << 13;
+    SysTick_Handler();                                          // the 1 ms interrupt
+    bsrr = GPIOA->BSRR;
+    GPIOA->ODR = (GPIOA->ODR | (bsrr & 0xFFFF)) & ~(bsrr >> 16);
+    GPIOA->BSRR = 0;
+    int led = (GPIOA->ODR >> 5) & 1u;
+    if (led != last_led) { printf("%5u ms  LED %s\n", (unsigned)now_ms, led ? "on" : "off"); last_led = led; }
+}
+
+// ===================== the firmware =====================
+enum { LED_PIN = 5, BUTTON_PIN = 13, DEBOUNCE_MS = 20, LONG_PRESS_MS = 1000, BLINK_HALF_MS = 250 };
+
+static volatile uint32_t ticks;          // shared between the interrupt and main
+static volatile bool button_event;       // a debounced press or release happened
+static volatile bool button_down;        // the debounced state
+static uint32_t raw_bounces;             // how many raw changes the debouncer ignored
+
+static void led_set(bool on) { GPIOA->BSRR = on ? 1u << LED_PIN : 1u << (LED_PIN + 16); }
+static bool led_get(void)    { return (GPIOA->ODR >> LED_PIN) & 1u; }
+
+void SysTick_Handler(void) {
+    static bool last_raw = false;
+    static uint32_t stable_for = 0;
+    ticks++;
+    bool raw = ((GPIOA->IDR >> BUTTON_PIN) & 1u) == 0;    // active low
+    if (raw != last_raw) { last_raw = raw; stable_for = 0; raw_bounces++; return; }
+    if (stable_for < DEBOUNCE_MS && ++stable_for == DEBOUNCE_MS && raw != button_down) {
+        button_down = raw;
+        button_event = true;
+    }
+}
+
+static void gpio_init(void) {
+    GPIOA->MODER = (GPIOA->MODER & ~(3u << (2 * LED_PIN))) | (1u << (2 * LED_PIN));
+    GPIOA->PUPDR = (GPIOA->PUPDR & ~(3u << (2 * BUTTON_PIN))) | (1u << (2 * BUTTON_PIN));
+    GPIOA->IDR |= 1u << BUTTON_PIN;                          // released at power-up
+}
+
+int main(void) {
+    gpio_init();
+    enum { MODE_TOGGLE, MODE_BLINK } mode = MODE_TOGGLE;
+    uint32_t pressed_at = 0, next_blink = 0;
+    bool long_press_handled = false;
+    int clean_presses = 0;
+
+    while (now_ms < 3500) {                                  // on a chip: for (;;)
+        hw_tick();                                           // on a chip: time passes, interrupts fire
+        uint32_t t = ticks;
+        if (button_event) {
+            button_event = false;
+            if (button_down) {
+                pressed_at = t;
+                long_press_handled = false;
+                clean_presses++;
+            } else if (!long_press_handled) {                // released before the long-press time
+                if (mode == MODE_BLINK) { mode = MODE_TOGGLE; led_set(false); printf("%5u ms  mode: toggle\n", (unsigned)t); }
+                else led_set(!led_get());
+            }
+        }
+        if (button_down && !long_press_handled && t - pressed_at >= LONG_PRESS_MS) {
+            long_press_handled = true;
+            mode = MODE_BLINK;
+            next_blink = t;
+            printf("%5u ms  mode: blink (held for %d ms)\n", (unsigned)t, LONG_PRESS_MS);
+        }
+        if (mode == MODE_BLINK && t >= next_blink) {
+            led_set(!led_get());
+            next_blink = t + BLINK_HALF_MS;
+        }
+    }
+    printf("%d clean presses seen; %u raw bounces filtered out\n", clean_presses, (unsigned)raw_bounces);
+    return 0;
+}
+```
+
+```text
+  327 ms  LED on
+  667 ms  LED off
+ 2026 ms  mode: blink (held for 1000 ms)
+ 2027 ms  LED on
+ 2277 ms  LED off
+ 2527 ms  LED on
+ 2777 ms  LED off
+ 3027 ms  LED on
+ 3126 ms  mode: toggle
+ 3127 ms  LED off
+4 clean presses seen; 56 raw bounces filtered out
+```
+
+</Run>
+
+Each press reaches the firmware as exactly one clean event, 20 ms after the contact settles, however much it bounced. The interrupt does the minimum: count time and debounce. All decisions happen in `main`, which reads `ticks` and the flags the interrupt sets. On a real STM32 you'd replace `hw_tick()` with `__WFI()` (wait for interrupt, which saves power), add the vendor's clock setup, and flash it with a programmer. Simulators such as Wokwi or Renode run this kind of firmware in a browser or on a PC, register for register.
+
+## Check yourself
+
+<Quiz q={[
+{q:"How do you clear bit 3 of a register REG without changing other bits?", o:["REG = 0 << 3;","REG &= ~(1u << 3);","REG |= ~(1u << 3);","REG ^= 3;"], a:1, w:"AND with a mask that has every bit set except bit 3."},
+{q:"What does volatile guarantee?", o:["Atomic access","That every read and write in the source happens, in order, and isn't cached in a register","Thread safety","That the variable is stored in flash"], a:1, w:"It's about the compiler not optimising accesses away. It doesn't make anything atomic; use atomics or disable interrupts for that."},
+{q:"Why do embedded programs often avoid malloc?", o:["malloc is not in C","RAM is tiny and fixed, and heap fragmentation or failure at run time is hard to handle; static allocation is checked when linking","malloc is too slow to call once","Microcontrollers can't run loops"], a:1, w:"With static allocation, if it links, it fits."},
+{q:"In Q16.16 fixed point, how is the integer 98304 interpreted?", o:["98304.0","1.5","0.5","16.16"], a:1, w:"98304 / 65536 = 1.5."},
+{q:"What does the startup code do before calling main?", o:["Loads the operating system","Copies .data's initial values from flash to RAM, zeroes .bss, and sets up the stack","Compiles the program","Nothing; main is the first instruction"], a:1, w:"Without it, initialised globals would hold garbage and zeroed globals wouldn't be zero."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Decode a status register
+
+A sensor's 16-bit status register has: bit 15 READY, bit 14 ERROR, bits 13–11 a 3-bit MODE, bits 10–0 an 11-bit signed temperature in two's complement, in units of 0.125 °C. Write `decode(uint16_t status)` that prints each field, and test it with `0x8F40`, `0xC7FF` and `0x8000`. Then encode a register from fields.
+
+<details>
+<summary>Show a solution</summary>
+
+The temperature field needs sign extension: if its top bit (bit 10) is set, the value is negative, so subtract 2<sup>11</sup>.
+
+<Run title="decoding a packed status register">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+#define READY_BIT  15
+#define ERROR_BIT  14
+#define MODE_POS   11
+#define MODE_MASK  0x7u
+#define TEMP_MASK  0x7FFu
+
+static void decode(uint16_t s) {
+    int ready = (s >> READY_BIT) & 1u;
+    int error = (s >> ERROR_BIT) & 1u;
+    unsigned mode = (s >> MODE_POS) & MODE_MASK;
+    int raw = s & TEMP_MASK;
+    if (raw & 0x400) raw -= 0x800;                  // sign-extend 11 bits
+    int eighths = raw;                              // units of 0.125 C
+    printf("0x%04X: ready %d, error %d, mode %u, temperature %s%d.%03d C\n", s, ready, error, mode,
+           eighths < 0 ? "-" : "", (eighths < 0 ? -eighths : eighths) / 8, (eighths < 0 ? -eighths : eighths) % 8 * 125);
+}
+
+static uint16_t encode(int ready, int error, unsigned mode, int eighths) {
+    return (uint16_t)((ready ? 1u << READY_BIT : 0) | (error ? 1u << ERROR_BIT : 0) |
+                      ((mode & MODE_MASK) << MODE_POS) | ((unsigned)eighths & TEMP_MASK));
+}
+
+int main(void) {
+    decode(0x8F40);
+    decode(0xC7FF);
+    decode(0x8000);
+    uint16_t r = encode(1, 0, 5, -20);              // -2.5 C
+    printf("encoded ready, mode 5, -2.5 C as 0x%04X; decoding it back:\n", r);
+    decode(r);
+    return 0;
+}
+```
+
+```text
+0x8F40: ready 1, error 0, mode 1, temperature -24.000 C
+0xC7FF: ready 1, error 1, mode 0, temperature -0.125 C
+0x8000: ready 1, error 0, mode 0, temperature 0.000 C
+encoded ready, mode 5, -2.5 C as 0xAFEC; decoding it back:
+0xAFEC: ready 1, error 0, mode 5, temperature -2.500 C
+```
+
+</Run>
+
+C's bit-fields (`unsigned mode : 3;`) look tempting for this, but their order within a word and their padding are implementation-defined, so code that must match hardware or a wire format uses masks and shifts like these.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An integer-only moving average filter
+
+ADC readings are noisy. Write a filter that keeps the last 8 samples in a static array and returns their average using only integer operations: keep a running sum, subtract the sample that falls out, add the new one, and divide by shifting. Feed it a noisy step from about 1000 to about 3000 and print every fourth output.
+
+<details>
+<summary>Show a solution</summary>
+
+A window of 8 makes the division a shift by 3. The running sum means each update is one add and one subtract, however long the window.
+
+<Run title="moving average with a running sum">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+#define WINDOW_BITS 3
+#define WINDOW (1u << WINDOW_BITS)
+
+typedef struct { uint16_t samples[WINDOW]; uint32_t sum; uint8_t next; } Filter;
+
+static uint16_t filter_add(Filter *f, uint16_t x) {
+    f->sum -= f->samples[f->next];                 // the oldest sample leaves the window
+    f->samples[f->next] = x;
+    f->sum += x;
+    f->next = (f->next + 1) & (WINDOW - 1);
+    return (uint16_t)((f->sum + WINDOW / 2) >> WINDOW_BITS);   // rounded average
+}
+
+int main(void) {
+    static Filter f;                               // static: zeroed, no malloc
+    uint32_t seed = 7;
+    printf("  n   raw  filtered\n");
+    for (int n = 0; n < 40; n++) {
+        seed = seed * 1664525u + 1013904223u;
+        int noise = (int)((seed >> 24) % 201) - 100;            // -100..100
+        uint16_t raw = (uint16_t)((n < 16 ? 1000 : 3000) + noise);
+        uint16_t out = filter_add(&f, raw);
+        if (n % 4 == 3) printf("%3d  %4u  %4u\n", n, (unsigned)raw, (unsigned)out);
+    }
+    return 0;
+}
+```
+
+```text
+  n   raw  filtered
+  3   936   486
+  7   913   953
+ 11  1036   948
+ 15  1099  1007
+ 19  2917  2032
+ 23  3091  3009
+ 27  2950  2978
+ 31  2927  2961
+ 35  2921  2987
+ 39  3051  3002
+```
+
+</Run>
+
+The first few outputs are low because the window starts full of zeros; real firmware either waits for 8 samples or pre-fills the window with the first reading. After the step, the output takes 8 samples to climb: the price of smoothing is delay.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A critical section around shared state
+
+`main` reads a 64-bit millisecond counter that an interrupt increments. On a 32-bit chip that read takes two instructions, so an interrupt between them can produce a value that's off by 4 billion. Simulate it: write `read_ticks_unsafe` that reads the two halves separately with an "interrupt" able to fire between them, and `read_ticks_safe` that disables interrupts around the read. Show the unsafe version producing a torn value at the moment the low half wraps.
+
+<details>
+<summary>Show a solution</summary>
+
+On a Cortex-M, `__disable_irq()` and `__enable_irq()` are single instructions (`cpsid i` and `cpsie i`). The simulation uses a flag that the "interrupt" checks.
+
+<Run title="a torn read and the critical section that fixes it">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+static volatile uint32_t ticks_lo = 0xFFFFFFFFu, ticks_hi = 0;   // a 64-bit counter as two words
+static bool irq_enabled = true;
+static bool irq_pending = false;
+
+static void systick_isr(void) {                 // adds 1 to the 64-bit counter
+    if (++ticks_lo == 0) ticks_hi++;
+}
+// The simulated CPU: an interrupt that becomes due runs now, unless interrupts are disabled.
+static void maybe_interrupt(void) { if (irq_pending && irq_enabled) { irq_pending = false; systick_isr(); } }
+static void disable_irq(void) { irq_enabled = false; }
+static void enable_irq(void)  { irq_enabled = true; maybe_interrupt(); }   // a pending one runs at once
+
+static uint64_t read_ticks_unsafe(void) {
+    uint32_t hi = ticks_hi;
+    maybe_interrupt();                          // the timer fires between the two loads
+    uint32_t lo = ticks_lo;
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static uint64_t read_ticks_safe(void) {
+    disable_irq();
+    uint32_t hi = ticks_hi;
+    maybe_interrupt();                          // can't fire now: stays pending
+    uint32_t lo = ticks_lo;
+    enable_irq();
+    return ((uint64_t)hi << 32) | lo;
+}
+
+int main(void) {
+    irq_pending = true;
+    uint64_t bad = read_ticks_unsafe();
+    printf("unsafe read: 0x%016llX (hi from before the tick, lo from after: wrong by 2^32)\n", (unsigned long long)bad);
+
+    ticks_lo = 0xFFFFFFFFu; ticks_hi = 0;
+    irq_pending = true;
+    uint64_t good = read_ticks_safe();
+    printf("safe read:   0x%016llX (the tick waited until the read was done)\n", (unsigned long long)good);
+    printf("counter now: 0x%08X%08X\n", (unsigned)ticks_hi, (unsigned)ticks_lo);
+    return 0;
+}
+```
+
+```text
+unsafe read: 0x0000000000000000 (hi from before the tick, lo from after: wrong by 2^32)
+safe read:   0x00000000FFFFFFFF (the tick waited until the read was done)
+counter now: 0x0000000100000000
+```
+
+</Run>
+
+Keep critical sections as short as this one: while interrupts are off, the chip can't respond to anything. Another common fix needs no disabling at all: read high, read low, read high again, and retry if the two high reads differ.
+
+</details>
+</div>

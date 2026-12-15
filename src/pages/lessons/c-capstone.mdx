@@ -1,0 +1,1625 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "C capstone: build an interpreter"
+track: c
+num: 14
+module: c14
+meta: C · Capstone · about 3 hours · 5 programs · 5-question quiz · 3 exercises (two are other capstones)
+lede: "Time to put the whole C track to work on one real program. You'll build Tally, a small programming language with variables, loops and if statements, in one C file: a lexer, a parser that builds a tree in an arena, and an evaluator that refuses to overflow. Along the way you'll test it with tables and random programs and measure it before making it faster. The exercises offer two other capstones: a memory allocator and an HTTP server."
+next:
+  href: lessons/cpp-refs/
+  label: "Next: from C to C++"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A language in three passes
+
+<Fig name="c14-interpreter" wide caption="Tally runs a program in three passes. The lexer cuts the text into tokens, the parser arranges the tokens into a tree that records which operation happens first, and the evaluator walks the tree. Tokens and nodes all live in an arena that is freed in one call, and any error jumps straight back to main with a line number." />
+
+Three ideas carry this capstone:
+
+1. **Split the work into passes with simple data between them.** Text becomes an array of tokens, tokens become a tree, the tree becomes output. Each pass is small enough to understand, test and replace on its own. Compilers, databases and web browsers are all built this way.
+2. **Decide who owns memory before you write the code.** Thousands of tiny nodes with one `malloc` each would mean thousands of `free` calls and many chances to leak. An arena (C 1, C 7) gives the whole tree one owner and one lifetime.
+3. **A program that handles bad input is most of the work.** Running correct programs is the easy half. The rest is a clear message for every mistake, no undefined behaviour on hostile input (C 8), and tests that prove it.
+
+## <span class="sec-tag">The theory</span>How to build a real program
+
+### Choosing the project
+
+The curriculum offers three capstones, and each exercises different parts of C:
+
+- **An interpreter** (this lesson): strings and parsing, recursion, trees, arenas, error handling with `setjmp` and `longjmp`, and careful integer maths.
+- **A memory allocator** (Ex 2): pointer arithmetic, alignment, headers and free lists, and invariants you check after every step.
+- **An HTTP server** (Ex 3): sockets and processes from C 10, parsing untrusted text, and a protocol you can test with a real browser.
+
+Pick the one that interests you most. The working method below is the same for all three.
+
+### The working method
+
+1. **Write the smallest version that runs end to end**, then grow it. For Tally that's numbers and `print` first, then operators, then variables, then `if` and `while`.
+2. **Design the data first.** The token struct, the node struct and who frees them decide what the code looks like. Most of a good C design is choosing the structs.
+3. **Make errors part of the design.** Decide early how an error travels from deep inside the parser back to `main`. Tally uses `setjmp` once in `main` and `longjmp` from a single `fail` function, so no function has to check a return value for errors.
+4. **Test as you go**, with a table of cases for each feature and a random test for the whole (Step 3). Run everything under AddressSanitizer and UBSan (F 9).
+5. **Measure before optimising** (Step 4). Guesses about speed are often wrong.
+6. **Document it**: a comment at the top of each file saying what it does, and a short README with the grammar and how to build it.
+
+### The grammar
+
+Tally's whole syntax fits in a few lines. Each line of this grammar becomes one parsing function:
+
+```text
+program    = statement*
+statement  = "let" NAME "=" expr | NAME "=" expr
+           | "print" item ("," item)*
+           | "if" expr NEWLINE block ("else" NEWLINE block)? "end"
+           | "while" expr NEWLINE block "end"
+item       = STRING | expr
+expr       = operands joined by  == != < <= > >=   (lowest)
+                                 + -
+                                 * / %            (highest)
+operand    = NUMBER | NAME | "(" expr ")" | "-" operand
+```
+
+### Precedence climbing
+
+`1 + 2 * 3` must mean `1 + (2 * 3)`. The parser gives each operator a level (comparisons 1, `+ -` 2, `* / %` 3) and parses with one recursive function: read an operand, then while the next operator's level is at least `min`, read the operator and parse its right side with `min` set one higher. Raising `min` makes operators of the same level group to the left, so `10 - 4 - 3` is `(10 - 4) - 3`. Step 3 shows a test catching exactly that mistake.
+
+<Callout kind="core">
+`setjmp` saves the registers that describe where the program is (the stack pointer, the program counter and a few others) into a `jmp_buf`. `longjmp` loads them back, so execution jumps out of any number of nested calls at once, without running anything on the way. Nothing is cleaned up as it unwinds, which is why Tally keeps all its memory in an arena that `main` frees after the jump. C++ exceptions (C++ 8) solve the same problem but run destructors as they unwind.
+</Callout>
+
+## <span class="sec-tag">The code</span>Tally, one pass at a time
+
+### Step 1: the lexer
+
+The lexer reads characters and produces tokens: a kind, where the text is, its line number and, for numbers, the value. It skips spaces and comments and checks for numbers too large for 64 bits, so later passes never see bad text.
+
+<Run title="1. Step 1: a lexer that turns characters into tokens">
+
+```c
+// Step 1: the lexer turns characters into tokens.
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum {
+    T_NUM, T_STR, T_NAME, T_LET, T_PRINT, T_IF, T_ELSE, T_WHILE, T_END,
+    T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_LPAREN, T_RPAREN, T_COMMA, T_ASSIGN,
+    T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE, T_NEWLINE, T_EOF
+} Kind;
+
+static const char *kind_name[] = {
+    "NUM", "STR", "NAME", "LET", "PRINT", "IF", "ELSE", "WHILE", "END",
+    "PLUS", "MINUS", "STAR", "SLASH", "PERCENT", "LPAREN", "RPAREN", "COMMA", "ASSIGN",
+    "EQ", "NE", "LT", "LE", "GT", "GE", "NEWLINE", "EOF",
+};
+
+typedef struct { Kind kind; const char *start; int len; int line; int64_t num; } Token;
+
+static void fail(int line, const char *msg) {
+    printf("error on line %d: %s\n", line, msg);
+    exit(1);
+}
+
+static Kind keyword(const char *s, int len) {
+    static const struct { const char *word; Kind kind; } words[] = {
+        { "let", T_LET }, { "print", T_PRINT }, { "if", T_IF },
+        { "else", T_ELSE }, { "while", T_WHILE }, { "end", T_END },
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+        if ((int)strlen(words[i].word) == len && memcmp(words[i].word, s, (size_t)len) == 0)
+            return words[i].kind;
+    return T_NAME;                                     // not a keyword, so a variable name
+}
+
+// Reads one token starting at *pp and moves *pp past it.
+static Token next_token(const char **pp, int *line) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    if (*p == '#') while (*p && *p != '\n') p++;       // a comment runs to the end of the line
+    Token t = { .start = p, .len = 1, .line = *line };
+    if (*p == '\0') { t.kind = T_EOF; t.len = 0; }
+    else if (*p == '\n') { t.kind = T_NEWLINE; ++*line; p++; }
+    else if (isdigit((unsigned char)*p)) {
+        int64_t v = 0;
+        for (; isdigit((unsigned char)*p); p++) {
+            int d = *p - '0';
+            if (v > (INT64_MAX - d) / 10) fail(*line, "number too large");
+            v = v * 10 + d;
+        }
+        t.kind = T_NUM; t.num = v; t.len = (int)(p - t.start);
+    } else if (isalpha((unsigned char)*p) || *p == '_') {
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        t.len = (int)(p - t.start);
+        t.kind = keyword(t.start, t.len);
+    } else if (*p == '"') {
+        t.start = ++p;
+        while (*p && *p != '"' && *p != '\n') p++;
+        if (*p != '"') fail(*line, "this string has no closing quote");
+        t.kind = T_STR; t.len = (int)(p - t.start); p++;
+    } else {
+        char c = *p++, d = *p;                          // d is one character of lookahead
+        switch (c) {
+        case '+': t.kind = T_PLUS; break;
+        case '-': t.kind = T_MINUS; break;
+        case '*': t.kind = T_STAR; break;
+        case '/': t.kind = T_SLASH; break;
+        case '%': t.kind = T_PERCENT; break;
+        case '(': t.kind = T_LPAREN; break;
+        case ')': t.kind = T_RPAREN; break;
+        case ',': t.kind = T_COMMA; break;
+        case '=': t.kind = d == '=' ? T_EQ : T_ASSIGN; break;
+        case '<': t.kind = d == '=' ? T_LE : T_LT; break;
+        case '>': t.kind = d == '=' ? T_GE : T_GT; break;
+        case '!': if (d == '=') { t.kind = T_NE; break; } /* fall through */
+        default: fail(*line, "unexpected character");
+        }
+        if (d == '=' && (t.kind == T_EQ || t.kind == T_NE || t.kind == T_LE || t.kind == T_GE)) { p++; t.len = 2; }
+    }
+    *pp = p;
+    return t;
+}
+
+int main(void) {
+    const char *src =
+        "let total = 0   # running sum\n"
+        "while total <= 100\n"
+        "  total = total + 25\n"
+        "end\n"
+        "print \"total:\", total\n";
+    const char *p = src;
+    int line = 1;
+    for (;;) {
+        Token t = next_token(&p, &line);
+        if (t.kind == T_NEWLINE) { printf("NEWLINE\n"); continue; }
+        printf("%s", kind_name[t.kind]);
+        if (t.kind == T_NUM) printf("(%lld) ", (long long)t.num);
+        else if (t.kind == T_NAME || t.kind == T_STR) printf("(%.*s) ", t.len, t.start);
+        else printf(" ");
+        if (t.kind == T_EOF) break;
+    }
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+LET NAME(total) ASSIGN NUM(0) NEWLINE
+WHILE NAME(total) LE NUM(100) NEWLINE
+NAME(total) ASSIGN NAME(total) PLUS NUM(25) NEWLINE
+END NEWLINE
+PRINT STR(total:) COMMA NAME(total) NEWLINE
+EOF
+```
+
+</Run>
+
+### Step 2: the parser
+
+The parser turns tokens into a tree. This version handles just expressions so you can see the shape of the trees it builds, printed in prefix form, and how a good error message points at the exact place with a caret.
+
+<Run title="2. Step 2: precedence climbing and error carets">
+
+```c
+// Step 2: parse expressions into a tree, by precedence climbing.
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef enum { NUM, NAME, OP, LPAREN, RPAREN, END } Kind;
+typedef struct { Kind kind; const char *start; int len; int64_t num; } Token;
+
+typedef struct Node {
+    char op;                     // 0 for a number or a name, else '+', '-', '*', '/', '%' or 'n' (negate)
+    int64_t num;
+    const char *name; int len;
+    struct Node *a, *b;
+} Node;
+
+// A fixed pool stands in for the arena: one line never needs more than 64 nodes.
+static Node pool[64];
+static int used;
+
+static const char *line_start;
+static jmp_buf on_error;
+static Token toks[64], *tok;
+
+_Noreturn static void fail_at(const char *where, const char *msg) {
+    int col = (int)(where - line_start);
+    printf("  %*s^ %s\n", col, "", msg);            // a caret under the problem
+    longjmp(on_error, 1);
+}
+
+static void lex(const char *p) {
+    int n = 0;
+    for (;;) {
+        while (*p == ' ') p++;
+        if (n == 63) fail_at(p, "too many tokens");
+        Token t = { .start = p, .len = 1 };
+        if (*p == '\0' || *p == '\n') { t.kind = END; toks[n] = t; return; }
+        if (isdigit((unsigned char)*p)) {
+            t.kind = NUM;
+            while (isdigit((unsigned char)p[t.len])) t.len++;
+            if (t.len > 18) fail_at(p, "number too large");       // 18 digits always fit in int64_t
+            for (int i = 0; i < t.len; i++) t.num = t.num * 10 + (*p++ - '0');
+        } else if (isalpha((unsigned char)*p)) {
+            t.kind = NAME;
+            while (isalnum((unsigned char)*p)) p++;
+            t.len = (int)(p - t.start);
+        } else if (strchr("+-*/%", *p)) { t.kind = OP; p++; }
+        else if (*p == '(') { t.kind = LPAREN; p++; }
+        else if (*p == ')') { t.kind = RPAREN; p++; }
+        else fail_at(p, "unexpected character");
+        toks[n++] = t;
+    }
+}
+
+static Node *new_node(char op) {
+    if (used == 64) fail_at(tok->start, "expression too big");
+    Node *n = &pool[used++];
+    *n = (Node){ .op = op };
+    return n;
+}
+
+static Node *expr(int min);
+
+static Node *primary(void) {
+    Token *t = tok++;
+    Node *n;
+    switch (t->kind) {
+    case NUM:  n = new_node(0); n->num = t->num; return n;
+    case NAME: n = new_node(0); n->name = t->start; n->len = t->len; return n;
+    case LPAREN:
+        n = expr(1);
+        if (tok->kind != RPAREN) fail_at(tok->start, "expected ')'");
+        tok++;
+        return n;
+    case OP:
+        if (*t->start == '-') { n = new_node('n'); n->a = primary(); return n; }
+        fail_at(t->start, "an operator needs something on its left");
+    default:
+        fail_at(t->start, "expected a number, a name or '('");
+    }
+}
+
+static int precedence(const Token *t) {
+    if (t->kind != OP) return 0;
+    return strchr("*/%", *t->start) ? 2 : 1;
+}
+
+// Parse operands joined by operators of precedence >= min.
+static Node *expr(int min) {
+    Node *left = primary();
+    while (precedence(tok) >= min && precedence(tok) > 0) {
+        Token *op = tok++;
+        Node *n = new_node(*op->start);
+        n->a = left;
+        n->b = expr(precedence(op) + 1);               // + 1 makes operators group to the left
+        left = n;
+    }
+    return left;
+}
+
+static void show(const Node *n) {
+    if (n->op == 0) {
+        if (n->name) printf("%.*s", n->len, n->name); else printf("%lld", (long long)n->num);
+    } else if (n->op == 'n') {
+        printf("(neg "); show(n->a); printf(")");
+    } else {
+        printf("(%c ", n->op); show(n->a); printf(" "); show(n->b); printf(")");
+    }
+}
+
+int main(void) {
+    const char *lines[] = {
+        "1 + 2 * 3",
+        "(1 + 2) * 3",
+        "10 - 4 - 3",
+        "-x * (y + 2) % 5",
+        "2 * (3 + 4",
+        "7 + * 2",
+        "price # 2",
+        "x + 12345678901234567890",
+    };
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        line_start = lines[i];
+        printf("> %s\n", lines[i]);
+        used = 0;
+        if (setjmp(on_error) == 0) {
+            lex(lines[i]);
+            tok = toks;
+            Node *tree = expr(1);
+            if (tok->kind != END) fail_at(tok->start, "unexpected text after the expression");
+            printf("  ");
+            show(tree);
+            printf("   [%d nodes]\n", used);
+        }
+    }
+    return 0;
+}
+```
+
+```text
+> 1 + 2 * 3
+  (+ 1 (* 2 3))   [5 nodes]
+> (1 + 2) * 3
+  (* (+ 1 2) 3)   [5 nodes]
+> 10 - 4 - 3
+  (- (- 10 4) 3)   [5 nodes]
+> -x * (y + 2) % 5
+  (% (* (neg x) (+ y 2)) 5)   [8 nodes]
+> 2 * (3 + 4
+            ^ expected ')'
+> 7 + * 2
+      ^ an operator needs something on its left
+> price # 2
+        ^ unexpected character
+> x + 12345678901234567890
+      ^ number too large
+```
+
+</Run>
+
+### Step 3: testing
+
+A table of cases pins down each rule, including the error cases. Random tests then generate thousands of expressions whose value is known because the generator computes it while writing the text, and compare. The two catch different bugs: change `expr(prec + 1)` to `expr(prec)` in this program and the table fails on `10 - 4 - 3` and `100 / 10 / 5`, while the random tests, which put brackets everywhere, still pass.
+
+<Run title="3. Step 3: table-driven tests and random tests" flags="-g -fsanitize=address,undefined" check="asan">
+
+```c
+// Step 4: test the expression evaluator with a table and with random programs.
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// ---- the code under test: evaluate an integer expression, or report an error ----
+static const char *p;
+static jmp_buf on_error;
+static const char *error;
+
+_Noreturn static void fail(const char *msg) { error = msg; longjmp(on_error, 1); }
+
+static void skip_spaces(void) { while (*p == ' ') p++; }
+
+static int64_t expr(int min);
+
+static int64_t primary(void) {
+    skip_spaces();
+    if (*p == '(') {
+        p++;
+        int64_t v = expr(1);
+        skip_spaces();
+        if (*p != ')') fail("expected ')'");
+        p++;
+        return v;
+    }
+    if (*p == '-') {
+        p++;
+        int64_t v = primary();
+        if (v == INT64_MIN) fail("overflow");
+        return -v;
+    }
+    if (!isdigit((unsigned char)*p)) fail("expected a number");
+    int64_t v = 0;
+    for (; isdigit((unsigned char)*p); p++) {
+        if (v > (INT64_MAX - (*p - '0')) / 10) fail("number too large");
+        v = v * 10 + (*p - '0');
+    }
+    return v;
+}
+
+static int precedence(char c) { return c == '+' || c == '-' ? 1 : c == '*' || c == '/' || c == '%' ? 2 : 0; }
+
+static int64_t expr(int min) {
+    int64_t left = primary();
+    for (;;) {
+        skip_spaces();
+        char op = *p;
+        int prec = precedence(op);
+        if (prec == 0 || prec < min) return left;
+        p++;
+        int64_t right = expr(prec + 1), r = 0;
+        int bad = 0;
+        switch (op) {
+        case '+': bad = __builtin_add_overflow(left, right, &r); break;
+        case '-': bad = __builtin_sub_overflow(left, right, &r); break;
+        case '*': bad = __builtin_mul_overflow(left, right, &r); break;
+        default:
+            if (right == 0) fail("division by zero");
+            bad = left == INT64_MIN && right == -1;
+            if (!bad) r = op == '/' ? left / right : left % right;
+        }
+        if (bad) fail("overflow");
+        left = r;
+    }
+}
+
+// Returns 1 and sets *out on success; returns 0 and sets *err on failure.
+static int calc(const char *src, int64_t *out, const char **err) {
+    p = src;
+    if (setjmp(on_error)) { *err = error; return 0; }
+    int64_t v = expr(1);
+    skip_spaces();
+    if (*p != '\0') fail("unexpected text");
+    *out = v;
+    return 1;
+}
+
+// ---- table-driven tests: one row per case, including the error cases ----
+static int passed, failed;
+
+static void check(const char *src, int ok, int64_t want, const char *want_err) {
+    int64_t got = 0;
+    const char *err = NULL;
+    int r = calc(src, &got, &err);
+    if (r == ok && (ok ? got == want : strcmp(err, want_err) == 0)) { passed++; return; }
+    failed++;
+    printf("FAIL %-22s want %s%lld got %s", src, ok ? "" : want_err, ok ? (long long)want : 0LL, r ? "" : err);
+    if (r) printf("%lld", (long long)got);
+    printf("\n");
+}
+
+static void table_tests(void) {
+    static const struct { const char *src; int ok; int64_t want; const char *err; } cases[] = {
+        { "42", 1, 42, NULL },
+        { "1 + 2 * 3", 1, 7, NULL },
+        { "(1 + 2) * 3", 1, 9, NULL },
+        { "10 - 4 - 3", 1, 3, NULL },               // left to right, not 10 - (4 - 3)
+        { "100 / 10 / 5", 1, 2, NULL },
+        { "-7 / 2", 1, -3, NULL },                  // C division truncates toward zero
+        { "-7 % 2", 1, -1, NULL },
+        { "--5", 1, 5, NULL },
+        { " ( ( 8 ) ) ", 1, 8, NULL },
+        { "9223372036854775807", 1, INT64_MAX, NULL },
+        { "9223372036854775808", 0, 0, "number too large" },
+        { "9223372036854775807 + 1", 0, 0, "overflow" },
+        { "-9223372036854775807 - 1", 1, INT64_MIN, NULL },
+        { "(-9223372036854775807 - 1) / -1", 0, 0, "overflow" },
+        { "1 / 0", 0, 0, "division by zero" },
+        { "5 % (2 - 2)", 0, 0, "division by zero" },
+        { "(1 + 2", 0, 0, "expected ')'" },
+        { "1 +", 0, 0, "expected a number" },
+        { "", 0, 0, "expected a number" },
+        { "2 3", 0, 0, "unexpected text" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        check(cases[i].src, cases[i].ok, cases[i].want, cases[i].err);
+}
+
+// ---- random tests: build an expression and its value together, then compare ----
+static uint64_t rng = 0x9E3779B97F4A7C15u;
+static uint32_t rnd(uint32_t n) {                   // xorshift64: the same "random" numbers every run
+    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+    return (uint32_t)(rng % n);
+}
+
+// Writes a random expression into buf and returns its value.
+// *ok is cleared if it divides by zero or overflows, and then the case is skipped.
+static int64_t gen(char *buf, size_t size, int depth, int *ok) {
+    if (depth == 0 || rnd(3) == 0) {
+        int64_t v = rnd(1000);
+        snprintf(buf, size, "%lld", (long long)v);
+        return v;
+    }
+    char l[512], r[512];
+    int64_t a = gen(l, sizeof l, depth - 1, ok), b = gen(r, sizeof r, depth - 1, ok), v;
+    char op = "+-*/%"[rnd(5)];
+    switch (op) {                                   // the generator must avoid UB too
+    case '+': if (__builtin_add_overflow(a, b, &v)) *ok = 0; break;
+    case '-': if (__builtin_sub_overflow(a, b, &v)) *ok = 0; break;
+    case '*': if (__builtin_mul_overflow(a, b, &v)) *ok = 0; break;
+    default:
+        if (b == 0 || (a == INT64_MIN && b == -1)) { *ok = 0; v = 0; }
+        else v = op == '/' ? a / b : a % b;
+    }
+    snprintf(buf, size, "(%s %c %s)", l, op, r);    // full brackets fix the meaning
+    return v;
+}
+
+static void random_tests(int count) {
+    int run = 0, mismatches = 0;
+    while (run < count) {
+        char src[2048];
+        int ok = 1;
+        int64_t want = gen(src, sizeof src, 4, &ok);
+        if (!ok) continue;                          // skip division by zero and overflow
+        int64_t got;
+        const char *err;
+        if (!calc(src, &got, &err) || got != want) {
+            if (mismatches++ < 3) printf("MISMATCH %s: want %lld\n", src, (long long)want);
+        }
+        run++;
+    }
+    printf("random tests: %d expressions, %d mismatches\n", run, mismatches);
+}
+
+int main(void) {
+    table_tests();
+    printf("table tests: %d passed, %d failed\n", passed, failed);
+    random_tests(20000);
+    char example[2048];
+    int ok = 1;
+    rng = 42;
+    int64_t v = gen(example, sizeof example, 3, &ok);
+    printf("one random case: %s = %lld\n", example, (long long)v);
+    return failed != 0;
+}
+```
+
+```text
+table tests: 20 passed, 0 failed
+random tests: 20000 expressions, 0 mismatches
+one random case: ((736 + 427) * 536) = 623368
+```
+
+</Run>
+
+Notice that the generator checks for overflow too. A first draft of this test didn't, and UBSan caught the test itself overflowing. Test code is code, and it needs the same care.
+
+### Step 4: profiling
+
+Is the arena worth it? Measure. This builds the same 200 trees both ways. Use `-O2` and repeat the run a few times, because timings on a shared machine jump around.
+
+<Run title="4. Step 4: measure the arena against malloc (your times will differ)" check="skip">
+
+```c
+// Step 5: measure before optimising. Is the arena really faster than malloc?
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+typedef struct Node { int64_t num; struct Node *a, *b; int op; } Node;
+
+static double now_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);                     // C11's portable clock
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+// --- way 1: one malloc per node, one free per node ---
+static long mallocs;
+static Node *heap_node(void) { mallocs++; Node *n = malloc(sizeof *n); if (!n) exit(1); return n; }
+static Node *heap_tree(int depth) {
+    Node *n = heap_node();
+    n->num = depth; n->op = '+';
+    n->a = depth ? heap_tree(depth - 1) : NULL;
+    n->b = depth ? heap_tree(depth - 1) : NULL;
+    return n;
+}
+static void heap_free(Node *n) { if (n) { heap_free(n->a); heap_free(n->b); free(n); } }
+
+// --- way 2: carve nodes out of big blocks, free the blocks ---
+typedef struct Block { struct Block *next; size_t used; Node nodes[4096]; } Block;
+static Block *arena;
+static long blocks;
+static Node *arena_node(void) {
+    if (!arena || arena->used == 4096) {
+        Block *b = malloc(sizeof *b);
+        if (!b) exit(1);
+        b->next = arena; b->used = 0; arena = b; blocks++;
+    }
+    return &arena->nodes[arena->used++];
+}
+static Node *arena_tree(int depth) {
+    Node *n = arena_node();
+    n->num = depth; n->op = '+';
+    n->a = depth ? arena_tree(depth - 1) : NULL;
+    n->b = depth ? arena_tree(depth - 1) : NULL;
+    return n;
+}
+static void arena_reset(void) { while (arena) { Block *n = arena->next; free(arena); arena = n; } }
+
+static int64_t sum(const Node *n) { return n ? n->num + sum(n->a) + sum(n->b) : 0; }
+
+int main(void) {
+    enum { ROUNDS = 200, DEPTH = 13 };               // 200 trees of 16383 nodes each
+    int64_t check1 = 0, check2 = 0;
+
+    double t0 = now_ms();
+    for (int r = 0; r < ROUNDS; r++) { Node *t = heap_tree(DEPTH); check1 += sum(t); heap_free(t); }
+    double t1 = now_ms();
+    for (int r = 0; r < ROUNDS; r++) { Node *t = arena_tree(DEPTH); check2 += sum(t); arena_reset(); }
+    double t2 = now_ms();
+
+    printf("same answers: %s\n", check1 == check2 ? "yes" : "NO");
+    printf("malloc per node: %ld calls to malloc, %.1f ms\n", mallocs, t1 - t0);
+    printf("arena:           %ld calls to malloc, %.1f ms\n", blocks, t2 - t1);
+    printf("arena speed-up:  %.1fx\n", (t1 - t0) / (t2 - t1));
+    return 0;
+}
+```
+
+```text
+same answers: yes
+malloc per node: 3276600 calls to malloc, 46.0 ms
+arena:           800 calls to malloc, 9.5 ms
+arena speed-up:  4.8x
+```
+
+</Run>
+
+On this test the arena is several times faster, mostly because it makes 800 calls to `malloc` instead of 3.3 million and frees whole blocks instead of single nodes. For a real profile of a whole program, use `perf record` and `perf report` on Linux or Instruments on macOS (F 9). For Tally the next speed-ups would be looking up each variable once at parse time instead of by name at every use, and compiling the tree to bytecode for a simple virtual machine, which is how Python and Lua run.
+
+## <span class="sec-tag">Build it</span>The Tally interpreter
+
+Here is the whole language in one file: the lexer from Step 1, the full parser, and the evaluator. Read it in the order of the picture. Every `+`, `-` and `*` goes through `__builtin_add_overflow` and friends (GCC and Clang; C23 adds the same thing as `ckd_add` in `stdckdint.h`), because overflowing a signed integer is undefined behaviour in C, and an interpreter must never let its user's program trigger UB. A step counter stops endless loops.
+
+The program below runs four small Tally programs from standard input. The last one computes factorials until 64-bit integers run out, so the interpreter stops it with an error instead of printing a wrong number.
+
+<Run title="5. Project: the Tally interpreter" stdin='# Tally: count primes below 100 by trial division
+let n = 2
+let count = 0
+while n < 100
+  let d = 2
+  let prime = 1
+  while d * d <= n
+    if n % d == 0
+      prime = 0
+    end
+    d = d + 1
+  end
+  count = count + prime
+  n = n + 1
+end
+print "primes below 100:", count
+# greatest common divisor, by Euclid
+let a = 1071
+let b = 462
+while b != 0
+  let t = a % b
+  a = b
+  b = t
+end
+print "gcd(1071, 462) =", a
+# Collatz steps from 27
+let x = 27
+let s = 0
+while x != 1
+  if x % 2 == 0
+    x = x / 2
+  else
+    x = 3 * x + 1
+  end
+  s = s + 1
+end
+print "27 reaches 1 after", s, "steps"
+# factorials until 64-bit integers run out
+let i = 1
+let f = 1
+while i <= 25
+  f = f * i
+  if i % 5 == 0
+    print "factorial", i, "=", f
+  end
+  i = i + 1
+end
+print "never printed"'>
+
+```c
+// Tally: a tiny interpreted language in one C file.
+// Integers, variables, + - * / %, comparisons, print, if/else, while.
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---------- errors: report, then jump back to main ----------
+static jmp_buf on_error;
+
+_Noreturn static void fail(int line, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    printf("error on line %d: ", line);
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+    longjmp(on_error, 1);
+}
+
+// ---------- arena: every token and node, freed in one go ----------
+typedef struct Block { struct Block *next; size_t used, cap; unsigned char data[]; } Block;
+static Block *arena;
+static size_t arena_bytes;
+
+static void *arena_alloc(size_t n) {
+    n = (n + 7) & ~(size_t)7;                        // keep 8-byte alignment
+    if (!arena || arena->used + n > arena->cap) {
+        size_t cap = n > 4096 ? n : 4096;
+        Block *b = malloc(sizeof *b + cap);
+        if (!b) { printf("out of memory\n"); exit(1); }
+        *b = (Block){ .next = arena, .cap = cap };
+        arena = b;
+    }
+    void *p = arena->data + arena->used;
+    arena->used += n;
+    arena_bytes += n;
+    return p;
+}
+
+static void arena_free(void) {
+    while (arena) { Block *next = arena->next; free(arena); arena = next; }
+}
+
+// ---------- lexer: source text to tokens ----------
+typedef enum {
+    T_NUM, T_STR, T_NAME, T_LET, T_PRINT, T_IF, T_ELSE, T_WHILE, T_END,
+    T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_LPAREN, T_RPAREN, T_COMMA, T_ASSIGN,
+    T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE, T_NEWLINE, T_EOF
+} Kind;
+
+typedef struct { Kind kind; const char *start; int len; int line; int64_t num; } Token;
+
+static Kind keyword(const char *s, int len) {
+    static const struct { const char *word; Kind kind; } words[] = {
+        { "let", T_LET }, { "print", T_PRINT }, { "if", T_IF },
+        { "else", T_ELSE }, { "while", T_WHILE }, { "end", T_END },
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+        if ((int)strlen(words[i].word) == len && memcmp(words[i].word, s, (size_t)len) == 0)
+            return words[i].kind;
+    return T_NAME;
+}
+
+// Reads one token starting at *pp and moves *pp past it.
+static Token next_token(const char **pp, int *line) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    if (*p == '#') while (*p && *p != '\n') p++;       // a comment runs to the end of the line
+    Token t = { .start = p, .len = 1, .line = *line };
+    if (*p == '\0') { t.kind = T_EOF; t.len = 0; }
+    else if (*p == '\n') { t.kind = T_NEWLINE; ++*line; p++; }
+    else if (isdigit((unsigned char)*p)) {
+        int64_t v = 0;
+        for (; isdigit((unsigned char)*p); p++) {
+            int d = *p - '0';
+            if (v > (INT64_MAX - d) / 10) fail(*line, "number too large");
+            v = v * 10 + d;
+        }
+        t.kind = T_NUM; t.num = v; t.len = (int)(p - t.start);
+    } else if (isalpha((unsigned char)*p) || *p == '_') {
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        t.len = (int)(p - t.start);
+        t.kind = keyword(t.start, t.len);
+    } else if (*p == '"') {
+        t.start = ++p;
+        while (*p && *p != '"' && *p != '\n') p++;
+        if (*p != '"') fail(*line, "this string has no closing quote");
+        t.kind = T_STR; t.len = (int)(p - t.start); p++;
+    } else {
+        char c = *p++, d = *p;                          // d is one character of lookahead
+        switch (c) {
+        case '+': t.kind = T_PLUS; break;
+        case '-': t.kind = T_MINUS; break;
+        case '*': t.kind = T_STAR; break;
+        case '/': t.kind = T_SLASH; break;
+        case '%': t.kind = T_PERCENT; break;
+        case '(': t.kind = T_LPAREN; break;
+        case ')': t.kind = T_RPAREN; break;
+        case ',': t.kind = T_COMMA; break;
+        case '=': t.kind = d == '=' ? T_EQ : T_ASSIGN; break;
+        case '<': t.kind = d == '=' ? T_LE : T_LT; break;
+        case '>': t.kind = d == '=' ? T_GE : T_GT; break;
+        case '!': if (d == '=') { t.kind = T_NE; break; } /* fall through */
+        default: fail(*line, "unexpected character '%c'", c);
+        }
+        if (d == '=' && (t.kind == T_EQ || t.kind == T_NE || t.kind == T_LE || t.kind == T_GE)) { p++; t.len = 2; }
+    }
+    *pp = p;
+    return t;
+}
+
+static Token *lex(const char *p, int *count) {
+    Token *toks = arena_alloc((strlen(p) + 1) * sizeof *toks);  // never more tokens than characters
+    int n = 0, line = 1;
+    do toks[n] = next_token(&p, &line); while (toks[n++].kind != T_EOF);
+    *count = n;
+    return toks;
+}
+
+// ---------- parser: tokens to a tree of nodes ----------
+typedef enum { N_NUM, N_VAR, N_STR, N_NEG, N_BIN, N_LET, N_SET, N_PRINT, N_IF, N_WHILE } NodeKind;
+
+typedef struct Node Node;
+struct Node {
+    NodeKind kind;
+    int line;
+    Kind op;                  // N_BIN: which operator
+    int64_t num;              // N_NUM
+    const char *name; int len;// N_VAR, N_STR, N_LET, N_SET
+    Node *a, *b;              // operands, or the value of let/set, or the condition
+    Node *body, *alt;         // blocks of if/while, or print's arguments
+    Node *next;               // next statement in a block, or next print argument
+};
+
+static Token *tok;            // the next token to read
+static int node_count;
+
+static Node *new_node(NodeKind kind, int line) {
+    Node *n = arena_alloc(sizeof *n);
+    *n = (Node){ .kind = kind, .line = line };
+    node_count++;
+    return n;
+}
+
+static const char *describe(const Token *t) {
+    static char buf[40];
+    if (t->kind == T_NEWLINE) return "the end of the line";
+    if (t->kind == T_EOF) return "the end of the program";
+    snprintf(buf, sizeof buf, "'%.*s'", t->len > 20 ? 20 : t->len, t->start);
+    return buf;
+}
+
+static int match(Kind k) { if (tok->kind == k) { tok++; return 1; } return 0; }
+
+static Token *expect(Kind k, const char *what) {
+    if (tok->kind != k) fail(tok->line, "expected %s but found %s", what, describe(tok));
+    return tok++;
+}
+
+static Node *expr(void);
+
+static Node *primary(void) {
+    Token *t = tok++;
+    Node *n;
+    switch (t->kind) {
+    case T_NUM:    n = new_node(N_NUM, t->line); n->num = t->num; return n;
+    case T_NAME:   n = new_node(N_VAR, t->line); n->name = t->start; n->len = t->len; return n;
+    case T_MINUS:  n = new_node(N_NEG, t->line); n->a = primary(); return n;
+    case T_LPAREN: n = expr(); expect(T_RPAREN, "')'"); return n;
+    default:       fail(t->line, "expected a number, a name or '(' but found %s", describe(t));
+    }
+}
+
+static int precedence(Kind k) {
+    switch (k) {
+    case T_EQ: case T_NE: case T_LT: case T_LE: case T_GT: case T_GE: return 1;
+    case T_PLUS: case T_MINUS: return 2;
+    case T_STAR: case T_SLASH: case T_PERCENT: return 3;
+    default: return 0;
+    }
+}
+
+static Node *binary(int min) {                        // precedence climbing
+    Node *left = primary();
+    for (;;) {
+        int p = precedence(tok->kind);
+        if (p == 0 || p < min) return left;
+        Token *op = tok++;
+        Node *n = new_node(N_BIN, op->line);
+        n->op = op->kind; n->a = left; n->b = binary(p + 1);
+        left = n;
+    }
+}
+
+static Node *expr(void) { return binary(1); }
+
+static void end_of_line(void) { if (tok->kind != T_EOF) expect(T_NEWLINE, "the end of the line"); }
+
+static Node *block(void);
+
+static Node *statement(void) {
+    Token *t = tok++;
+    Node *n;
+    switch (t->kind) {
+    case T_LET:
+    case T_NAME: {
+        Token *name = t->kind == T_LET ? expect(T_NAME, "a name after let") : t;
+        expect(T_ASSIGN, "'='");
+        n = new_node(t->kind == T_LET ? N_LET : N_SET, t->line);
+        n->name = name->start; n->len = name->len;
+        n->a = expr();
+        break;
+    }
+    case T_PRINT: {
+        n = new_node(N_PRINT, t->line);
+        Node **tail = &n->body;
+        do {
+            Node *arg;
+            if (tok->kind == T_STR) { arg = new_node(N_STR, tok->line); arg->name = tok->start; arg->len = tok->len; tok++; }
+            else arg = expr();
+            *tail = arg; tail = &arg->next;
+        } while (match(T_COMMA));
+        break;
+    }
+    case T_IF:
+    case T_WHILE:
+        n = new_node(t->kind == T_IF ? N_IF : N_WHILE, t->line);
+        n->a = expr();
+        end_of_line();
+        n->body = block();
+        if (t->kind == T_IF && match(T_ELSE)) { end_of_line(); n->alt = block(); }
+        if (!match(T_END)) fail(tok->line, "missing 'end' for the %s on line %d", t->kind == T_IF ? "if" : "while", t->line);
+        break;
+    default:
+        fail(t->line, "a statement can't start with %s", describe(t));
+    }
+    end_of_line();
+    return n;
+}
+
+static Node *block(void) {                             // statements up to end, else or the end of the program
+    Node *first = NULL, **tail = &first;
+    for (;;) {
+        while (match(T_NEWLINE)) {}
+        if (tok->kind == T_END || tok->kind == T_ELSE || tok->kind == T_EOF) return first;
+        Node *s = statement();
+        *tail = s; tail = &s->next;
+    }
+}
+
+static Node *parse(Token *toks) {
+    tok = toks;
+    Node *program = block();
+    if (tok->kind != T_EOF) fail(tok->line, "%s without a matching if or while", describe(tok));
+    return program;
+}
+
+// ---------- evaluator: walk the tree ----------
+typedef struct { const char *name; int len; int64_t value; } Var;
+static Var vars[64];
+static int nvars;
+static long steps;
+
+static Var *find(const char *name, int len) {
+    for (int i = 0; i < nvars; i++)
+        if (vars[i].len == len && memcmp(vars[i].name, name, (size_t)len) == 0) return &vars[i];
+    return NULL;
+}
+
+static int64_t eval(const Node *n) {
+    switch (n->kind) {
+    case N_NUM: return n->num;
+    case N_VAR: {
+        Var *v = find(n->name, n->len);
+        if (!v) fail(n->line, "'%.*s' is not defined", n->len, n->name);
+        return v->value;
+    }
+    case N_NEG: {
+        int64_t x = eval(n->a);
+        if (x == INT64_MIN) fail(n->line, "integer overflow in -(%lld)", (long long)x);
+        return -x;
+    }
+    case N_BIN: {
+        int64_t x = eval(n->a), y = eval(n->b), r;
+        int overflow = 0;
+        switch (n->op) {                               // signed overflow is UB in C, so check first
+        case T_PLUS:  overflow = __builtin_add_overflow(x, y, &r); break;
+        case T_MINUS: overflow = __builtin_sub_overflow(x, y, &r); break;
+        case T_STAR:  overflow = __builtin_mul_overflow(x, y, &r); break;
+        case T_SLASH: case T_PERCENT:
+            if (y == 0) fail(n->line, "division by zero");
+            overflow = x == INT64_MIN && y == -1;
+            r = overflow ? 0 : n->op == T_SLASH ? x / y : x % y;
+            break;
+        case T_EQ: return x == y;
+        case T_NE: return x != y;
+        case T_LT: return x < y;
+        case T_LE: return x <= y;
+        case T_GT: return x > y;
+        case T_GE: return x >= y;
+        default: fail(n->line, "internal error: unknown operator");
+        }
+        if (overflow) fail(n->line, "integer overflow in %lld %s %lld", (long long)x,
+                           n->op == T_PLUS ? "+" : n->op == T_MINUS ? "-" : n->op == T_STAR ? "*" : "/", (long long)y);
+        return r;
+    }
+    default: fail(n->line, "internal error: not an expression");
+    }
+}
+
+static void tick(int line) {
+    if (++steps > 10000000) fail(line, "stopped after 10 million steps (an endless loop?)");
+}
+
+static void run(const Node *s) {
+    for (; s; s = s->next) {
+        tick(s->line);
+        switch (s->kind) {
+        case N_LET: {
+            int64_t v = eval(s->a);
+            Var *x = find(s->name, s->len);
+            if (!x) {
+                if (nvars == 64) fail(s->line, "too many variables");
+                x = &vars[nvars++];
+                x->name = s->name; x->len = s->len;
+            }
+            x->value = v;
+            break;
+        }
+        case N_SET: {
+            Var *x = find(s->name, s->len);
+            if (!x) fail(s->line, "'%.*s' is not defined (use let to create it)", s->len, s->name);
+            x->value = eval(s->a);
+            break;
+        }
+        case N_PRINT: {
+            char out[256];
+            int used = 0;
+            for (const Node *a = s->body; a; a = a->next) {          // build the whole line first, so
+                int room = (int)sizeof out - used;                   // an error never leaves half a line
+                int w = a->kind == N_STR ? snprintf(out + used, (size_t)room, "%s%.*s", used ? " " : "", a->len, a->name)
+                                         : snprintf(out + used, (size_t)room, "%s%lld", used ? " " : "", (long long)eval(a));
+                used += w < room ? w : room - 1;
+            }
+            puts(out);
+            break;
+        }
+        case N_IF:
+            if (eval(s->a)) run(s->body); else run(s->alt);
+            break;
+        case N_WHILE:
+            while (eval(s->a)) { tick(s->line); run(s->body); }
+            break;
+        default:
+            fail(s->line, "internal error: not a statement");
+        }
+    }
+}
+
+int main(void) {
+    static char source[1 << 16];
+    size_t n = fread(source, 1, sizeof source - 1, stdin);
+    source[n] = '\0';
+
+    int status = 0;
+    if (setjmp(on_error) == 0) {
+        int count;
+        Token *toks = lex(source, &count);
+        Node *program = parse(toks);
+        printf("[%d tokens, %d nodes, %zu bytes of arena]\n", count, node_count, arena_bytes);
+        run(program);
+    } else {
+        status = 1;
+    }
+    arena_free();
+    return status;
+}
+```
+
+```text
+[218 tokens, 121 nodes, 34160 bytes of arena]
+primes below 100: 25
+gcd(1071, 462) = 21
+27 reaches 1 after 111 steps
+factorial 5 = 120
+factorial 10 = 3628800
+factorial 15 = 1307674368000
+factorial 20 = 2432902008176640000
+error on line 42: integer overflow in 2432902008176640000 * 21
+```
+
+</Run>
+
+The program exits with status 1 after the error, as interpreters do, so scripts that run it can tell it failed. Try your own programs: edit the input, or break things on purpose. Delete an `end`, use a name before `let`, write `print 10 / (5 - 5)`, or make a `while 1` loop. Each gives a one-line message with a line number, and AddressSanitizer stays quiet because the arena is always freed.
+
+<Callout kind="tip">
+Ideas for growing Tally into your own language: `and` and `or` (Ex 1 shows the idea), functions with parameters and a call stack of variable tables, strings as values, arrays, and reading the program from a file named on the command line. Write a test table for each feature before you build it.
+</Callout>
+
+## Check yourself
+
+<Quiz q={[
+{q:"Why does Tally store tokens and tree nodes in an arena?", o:["Arenas are the only way to allocate structs","All of them live exactly as long as the program runs, so one owner can free them in one call, even after an error jumps back to main","The arena makes the program use less memory than malloc in every case","Because malloc cannot allocate structs with pointers"], a:1, w:"Nodes are created in a burst and all die together. That makes them a perfect fit for an arena, and it makes longjmp safe: nothing is lost when the stack unwinds."},
+{q:"In precedence climbing, what does parsing the right side with min set one higher achieve?", o:["It makes * bind tighter than +","It makes operators of the same level group to the left, so 10 - 4 - 3 means (10 - 4) - 3","It makes the parser faster","It allows brackets"], a:1, w:"With min unchanged, the recursive call would swallow the next - too, giving 10 - (4 - 3) = 9. The table test catches exactly this."},
+{q:"What does longjmp skip that a C++ exception would do?", o:["Nothing, they are the same","Restoring the stack pointer","Cleanup on the way out: no destructors and no free calls run in the functions it jumps over","Printing an error message"], a:2, w:"longjmp just restores saved registers. Anything those functions allocated must be owned somewhere else, which here is the arena."},
+{q:"Why does the interpreter check x * y for overflow instead of just computing it?", o:["Overflow is impossible with int64_t","Signed overflow is undefined behaviour in C, so the interpreter itself would have a bug, and the user would get a wrong answer or worse","Checking makes multiplication faster","Because printf can't print big numbers"], a:1, w:"An interpreter runs untrusted programs, so it must handle every input without UB. __builtin_mul_overflow, or ckd_mul in C23, does the check correctly."},
+{q:"The random tests passed but the table test caught the grouping bug. Why?", o:["Random tests are always weaker","The random generator wrapped every operation in brackets, so it never produced a case where grouping mattered","The bug was in the random generator","The table tests run first"], a:1, w:"Each kind of test has blind spots. A generator that also wrote unbracketed expressions would catch it too: that's a good improvement to make."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Comparisons and short-circuit and/or
+
+Extend the Step 3 evaluator with the comparison operators and with `&&` and `||`, where `&&` binds tighter than `||` and both bind looser than comparisons. They must short-circuit: `0 && 1 / 0` is 0 with no error, because the right side is never evaluated. It still has to be parsed, so `0 && (1 +` is an error. Write the tests first.
+
+<details>
+<summary>Show a solution</summary>
+
+A `live` flag does it. When the left side decides the answer, the evaluator parses the right side with `live` set to 0: it reads every token and reports syntax errors, but computes nothing and reports no maths errors. This is how a tree-walking interpreter would skip a subtree, done without a tree.
+
+<Run title="Short-circuit operators, with tests">
+
+```c
+#include <ctype.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// The Step 4 evaluator, extended with comparisons and short-circuit && and ||.
+// While live is 0 it still parses, but computes nothing and reports no maths errors.
+static const char *p;
+static jmp_buf on_error;
+static const char *error;
+static int live = 1;
+
+_Noreturn static void fail(const char *msg) { error = msg; longjmp(on_error, 1); }
+
+static void skip_spaces(void) { while (*p == ' ') p++; }
+
+static int64_t expr(int min);
+
+static int64_t primary(void) {
+    skip_spaces();
+    if (*p == '(') {
+        p++;
+        int64_t v = expr(1);
+        skip_spaces();
+        if (*p != ')') fail("expected ')'");
+        p++;
+        return v;
+    }
+    if (*p == '-') {
+        p++;
+        int64_t v = primary();
+        if (!live) return 0;
+        if (v == INT64_MIN) fail("overflow");
+        return -v;
+    }
+    if (!isdigit((unsigned char)*p)) fail("expected a number");
+    int64_t v = 0;
+    for (; isdigit((unsigned char)*p); p++) {
+        if (v > (INT64_MAX - (*p - '0')) / 10) fail("number too large");
+        v = v * 10 + (*p - '0');
+    }
+    return v;
+}
+
+// Reads the operator at p, if any: '|' for ||, '&' for &&, 'e' ==, 'n' !=, 'l' <=, 'g' >=, or itself.
+static char peek_op(int *len) {
+    *len = 2;
+    if (p[0] == '|' && p[1] == '|') return '|';
+    if (p[0] == '&' && p[1] == '&') return '&';
+    if (p[0] == '=' && p[1] == '=') return 'e';
+    if (p[0] == '!' && p[1] == '=') return 'n';
+    if (p[0] == '<' && p[1] == '=') return 'l';
+    if (p[0] == '>' && p[1] == '=') return 'g';
+    *len = 1;
+    return *p;
+}
+
+static int precedence(char c) {
+    switch (c) {
+    case '|': return 1;
+    case '&': return 2;
+    case 'e': case 'n': case '<': case '>': case 'l': case 'g': return 3;
+    case '+': case '-': return 4;
+    case '*': case '/': case '%': return 5;
+    default: return 0;
+    }
+}
+
+static int64_t expr(int min) {
+    int64_t left = primary();
+    for (;;) {
+        skip_spaces();
+        int len;
+        char op = peek_op(&len);
+        int prec = precedence(op);
+        if (prec == 0 || prec < min) return left;
+        p += len;
+        if (op == '&' || op == '|') {
+            int decided = op == '&' ? left == 0 : left != 0;  // the left side settles it
+            int was_live = live;
+            if (decided) live = 0;                     // parse the right side, but don't run it
+            int64_t right = expr(prec + 1);
+            live = was_live;
+            left = decided ? op == '|' : right != 0;
+            continue;
+        }
+        int64_t right = expr(prec + 1), r = 0;
+        if (!live) { left = 0; continue; }
+        int bad = 0;
+        switch (op) {
+        case 'e': r = left == right; break;
+        case 'n': r = left != right; break;
+        case '<': r = left < right; break;
+        case '>': r = left > right; break;
+        case 'l': r = left <= right; break;
+        case 'g': r = left >= right; break;
+        case '+': bad = __builtin_add_overflow(left, right, &r); break;
+        case '-': bad = __builtin_sub_overflow(left, right, &r); break;
+        case '*': bad = __builtin_mul_overflow(left, right, &r); break;
+        default:
+            if (right == 0) fail("division by zero");
+            bad = left == INT64_MIN && right == -1;
+            if (!bad) r = op == '/' ? left / right : left % right;
+        }
+        if (bad) fail("overflow");
+        left = r;
+    }
+}
+
+// Returns 1 and sets *out on success; returns 0 and sets *err on failure.
+static int calc(const char *src, int64_t *out, const char **err) {
+    p = src;
+    live = 1;
+    if (setjmp(on_error)) { *err = error; return 0; }
+    int64_t v = expr(1);
+    skip_spaces();
+    if (*p != '\0') fail("unexpected text");
+    *out = v;
+    return 1;
+}
+
+// ---- table-driven tests: one row per case, including the error cases ----
+static int passed, failed;
+
+static void check(const char *src, int ok, int64_t want, const char *want_err) {
+    int64_t got = 0;
+    const char *err = NULL;
+    int r = calc(src, &got, &err);
+    if (r == ok && (ok ? got == want : strcmp(err, want_err) == 0)) { passed++; return; }
+    failed++;
+    printf("FAIL %-22s want %s%lld got %s", src, ok ? "" : want_err, ok ? (long long)want : 0LL, r ? "" : err);
+    if (r) printf("%lld", (long long)got);
+    printf("\n");
+}
+
+static void table_tests(void) {
+    static const struct { const char *src; int ok; int64_t want; const char *err; } cases[] = {
+        { "1 + 2 * 3", 1, 7, NULL },                // the old cases still pass
+        { "10 - 4 - 3", 1, 3, NULL },
+        { "1 / 0", 0, 0, "division by zero" },
+        { "3 < 5", 1, 1, NULL },
+        { "3 >= 5", 1, 0, NULL },
+        { "2 + 2 == 4", 1, 1, NULL },               // + binds tighter than ==
+        { "1 != 1 || 7 > 6", 1, 1, NULL },
+        { "1 || 0 && 0", 1, 1, NULL },              // && binds tighter than ||
+        { "0 && 1 / 0", 1, 0, NULL },               // short circuit: 1 / 0 never runs
+        { "1 || 1 / 0", 1, 1, NULL },
+        { "0 || 1 / 0", 0, 0, "division by zero" }, // but here it must run
+        { "0 && (1 +", 0, 0, "expected a number" }, // skipped code is still parsed
+        { "5 && 7", 1, 1, NULL },                   // results are 0 or 1
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        check(cases[i].src, cases[i].ok, cases[i].want, cases[i].err);
+}
+
+int main(void) {
+    table_tests();
+    printf("table tests: %d passed, %d failed\n", passed, failed);
+    return failed != 0;
+}
+```
+
+```text
+table tests: 13 passed, 0 failed
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Capstone option: a memory allocator
+
+Write `my_malloc` and `my_free` over a static 64 KB array. Each block has a header holding its size and whether it's free. Allocate with first fit and split big blocks. On free, merge with free neighbours so the heap doesn't fragment. Return memory aligned to 16 bytes. Then write a stress test: 200,000 random allocations and frees, filling each block with a pattern and checking it's intact before freeing, and a function that walks the heap and checks every rule.
+
+<details>
+<summary>Show a solution</summary>
+
+Storing the previous block's size in each header makes merging backwards a constant-time step. `alignas(16)` on the first field pads the header to 32 bytes, which keeps every returned pointer aligned. The checker runs every 1,000 steps, so a bug shows up close to where it happened. K 5 shows how glibc's real `malloc` extends these ideas with size classes and per-thread caches.
+
+<Run title="A first-fit allocator with a stress test" flags="-g -fsanitize=address,undefined" check="asan">
+
+```c
+// Capstone option: a first-fit allocator with splitting and coalescing, plus a stress test.
+#include <stdalign.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// Every block starts with a header. Blocks sit end to end, so the next block is at
+// (char *)h + h->size; prev_size lets us find the block before, for merging.
+typedef struct Header {
+    alignas(16) size_t size; // whole block, header included, a multiple of 16; alignas pads
+                             // the header to 32 bytes so the memory after it is 16-aligned too
+    size_t prev_size;   // size of the block just before this one, 0 for the first
+    int free;
+    int magic;          // catches frees of pointers that never came from us
+} Header;
+
+enum { HEAP_SIZE = 1 << 16, ALIGN = 16, MAGIC = 0x5AFE };
+static alignas(16) unsigned char heap[HEAP_SIZE];
+static int ready;
+
+static Header *next_block(Header *h) {
+    unsigned char *n = (unsigned char *)h + h->size;
+    return n < heap + HEAP_SIZE ? (Header *)n : NULL;
+}
+
+static Header *prev_block(Header *h) {
+    return h->prev_size ? (Header *)((unsigned char *)h - h->prev_size) : NULL;
+}
+
+static void init(void) {
+    Header *h = (Header *)heap;
+    *h = (Header){ .size = HEAP_SIZE, .free = 1, .magic = MAGIC };
+    ready = 1;
+}
+
+void *my_malloc(size_t n) {
+    if (!ready) init();
+    if (n == 0 || n > HEAP_SIZE) return NULL;
+    size_t need = (sizeof(Header) + n + ALIGN - 1) / ALIGN * ALIGN;
+    for (Header *h = (Header *)heap; h; h = next_block(h)) {
+        if (!h->free || h->size < need) continue;           // first fit
+        if (h->size - need >= sizeof(Header) + ALIGN) {     // split off the rest
+            Header *rest = (Header *)((unsigned char *)h + need);
+            *rest = (Header){ .size = h->size - need, .prev_size = need, .free = 1, .magic = MAGIC };
+            Header *after = next_block(rest);
+            if (after) after->prev_size = rest->size;
+            h->size = need;
+        }
+        h->free = 0;
+        return h + 1;                                       // memory starts after the header
+    }
+    return NULL;                                            // no block big enough
+}
+
+void my_free(void *p) {
+    if (!p) return;
+    Header *h = (Header *)p - 1;
+    uintptr_t at = (uintptr_t)h, lo = (uintptr_t)heap;   // compare as integers: < on pointers into
+    if (at < lo || at >= lo + HEAP_SIZE || h->magic != MAGIC || h->free) {  // different objects is UB
+        printf("my_free: refused a bad or double free\n");
+        return;
+    }
+    h->free = 1;
+    Header *n = next_block(h);
+    if (n && n->free) {                                     // merge with the next block
+        h->size += n->size;
+        n->magic = 0;
+    }
+    Header *b = prev_block(h);
+    if (b && b->free) {                                     // merge into the previous block
+        b->size += h->size;
+        h->magic = 0;
+        h = b;
+    }
+    n = next_block(h);
+    if (n) n->prev_size = h->size;
+}
+
+// Walks the whole heap and checks every rule the allocator relies on.
+static int check_heap(size_t *free_bytes, int *free_blocks) {
+    size_t total = 0, prev = 0;
+    int last_free = 0;
+    *free_bytes = 0; *free_blocks = 0;
+    for (Header *h = (Header *)heap; h; h = next_block(h)) {
+        if (h->magic != MAGIC || h->size % ALIGN || h->size < sizeof(Header) || h->prev_size != prev) return 0;
+        if (h->free && last_free) return 0;                 // two free blocks in a row: missed merge
+        if (h->free) { *free_bytes += h->size; ++*free_blocks; }
+        last_free = h->free;
+        prev = h->size;
+        total += h->size;
+    }
+    return total == HEAP_SIZE;
+}
+
+int main(void) {
+    enum { SLOTS = 200 };
+    unsigned char *ptr[SLOTS] = { 0 };
+    size_t len[SLOTS] = { 0 };
+    uint32_t seed = 12345;
+    long allocs = 0, failures = 0, corrupt = 0;
+
+    for (int step = 0; step < 200000; step++) {
+        seed = seed * 1103515245u + 12345u;                 // a simple, repeatable random sequence
+        int i = (int)(seed >> 16) % SLOTS;
+        if (ptr[i]) {
+            for (size_t k = 0; k < len[i]; k++)             // is our data still intact?
+                if (ptr[i][k] != (unsigned char)(i + k)) { corrupt++; break; }
+            my_free(ptr[i]);
+            ptr[i] = NULL;
+        } else {
+            len[i] = 1 + (seed >> 8) % 1200;
+            ptr[i] = my_malloc(len[i]);
+            if (!ptr[i]) { failures++; continue; }
+            allocs++;
+            if ((uintptr_t)ptr[i] % ALIGN) { printf("misaligned!\n"); return 1; }
+            for (size_t k = 0; k < len[i]; k++) ptr[i][k] = (unsigned char)(i + k);
+        }
+        size_t fb; int fn;
+        if (step % 1000 == 0 && !check_heap(&fb, &fn)) { printf("heap broken at step %d\n", step); return 1; }
+    }
+    for (int i = 0; i < SLOTS; i++) my_free(ptr[i]);
+
+    size_t free_bytes; int free_blocks;
+    printf("allocations: %ld, out of memory: %ld, corrupted blocks: %ld\n", allocs, failures, corrupt);
+    printf("heap valid after everything is freed: %s\n", check_heap(&free_bytes, &free_blocks) ? "yes" : "NO");
+    printf("free: %zu bytes in %d block (all merged back)\n", free_bytes, free_blocks);
+
+    int x;
+    my_free(&x);                                            // the checks catch misuse too
+    void *p = my_malloc(10);
+    my_free(p);
+    my_free(p);
+    return 0;
+}
+```
+
+```text
+allocations: 93021, out of memory: 14055, corrupted blocks: 0
+heap valid after everything is freed: yes
+free: 65536 bytes in 1 block (all merged back)
+my_free: refused a bad or double free
+my_free: refused a bad or double free
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Capstone option: an HTTP server
+
+Write an HTTP/1.0 server for one machine. It reads a request up to the blank line, checks the request line, and answers `GET /` with a greeting, `GET /hello?name=...` with a personal greeting (decode `+` and `%XX`), any other path with 404, other methods with 405 and anything unreadable with 400. Test it from a client in the same program, as in C 10's echo server.
+
+<details>
+<summary>Show a solution</summary>
+
+Every length is bounded: the request buffer, the `%7s %255s %15s` widths in `sscanf`, and the decoded name. The server never trusts the client. On your own computer, change the server loop to run forever, print the port, and open the address in a browser. Never put an experimental server on the open internet.
+
+<Run title="A small HTTP server and a test client">
+
+```c
+// Capstone option: a small HTTP/1.0 server, tested by a client in the same program.
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+// Reads until the blank line that ends the headers. Returns the length, or -1.
+static int read_request(int fd, char *buf, int size) {
+    int used = 0;
+    while (used < size - 1) {
+        ssize_t n = read(fd, buf + used, (size_t)(size - 1 - used));
+        if (n <= 0) return -1;
+        used += (int)n;
+        buf[used] = '\0';
+        if (strstr(buf, "\r\n\r\n")) return used;
+    }
+    return -1;                                              // headers too big
+}
+
+// Decodes %41 and + in a query value, writing at most size - 1 bytes.
+static void url_decode(const char *s, char *out, size_t size) {
+    size_t n = 0;
+    while (*s && *s != '&' && n + 1 < size) {
+        if (*s == '+') { out[n++] = ' '; s++; }
+        else if (*s == '%' && isxdigit((unsigned char)s[1]) && isxdigit((unsigned char)s[2])) {
+            char hex[3] = { s[1], s[2], '\0' };
+            out[n++] = (char)strtol(hex, NULL, 16);
+            s += 3;
+        } else out[n++] = *s++;
+    }
+    out[n] = '\0';
+}
+
+static void respond(int fd, int code, const char *reason, const char *body) {
+    dprintf(fd, "HTTP/1.0 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\n\r\n%s",
+            code, reason, strlen(body), body);
+}
+
+static void handle(int fd) {
+    char req[4096], method[8], path[256], version[16];
+    if (read_request(fd, req, sizeof req) < 0) { respond(fd, 400, "Bad Request", "incomplete request\n"); return; }
+    if (sscanf(req, "%7s %255s %15s", method, path, version) != 3 || strncmp(version, "HTTP/", 5) != 0) {
+        respond(fd, 400, "Bad Request", "could not read the request line\n");
+        return;
+    }
+    if (strcmp(method, "GET") != 0) { respond(fd, 405, "Method Not Allowed", "only GET is supported\n"); return; }
+    char body[512];
+    if (strcmp(path, "/") == 0) {
+        respond(fd, 200, "OK", "Hello from a server written in C.\n");
+    } else if (strncmp(path, "/hello?name=", 12) == 0) {
+        char name[64];
+        url_decode(path + 12, name, sizeof name);
+        snprintf(body, sizeof body, "Hello, %s!\n", name);
+        respond(fd, 200, "OK", body);
+    } else {
+        snprintf(body, sizeof body, "nothing at %.200s\n", path);
+        respond(fd, 404, "Not Found", body);
+    }
+}
+
+// The client: send one raw request, print the status line and body of the reply.
+static void fetch(const struct sockaddr_in *addr, const char *request) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0 || connect(sock, (const struct sockaddr *)addr, sizeof *addr) < 0) { perror("connect"); exit(1); }
+    if (write(sock, request, strlen(request)) < 0) { perror("write"); exit(1); }
+    char reply[2048];
+    int used = 0;
+    ssize_t n;
+    while (used < (int)sizeof reply - 1 && (n = read(sock, reply + used, sizeof reply - 1 - (size_t)used)) > 0)
+        used += (int)n;                                    // HTTP/1.0: the server closes when done
+    reply[used] = '\0';
+    close(sock);
+    char *body = strstr(reply, "\r\n\r\n");
+    printf("%-40.*s -> %.*s | %s", (int)strcspn(request, "\r"), request,
+           (int)strcspn(reply, "\r"), reply, body ? body + 4 : "(no body)\n");
+}
+
+int main(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(0), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t len = sizeof addr;
+    if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(listener, 8) < 0) {
+        perror("setup"); return 1;
+    }
+    getsockname(listener, (struct sockaddr *)&addr, &len);
+
+    const char *requests[] = {
+        "GET / HTTP/1.0\r\n\r\n",
+        "GET /hello?name=Ada+Lovelace HTTP/1.0\r\nUser-Agent: test\r\n\r\n",
+        "GET /hello?name=%C3%89mile HTTP/1.0\r\n\r\n",
+        "GET /secret.txt HTTP/1.0\r\n\r\n",
+        "DELETE / HTTP/1.0\r\n\r\n",
+        "HELLO\r\n\r\n",
+    };
+    int count = (int)(sizeof requests / sizeof requests[0]);
+
+    fflush(stdout);
+    pid_t server = fork();
+    if (server == 0) {                                     // the server: one request per connection
+        for (int i = 0; i < count; i++) {
+            int conn = accept(listener, NULL, NULL);
+            if (conn < 0) _exit(100);
+            handle(conn);
+            close(conn);
+        }
+        _exit(count);
+    }
+    close(listener);
+    for (int i = 0; i < count; i++) fetch(&addr, requests[i]);
+    int status;
+    waitpid(server, &status, 0);
+    printf("server answered %d requests\n", WEXITSTATUS(status));
+    return 0;
+}
+```
+
+```text
+GET / HTTP/1.0                           -> HTTP/1.0 200 OK | Hello from a server written in C.
+GET /hello?name=Ada+Lovelace HTTP/1.0    -> HTTP/1.0 200 OK | Hello, Ada Lovelace!
+GET /hello?name=%C3%89mile HTTP/1.0      -> HTTP/1.0 200 OK | Hello, Émile!
+GET /secret.txt HTTP/1.0                 -> HTTP/1.0 404 Not Found | nothing at /secret.txt
+DELETE / HTTP/1.0                        -> HTTP/1.0 405 Method Not Allowed | only GET is supported
+HELLO                                    -> HTTP/1.0 400 Bad Request | could not read the request line
+server answered 6 requests
+```
+
+</Run>
+
+</details>
+</div>
