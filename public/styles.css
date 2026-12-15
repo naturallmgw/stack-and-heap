@@ -364,3 +364,4 @@ summary{cursor:pointer;font:700 13px var(--mono);letter-spacing:.06em;text-trans
   *,*::before,*::after{animation:none!important;transition:none!important}
   .term{transform:none}
 }
+code,pre,.astro-code{font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}

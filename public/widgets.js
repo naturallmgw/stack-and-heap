@@ -307,6 +307,7 @@ function runner(el){
       if(j.didExecute===false||(build.code&&build.code!==0)){text=bErr||t(j.stderr)||'The program did not build.';out.classList.add('err');st.textContent='It did not compile. The messages are below.'}
       else{text=t(j.stdout);const e=t(j.stderr);if(e)text+=(text?'\n':'')+e;if(bErr)text=bErr+'\n'+text;
         st.textContent=`Exit code ${j.code}`+(j.code?' (not 0, so the program reported an error or crashed)':'')+'.';if(j.code)out.classList.add('err')}
+      text=text.replace(/\x1b\[[0-9;]*m/g,'').replace(/\/app\//g,'').replace(/\nShadow bytes around the buggy address:[\s\S]*?(?=\n==\d+==ABORTING|$)/,'\n(shadow byte map trimmed)');
       outCode.textContent=text||'(no output)';out.dataset.live='1';
     }catch(e){st.textContent='Compiler Explorer could not be reached just now. The output shown is from our own run.'}
     rb.disabled=false;
