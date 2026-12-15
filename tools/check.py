@@ -31,7 +31,7 @@ def check_file(path):
         n += 1
         cpp = props.get('lang', 'c') == 'cpp'
         with tempfile.TemporaryDirectory() as d:
-            f = os.path.join(d, 'main.cpp' if cpp else 'main.c')
+            f = os.path.join(d, 'example.cpp' if cpp else 'example.c')
             open(f, 'w').write(code + '\n')
             exe = os.path.join(d, 'a.out')
             cmd = (['g++', '-std=c++23'] if cpp else ['gcc', '-std=c17']) + ['-O2', '-Wall', '-Wextra', f, '-o', exe] + props.get('flags', '').split()

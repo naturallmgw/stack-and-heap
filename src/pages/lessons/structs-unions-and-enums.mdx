@@ -1,0 +1,661 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Structs, unions and enums"
+track: c
+num: 2
+module: c2
+meta: C · Intermediate · about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Real programs work with records, not loose variables: a point, a packet, a student. This lesson covers how C groups data into structs, how the compiler lays them out in memory with padding and alignment, designated initialisers, typedef, bit-fields, unions, enums, and the tagged union, which is C's way to say \"one of several kinds\"."
+next:
+  href: lessons/strings-done-safely/
+  label: "Next: strings done safely"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Fields in a row, with gaps
+
+<Fig name="c2-layout" wide caption="<b>Top:</b> the same three fields take 12 bytes in one order and 8 in another. Each <code>int</code> must start at a multiple of 4, so the compiler inserts padding (dashed) before it, and pads the end so an array of structs keeps every element aligned. <b>Bottom:</b> a union overlays its members in the same bytes; it's as big as its largest member, and only one member holds a value at a time." />
+
+Three ideas carry this lesson:
+
+1. **A struct is its fields in order, plus padding.** Fields are stored in the order you declare them. The compiler adds gaps so that each field sits at an address its type requires, so `sizeof` a struct is often more than the sum of its fields. Ordering fields from largest to smallest usually removes most of the padding.
+2. **Structs are values.** Assigning one struct to another copies every byte, and passing one to a function copies it too. Pass a pointer (`const` if you only read) when the struct is large or the function must change it.
+3. **Unions plus an enum make a variant.** A union can hold one of several types in the same space; an enum tag records which one is live. Together they're the C version of what other languages call sum types or variants, and every switch over the tag should handle every case.
+
+## <span class="sec-tag">The theory</span>Records in C
+
+### Declaring and initialising
+
+```c
+struct point { double x, y; };
+
+struct point a = { 1.0, 2.0 };           // positional
+struct point b = { .y = 5.0, .x = 3.0 }; // designated (C99): by name, any order
+struct point c = { .x = 1.0 };           // members not mentioned are zero
+struct point d = { 0 };                  // everything zero
+```
+
+Designated initialisers are the safest style: they still work if someone adds or reorders fields, and they document themselves. Access fields with `.` on a struct and `->` on a pointer to one: `p->x` means `(*p).x`.
+
+### typedef
+
+`typedef struct point Point;` lets you write `Point` instead of `struct point`. Many codebases write `typedef struct { ... } Point;` in one go. A self-referencing struct (a list node) needs its tag, because the typedef name doesn't exist yet inside the braces: `typedef struct node { int v; struct node *next; } Node;`.
+
+### Layout, padding and alignment
+
+Every type has an **alignment**: its address must be a multiple of that number. On common 64-bit systems `char` is 1, `short` 2, `int` and `float` 4, and `double`, `long` and pointers 8. Inside a struct:
+
+- each field starts at the next offset that suits its alignment, so padding may come before it;
+- the struct's alignment is the largest of its fields' alignments;
+- the total size is rounded up to that alignment, so arrays of the struct stay aligned.
+
+`offsetof(type, field)` from `<stddef.h>` tells you where a field starts, and `_Alignof(type)` (C11; `alignof` in C23) gives a type's alignment. Never assume a layout; print it or `static_assert` it.
+
+Padding matters in three places: memory use (millions of structs), binary files and network packets (the bytes on the wire have no padding), and comparing structs with `memcmp`, which compares the padding bytes too, and those hold garbage.
+
+### Bit-fields
+
+`unsigned ready : 1;` declares a field one bit wide. Bit-fields pack flags tightly, but almost everything about their layout (bit order, whether they cross a byte) is up to the compiler. Use them for in-memory flags; for bits that must match a file format or hardware register, use masks and shifts on a fixed-width integer instead.
+
+### Enums
+
+`enum colour { RED, GREEN, BLUE };` creates named integer constants 0, 1, 2; you can also set values: `enum { KB = 1024, MB = KB * 1024 };`. An enum variable is just an integer underneath, so C won't stop you storing 7 in it. Turn on `-Wswitch` (part of `-Wall`) and GCC warns when a `switch` over an enum misses a case, as long as you leave out `default`.
+
+### Unions and tagged unions
+
+```c
+typedef enum { NUM, STR, ERR } Kind;
+typedef struct {
+    Kind kind;               // which member of u is live
+    union { double num; const char *str; int code; } u;
+} Value;
+```
+
+All members of a union start at offset 0. Writing one and reading another is called type punning; C allows it for unions, but the bits you get depend on the machine. The disciplined use is the **tagged union** above: set the tag whenever you set a member, and switch on the tag before reading.
+
+<Callout kind="core">
+Alignment exists because the CPU loads memory in aligned chunks. An 8-byte load from an address divisible by 8 touches one cache line; a misaligned one may touch two, run slower, or (on some ARM and older chips) fault. The compiler's padding rules come from the platform's ABI document, which is why code compiled by different compilers on the same system agrees on layout and can call each other. Core 4 covers the ABI, and Core 3 shows how structs sit in memory.
+</Callout>
+
+## <span class="sec-tag">The code</span>Structs in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer (x86-64 Linux, where the sizes printed below are standard).
+
+<Run title="1. Declaring, initialising, copying">
+
+```c
+#include <stdio.h>
+
+typedef struct {
+    char   name[16];
+    int    age;
+    double height_m;
+} Person;
+
+void birthday(Person *p) { p->age++; }            // changes the caller's struct
+void show(const Person *p) {                      // reads it, no copy
+    printf("%-8s %3d  %.2f m\n", p->name, p->age, p->height_m);
+}
+
+int main(void) {
+    Person a = { .name = "Ada", .age = 36, .height_m = 1.65 };
+    Person b = a;                  // copies every field, including the array
+    b.name[0] = 'E';               // "Eda": a is unchanged
+    birthday(&a);
+    show(&a);
+    show(&b);
+
+    Person empty = { 0 };
+    show(&empty);
+    printf("sizeof(Person) = %zu\n", sizeof(Person));
+    return 0;
+}
+```
+
+```text
+Ada       37  1.65 m
+Eda       36  1.65 m
+           0  0.00 m
+sizeof(Person) = 32
+```
+
+</Run>
+
+Struct assignment copies arrays inside the struct, even though you can't assign one array to another directly. That's sometimes a handy trick, and sometimes an expensive surprise when a struct holds a large array.
+
+<Run title="2. Padding, offsetof and field order">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+
+struct A { char tag; int count; char flag; };
+struct B { int count; char tag; char flag; };
+struct C { char c; double d; short s; };
+struct D { double d; short s; char c; };
+
+int main(void) {
+    printf("struct A: size %zu  tag@%zu count@%zu flag@%zu\n", sizeof(struct A),
+           offsetof(struct A, tag), offsetof(struct A, count), offsetof(struct A, flag));
+    printf("struct B: size %zu  count@%zu tag@%zu flag@%zu\n", sizeof(struct B),
+           offsetof(struct B, count), offsetof(struct B, tag), offsetof(struct B, flag));
+    printf("struct C: size %zu   struct D: size %zu\n", sizeof(struct C), sizeof(struct D));
+    printf("alignments: char %zu, short %zu, int %zu, double %zu, pointer %zu\n",
+           _Alignof(char), _Alignof(short), _Alignof(int), _Alignof(double), _Alignof(void *));
+    printf("an array of 1000 struct C wastes %zu bytes compared to struct D\n",
+           1000 * (sizeof(struct C) - sizeof(struct D)));
+    return 0;
+}
+```
+
+```text
+struct A: size 12  tag@0 count@4 flag@8
+struct B: size 8  count@0 tag@4 flag@5
+struct C: size 24   struct D: size 16
+alignments: char 1, short 2, int 4, double 8, pointer 8
+an array of 1000 struct C wastes 8000 bytes compared to struct D
+```
+
+</Run>
+
+<Run title="3. Enums and a switch that covers every case">
+
+```c
+#include <stdio.h>
+
+typedef enum { MON, TUE, WED, THU, FRI, SAT, SUN, DAY_COUNT } Day;
+
+static const char *const DAY_NAME[DAY_COUNT] = {
+    [MON] = "Monday", [TUE] = "Tuesday", [WED] = "Wednesday", [THU] = "Thursday",
+    [FRI] = "Friday", [SAT] = "Saturday", [SUN] = "Sunday",
+};
+
+int is_weekend(Day d) {
+    switch (d) {                   // no default: -Wall warns if a day is missing
+    case SAT: case SUN:
+        return 1;
+    case MON: case TUE: case WED: case THU: case FRI:
+        return 0;
+    case DAY_COUNT:
+        break;
+    }
+    return -1;
+}
+
+typedef enum { PERM_READ = 1 << 0, PERM_WRITE = 1 << 1, PERM_EXEC = 1 << 2 } Perm;
+
+int main(void) {
+    for (Day d = MON; d < DAY_COUNT; d++)
+        printf("%-9s %s\n", DAY_NAME[d], is_weekend(d) ? "weekend" : "weekday");
+
+    unsigned perms = PERM_READ | PERM_EXEC;         // flags combine with |
+    printf("read %s, write %s, exec %s\n",
+           perms & PERM_READ ? "yes" : "no", perms & PERM_WRITE ? "yes" : "no",
+           perms & PERM_EXEC ? "yes" : "no");
+    printf("sizeof(Day) = %zu, SUN = %d\n", sizeof(Day), SUN);
+    return 0;
+}
+```
+
+```text
+Monday    weekday
+Tuesday   weekday
+Wednesday weekday
+Thursday  weekday
+Friday    weekday
+Saturday  weekend
+Sunday    weekend
+read yes, write no, exec yes
+sizeof(Day) = 4, SUN = 6
+```
+
+</Run>
+
+Two enum habits shown here: a final `DAY_COUNT` member gives you the number of values for free, and designated array initialisers (`[MON] = "Monday"`) keep the names table matched to the enum even if someone reorders it. Powers of two make enum values usable as combinable flags.
+
+<Run title="4. Bit-fields for compact flags" check="nowarn">
+
+```c
+#include <stdio.h>
+
+typedef struct {
+    unsigned visible   : 1;
+    unsigned selected  : 1;
+    unsigned dirty     : 1;
+    unsigned layer     : 4;     // 0..15
+    unsigned opacity   : 7;     // 0..127
+} Flags;
+
+typedef struct {
+    unsigned char visible, selected, dirty, layer, opacity;
+} Loose;
+
+int main(void) {
+    Flags f = { .visible = 1, .layer = 9, .opacity = 100 };
+    f.dirty = 1;
+    f.layer = 17;               // too big for 4 bits: wraps to 1 (GCC warns for constants)
+    printf("visible %u selected %u dirty %u layer %u opacity %u\n",
+           f.visible, f.selected, f.dirty, f.layer, f.opacity);
+    printf("sizeof(Flags) = %zu, sizeof(Loose) = %zu\n", sizeof(Flags), sizeof(Loose));
+    return 0;
+}
+```
+
+```text
+visible 1 selected 0 dirty 1 layer 1 opacity 100
+sizeof(Flags) = 4, sizeof(Loose) = 5
+```
+
+</Run>
+
+The `f.layer = 17` line stores only the low 4 bits, so it becomes 1. GCC warns about it because 17 is a constant; with a variable it would wrap silently. That's the bit-field trade: compact storage, but values are quietly cut down to size, and you can't take the address of a bit-field.
+
+<Run title="5. A tagged union: one value, several kinds">
+
+```c
+#include <stdio.h>
+
+typedef enum { V_INT, V_REAL, V_TEXT, V_NONE } Kind;
+
+typedef struct {
+    Kind kind;
+    union {
+        long        i;
+        double      r;
+        const char *s;
+    } as;
+} Value;
+
+Value make_int(long i)          { return (Value){ .kind = V_INT,  .as.i = i }; }
+Value make_real(double r)       { return (Value){ .kind = V_REAL, .as.r = r }; }
+Value make_text(const char *s)  { return (Value){ .kind = V_TEXT, .as.s = s }; }
+Value make_none(void)           { return (Value){ .kind = V_NONE }; }
+
+void print_value(Value v) {
+    switch (v.kind) {
+    case V_INT:  printf("int %ld\n", v.as.i); break;
+    case V_REAL: printf("real %g\n", v.as.r); break;
+    case V_TEXT: printf("text \"%s\"\n", v.as.s); break;
+    case V_NONE: printf("none\n"); break;
+    }
+}
+
+int main(void) {
+    Value row[] = { make_int(42), make_text("hello"), make_real(2.5), make_none() };
+    for (size_t i = 0; i < sizeof row / sizeof row[0]; i++) print_value(row[i]);
+    printf("sizeof(Value) = %zu (tag %zu + padding + union %zu)\n",
+           sizeof(Value), sizeof(Kind), sizeof(row[0].as));
+    return 0;
+}
+```
+
+```text
+int 42
+text "hello"
+real 2.5
+none
+sizeof(Value) = 16 (tag 4 + padding + union 8)
+```
+
+</Run>
+
+`(Value){ ... }` is a **compound literal**: a struct value written inline, here with designated initialisers. It makes small constructor functions like `make_int` one line each.
+
+<Run title="6. memcmp on structs compares the padding too">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+
+typedef struct { char tag; int value; } Item;     // 3 padding bytes after tag
+
+bool item_equal(const Item *a, const Item *b) {    // compare field by field
+    return a->tag == b->tag && a->value == b->value;
+}
+
+int main(void) {
+    Item a, b;
+    memset(&a, 0x00, sizeof a);       // padding is all zeros
+    memset(&b, 0xAB, sizeof b);       // padding is junk
+    a.tag = b.tag = 'x';
+    a.value = b.value = 7;
+
+    printf("fields equal: %s\n", item_equal(&a, &b) ? "yes" : "no");
+    printf("memcmp says:  %s\n", memcmp(&a, &b, sizeof a) == 0 ? "equal" : "different");
+
+    const unsigned char *pa = (const unsigned char *)&a, *pb = (const unsigned char *)&b;
+    printf("bytes of a:"); for (size_t i = 0; i < sizeof a; i++) printf(" %02x", pa[i]);
+    printf("\nbytes of b:"); for (size_t i = 0; i < sizeof b; i++) printf(" %02x", pb[i]);
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+fields equal: yes
+memcmp says:  different
+bytes of a: 78 00 00 00 07 00 00 00
+bytes of b: 78 ab ab ab 07 00 00 00
+```
+
+</Run>
+
+Same fields, different padding bytes, so `memcmp` calls them different. The same problem appears when you `fwrite` a struct to a file or a socket: the padding goes along with it, unwritten and unpredictable, and can even leak old data from memory. Compare and serialise field by field.
+
+## <span class="sec-tag">Build it</span>Parse a binary packet header
+
+The module project reads a binary header from raw bytes, the way network and file-format code does. The trick is **not** to cast the byte buffer to a struct pointer: the struct may have padding the wire format doesn't, the bytes may not be aligned, and the byte order may differ from the machine's. Instead, read each field from the bytes explicitly.
+
+<Run title="7. Project: a packet header parser">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+
+// Wire format (big-endian, no padding), 12 bytes:
+//   0  u8   version      (must be 2)
+//   1  u8   type         (1 = DATA, 2 = ACK, 3 = PING)
+//   2  u16  flags        bit 0 = urgent, bit 1 = last fragment
+//   4  u32  sequence
+//   8  u16  payload_len
+//  10  u16  checksum     (sum of bytes 0..9, mod 65536)
+typedef enum { PKT_DATA = 1, PKT_ACK = 2, PKT_PING = 3 } PacketType;
+
+typedef struct {
+    uint8_t    version;
+    PacketType type;
+    uint16_t   flags;
+    uint32_t   sequence;
+    uint16_t   payload_len;
+} Header;
+
+typedef enum { PARSE_OK, PARSE_SHORT, PARSE_VERSION, PARSE_TYPE, PARSE_CHECKSUM } ParseResult;
+
+static const char *const RESULT_TEXT[] = {
+    [PARSE_OK] = "ok", [PARSE_SHORT] = "too short", [PARSE_VERSION] = "bad version",
+    [PARSE_TYPE] = "unknown type", [PARSE_CHECKSUM] = "bad checksum",
+};
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static uint32_t be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+ParseResult parse_header(const uint8_t *buf, size_t len, Header *out) {
+    if (len < 12) return PARSE_SHORT;
+    uint16_t sum = 0;
+    for (int i = 0; i < 10; i++) sum = (uint16_t)(sum + buf[i]);
+    if (sum != be16(buf + 10)) return PARSE_CHECKSUM;
+    if (buf[0] != 2) return PARSE_VERSION;
+    if (buf[1] < PKT_DATA || buf[1] > PKT_PING) return PARSE_TYPE;
+    *out = (Header){
+        .version = buf[0], .type = (PacketType)buf[1], .flags = be16(buf + 2),
+        .sequence = be32(buf + 4), .payload_len = be16(buf + 8),
+    };
+    return PARSE_OK;
+}
+
+void describe(const char *label, const uint8_t *buf, size_t len) {
+    Header h;
+    ParseResult r = parse_header(buf, len, &h);
+    printf("%-10s %s", label, RESULT_TEXT[r]);
+    if (r == PARSE_OK) {
+        static const char *const T[] = { [PKT_DATA] = "DATA", [PKT_ACK] = "ACK", [PKT_PING] = "PING" };
+        printf(": %s seq %u, %u payload bytes%s%s", T[h.type], h.sequence, h.payload_len,
+               h.flags & 1 ? ", urgent" : "", h.flags & 2 ? ", last" : "");
+    }
+    printf("\n");
+}
+
+int main(void) {
+    uint8_t good[12] = { 2, 1, 0x00, 0x03, 0x00, 0x01, 0x00, 0x2A, 0x05, 0xDC, 0, 0 };
+    uint16_t sum = 0;
+    for (int i = 0; i < 10; i++) sum = (uint16_t)(sum + good[i]);
+    good[10] = (uint8_t)(sum >> 8);
+    good[11] = (uint8_t)sum;
+
+    uint8_t corrupt[12], future[12], weird[12];
+    for (int i = 0; i < 12; i++) corrupt[i] = future[i] = weird[i] = good[i];
+    corrupt[7] ^= 0x10;                                   // one flipped bit
+    future[0] = 3;  future[11] = (uint8_t)(future[11] + 1);   // version 3, checksum fixed up
+    weird[1] = 9;   weird[11] = (uint8_t)(weird[11] + 8);     // type 9, checksum fixed up
+
+    describe("good", good, sizeof good);
+    describe("truncated", good, 7);
+    describe("corrupt", corrupt, sizeof corrupt);
+    describe("future", future, sizeof future);
+    describe("weird", weird, sizeof weird);
+    printf("sizeof(Header) in memory = %zu, on the wire = 12\n", sizeof(Header));
+    return 0;
+}
+```
+
+```text
+good       ok: DATA seq 65578, 1500 payload bytes, urgent, last
+truncated  too short
+corrupt    bad checksum
+future     bad version
+weird      unknown type
+sizeof(Header) in memory = 20, on the wire = 12
+```
+
+</Run>
+
+`be16` and `be32` build each number from its bytes with shifts, which works the same whatever the machine's own byte order, and on any alignment. Validation happens before anything is copied into the `Header`, and each failure has its own enum value with a matching message table. The in-memory `Header` is larger than the 12 wire bytes because of padding and the enum, which is fine: it's never written out directly.
+
+## Check yourself
+
+<Quiz q={[
+{q:"struct S { char c; int i; }; What is sizeof(struct S) on x86-64?", o:["5","6","8","16"], a:2, w:"int needs 4-byte alignment, so 3 padding bytes follow c: 1 + 3 + 4 = 8."},
+{q:"Why is reordering fields from largest to smallest a good habit?", o:["It's required by the C standard","It usually removes padding, so the struct is smaller","It makes field access faster in every case","It fixes byte order"], a:1, w:"Each field then starts at an offset that already suits its alignment, so the compiler rarely needs gaps."},
+{q:"Person b = a; where Person contains char name[16]. What happens?", o:["Compile error: arrays can't be assigned","b.name points at a.name","Every byte of a, including the array, is copied into b","Only the first field is copied"], a:2, w:"Struct assignment copies the whole object. The array inside goes with it, so b gets its own copy."},
+{q:"In a tagged union, what is the tag for?", o:["To make the union bigger","To record which member currently holds a value, so code reads the right one","To align the union","To name the union type"], a:1, w:"A union stores one member at a time. The tag says which, and every reader switches on it first."},
+{q:"Why not cast a received byte buffer straight to a struct pointer?", o:["Casts are always illegal","The struct may have padding, need alignment and use a different byte order than the wire format","Structs can't hold integers","It works on all machines, so it's fine"], a:1, w:"The wire format has no padding and a fixed byte order; the struct has neither guarantee. Read fields from the bytes explicitly."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Shrink a struct
+
+This struct describes a sensor reading: `char id; double value; char unit; int64_t time; short status; char valid;`. Print its size, then reorder the fields to make it as small as possible, and print the new size and every field's offset.
+
+<details>
+<summary>Show a solution</summary>
+
+Largest alignment first: the two 8-byte fields, then the `short`, then the three `char`s. The fields add up to 21 bytes, so 24 (the next multiple of 8) is the best possible.
+
+<Run title="Reorder">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+
+struct Before { char id; double value; char unit; int64_t time; short status; char valid; };
+struct After  { double value; int64_t time; short status; char id; char unit; char valid; };
+
+int main(void) {
+    printf("before: %zu bytes\n", sizeof(struct Before));
+    printf("after:  %zu bytes\n", sizeof(struct After));
+    printf("value@%zu time@%zu status@%zu id@%zu unit@%zu valid@%zu\n",
+           offsetof(struct After, value), offsetof(struct After, time),
+           offsetof(struct After, status), offsetof(struct After, id),
+           offsetof(struct After, unit), offsetof(struct After, valid));
+    _Static_assert(sizeof(struct After) == 24, "After should be 24 bytes");
+    return 0;
+}
+```
+
+```text
+before: 40 bytes
+after:  24 bytes
+value@0 time@8 status@16 id@18 unit@19 valid@20
+```
+
+</Run>
+
+The `_Static_assert` makes the build fail if someone later adds a field that grows the struct, which is cheap insurance for structs that are stored by the million.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Shapes as a tagged union
+
+Define a `Shape` that is a circle (radius), a rectangle (width, height) or a triangle (three sides). Write `area` and `name` functions with a `switch` on the tag, and print the total area of an array of shapes. Use Heron's formula for the triangle.
+
+<details>
+<summary>Show a solution</summary>
+
+Each kind gets its own small struct inside the union, so the fields keep meaningful names.
+
+<Run title="Shapes">
+
+```c
+#include <stdio.h>
+#include <math.h>
+
+typedef enum { CIRCLE, RECT, TRIANGLE } ShapeKind;
+
+typedef struct {
+    ShapeKind kind;
+    union {
+        struct { double r; } circle;
+        struct { double w, h; } rect;
+        struct { double a, b, c; } tri;
+    };                                   // anonymous union (C11): access s.circle.r directly
+} Shape;
+
+double area(const Shape *s) {
+    switch (s->kind) {
+    case CIRCLE:   return 3.141592653589793 * s->circle.r * s->circle.r;
+    case RECT:     return s->rect.w * s->rect.h;
+    case TRIANGLE: {
+        double a = s->tri.a, b = s->tri.b, c = s->tri.c, p = (a + b + c) / 2;
+        return sqrt(p * (p - a) * (p - b) * (p - c));
+    }
+    }
+    return 0;
+}
+
+const char *name(ShapeKind k) {
+    switch (k) {
+    case CIRCLE: return "circle";
+    case RECT: return "rectangle";
+    case TRIANGLE: return "triangle";
+    }
+    return "?";
+}
+
+int main(void) {
+    Shape shapes[] = {
+        { .kind = CIRCLE, .circle = { 1.0 } },
+        { .kind = RECT, .rect = { 3.0, 4.0 } },
+        { .kind = TRIANGLE, .tri = { 3.0, 4.0, 5.0 } },
+    };
+    double total = 0;
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
+        double a = area(&shapes[i]);
+        printf("%-9s %8.3f\n", name(shapes[i].kind), a);
+        total += a;
+    }
+    printf("%-9s %8.3f\n", "total", total);
+    return 0;
+}
+```
+
+```text
+circle       3.142
+rectangle   12.000
+triangle     6.000
+total       21.142
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Write the header back out
+
+Add `size_t write_header(const Header *h, uint8_t out[12])` to the project, which encodes a header into the 12 wire bytes, checksum included. Show that parsing what you wrote gives back the same fields.
+
+<details>
+<summary>Show a solution</summary>
+
+Mirror the readers with writers that split each number into bytes, most significant first. A round trip (write, then parse) is the standard test for any encoder.
+
+<Run title="Round trip">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct { uint8_t version, type; uint16_t flags; uint32_t sequence; uint16_t payload_len; } Header;
+
+static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static uint32_t be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+size_t write_header(const Header *h, uint8_t out[12]) {
+    out[0] = h->version;
+    out[1] = h->type;
+    put16(out + 2, h->flags);
+    put32(out + 4, h->sequence);
+    put16(out + 8, h->payload_len);
+    uint16_t sum = 0;
+    for (int i = 0; i < 10; i++) sum = (uint16_t)(sum + out[i]);
+    put16(out + 10, sum);
+    return 12;
+}
+
+int read_header(const uint8_t b[12], Header *h) {
+    uint16_t sum = 0;
+    for (int i = 0; i < 10; i++) sum = (uint16_t)(sum + b[i]);
+    if (sum != be16(b + 10)) return -1;
+    *h = (Header){ b[0], b[1], be16(b + 2), be32(b + 4), be16(b + 8) };
+    return 0;
+}
+
+int main(void) {
+    Header in = { .version = 2, .type = 3, .flags = 2, .sequence = 4000000001u, .payload_len = 512 };
+    uint8_t wire[12];
+    write_header(&in, wire);
+    printf("wire:");
+    for (int i = 0; i < 12; i++) printf(" %02X", wire[i]);
+    printf("\n");
+
+    Header out;
+    if (read_header(wire, &out) != 0) { printf("checksum failed\n"); return 1; }
+    int same = in.version == out.version && in.type == out.type && in.flags == out.flags &&
+               in.sequence == out.sequence && in.payload_len == out.payload_len;
+    printf("round trip %s: seq %u, %u bytes\n", same ? "matches" : "DIFFERS", out.sequence, out.payload_len);
+    return 0;
+}
+```
+
+```text
+wire: 02 03 00 02 EE 6B 28 01 02 00 01 8B
+round trip matches: seq 4000000001, 512 bytes
+```
+
+</Run>
+
+</details>
+</div>

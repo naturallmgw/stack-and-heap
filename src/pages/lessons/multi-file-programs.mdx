@@ -1,0 +1,716 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Multi-file programs"
+track: c
+num: 5
+module: c5
+meta: C · Intermediate · about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Real C programs are many files: modules with headers, compiled separately and joined by the linker, often packed into libraries. This lesson covers translation units, what extern and static really mean, how to write a good header, opaque types for hiding a module's insides, Make and CMake, and static versus shared libraries. The project is a small statistics library and an app that uses it, built with CMake."
+next:
+  href: lessons/function-pointers/
+  label: "Next: function pointers and callbacks"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Compile separately, link by name
+
+<Fig name="c5-linking" wide caption="Each <code>.c</code> file, together with the headers it includes, is a <b>translation unit</b>, compiled on its own into an object file. The object file lists the names it defines and the names it needs. The linker matches every needed name to exactly one definition. A <code>static</code> name never leaves its file." />
+
+Three ideas carry this lesson:
+
+1. **Headers declare, source files define.** A header says what exists (function prototypes, types, `extern` variables) so other files can use it. The definitions (function bodies, variables with storage) go in exactly one `.c` file. Breaking this rule gives "multiple definition" errors at link time.
+2. **`static` at file level means private.** A `static` function or global is visible only inside its translation unit. Make everything `static` unless another file needs it; the header is then the module's whole public interface.
+3. **Builds are graphs.** Changing one `.c` file means recompiling that file and relinking; changing a header means recompiling every file that includes it. Make and CMake track this so you don't have to.
+
+Programs on this page run in the browser as single files. Where a real project would split them, the files are shown separately with the commands to build them on your own computer.
+
+## <span class="sec-tag">The theory</span>How the pieces connect
+
+### Translation units and linkage
+
+The compiler sees one translation unit at a time and never looks at the others. A name declared at file level has **linkage**:
+
+- **External linkage** (the default for functions and globals): the name is shared across the whole program. The linker connects every use to its one definition.
+- **Internal linkage** (`static` at file level): the name belongs to this translation unit only. Two files can each have a `static int count;` and they're different variables.
+- **No linkage**: local variables. A `static` local is different again: it lives for the whole program but is still only visible inside its function.
+
+### extern
+
+`extern int verbose;` declares a variable without creating it: "this exists somewhere; the linker will find it". Exactly one `.c` file must then define it: `int verbose = 0;`. Function prototypes are `extern` by default, so the keyword is never needed on them.
+
+### Writing a header
+
+A good header has an include guard; includes only what it needs to compile on its own; declares functions, types, `enum`s and macros; and defines nothing that takes storage. The `.c` file for the module includes its own header first, so the compiler checks that the prototypes match the definitions, and so you notice if the header is missing an include.
+
+### Opaque types
+
+A header can declare `typedef struct Counter Counter;` without saying what's inside. Users can hold `Counter *` pointers and pass them to your functions, but can't touch the fields or even know the size; only `counter.c` has the full definition. This is C's version of a private class: you can change the insides without breaking anyone's code, as long as the functions stay the same.
+
+### Make and CMake
+
+A `Makefile` lists targets, what they depend on, and the command to rebuild each one; `make` rebuilds only what's out of date. CMake sits one level up: you describe targets (`add_library`, `add_executable`) and it generates the Makefiles or Ninja files for you, on any platform. New projects usually use CMake.
+
+### Static and shared libraries
+
+- A **static library** (`libstats.a`) is an archive of `.o` files. The linker copies the parts you use into your executable. Simple to ship; every program carries its own copy.
+- A **shared library** (`libstats.so` on Linux, `.dylib` on macOS, `.dll` on Windows) is loaded when the program starts. Many programs share one copy in memory, and the library can be updated without relinking them, but the program now needs it present at run time.
+
+<Callout kind="core">
+The linker works only with names. A C function <code>stats_mean</code> appears in the object file as the symbol <code>stats_mean</code>, with no record of its parameter types. So if <code>main.c</code> calls it with the wrong prototype, because it declared the function by hand instead of including the header, the program links happily and misbehaves at run time. That's the deepest reason every module must include its own header. C++ adds the types to the symbol name ("name mangling") partly to catch exactly this. Core 2 opens object files and walks through the linker's work.
+</Callout>
+
+## <span class="sec-tag">The code</span>Modules in practice
+
+<Run title="1. static: private functions, private globals, persistent locals">
+
+```c
+#include <stdio.h>
+
+/* ---- imagine this part is id.c ---- */
+static int next_id = 1;                 // internal linkage: other files can't see it
+
+static int checksum(int x) {            // private helper
+    return (x * 7 + 3) % 10;
+}
+
+int new_id(void) {                      // external linkage: the module's public function
+    int id = next_id++;
+    return id * 10 + checksum(id);
+}
+
+/* ---- and this part is main.c ---- */
+int call_count(void) {
+    static int calls = 0;               // lives for the whole program, visible only here
+    return ++calls;
+}
+
+int main(void) {
+    for (int i = 0; i < 4; i++) printf("id %d\n", new_id());
+    call_count(); call_count();
+    printf("call_count has been called %d times\n", call_count());
+    return 0;
+}
+```
+
+```text
+id 10
+id 27
+id 34
+id 41
+call_count has been called 3 times
+```
+
+</Run>
+
+If `main.c` declared `extern int next_id;` and tried to use it, the link would fail with "undefined reference", because `static` keeps the name out of the object file's public table. That's the point: nobody outside `id.c` can reset the counter or call `checksum`.
+
+<Run title="2. extern: one definition, many declarations">
+
+```c
+#include <stdio.h>
+
+/* ---- config.h would contain only these declarations ---- */
+extern int verbose;                     // declared: exists somewhere
+extern const char *app_name;
+void log_msg(const char *msg);
+
+/* ---- config.c: the one place they're defined ---- */
+int verbose = 1;
+const char *app_name = "tracker";
+
+void log_msg(const char *msg) {
+    if (verbose) printf("[%s] %s\n", app_name, msg);
+}
+
+/* ---- main.c ---- */
+int main(void) {
+    log_msg("starting");
+    verbose = 0;
+    log_msg("this is hidden");
+    verbose = 1;
+    log_msg("done");
+    return 0;
+}
+```
+
+```text
+[tracker] starting
+[tracker] done
+```
+
+</Run>
+
+The split matters when there are real files. If the header said `int verbose = 1;` instead, every `.c` file that includes it would define its own `verbose`, and the link would fail with "multiple definition of `verbose`".
+
+<Run title="3. An opaque type: a module that hides its struct" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+/* ---- counter.h: all a user ever sees ---- */
+typedef struct Counter Counter;         // incomplete type: no fields shown
+Counter *counter_new(const char *name, int limit);
+int      counter_add(Counter *c, int n);    // returns how much was actually added
+int      counter_value(const Counter *c);
+void     counter_free(Counter *c);
+
+/* ---- counter.c: the only place the fields exist ---- */
+struct Counter {
+    const char *name;
+    int value;
+    int limit;
+};
+
+Counter *counter_new(const char *name, int limit) {
+    Counter *c = malloc(sizeof *c);
+    if (c) *c = (Counter){ .name = name, .value = 0, .limit = limit };
+    return c;
+}
+
+int counter_add(Counter *c, int n) {
+    int room = c->limit - c->value;
+    int added = n < room ? n : room;
+    c->value += added;
+    return added;
+}
+
+int counter_value(const Counter *c) { return c->value; }
+void counter_free(Counter *c) { free(c); }
+
+/* ---- main.c: uses only what counter.h declares ---- */
+int main(void) {
+    Counter *seats = counter_new("seats", 10);
+    if (!seats) return 1;
+    printf("booked %d\n", counter_add(seats, 4));
+    printf("booked %d\n", counter_add(seats, 4));
+    printf("booked %d (only room for that many)\n", counter_add(seats, 4));
+    printf("total %d\n", counter_value(seats));
+    // seats->value = 0;   in a real main.c this won't compile: the fields are hidden
+    counter_free(seats);
+    return 0;
+}
+```
+
+```text
+booked 4
+booked 4
+booked 2 (only room for that many)
+total 10
+```
+
+</Run>
+
+In one file the struct is visible everywhere, so the hiding only works once `counter.c` is a separate file. Then `main.c` can't break the rule that the value never passes the limit, because it can't reach the fields; and you can change `struct Counter` later without touching any code that uses it.
+
+<Run title="4. Inline functions that belong in a header">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+/* ---- bits.h: tiny helpers are fine to define in a header as static inline ---- */
+static inline int is_power_of_two(uint32_t x) { return x && !(x & (x - 1)); }
+static inline uint32_t round_up_pow2(uint32_t x) {
+    if (x <= 1) return 1;
+    x--;
+    x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16;
+    return x + 1;
+}
+static inline unsigned popcount32(uint32_t x) {
+    unsigned n = 0;
+    for (; x; x &= x - 1) n++;
+    return n;
+}
+
+/* ---- main.c ---- */
+int main(void) {
+    uint32_t tests[] = { 1, 6, 64, 100, 1000 };
+    for (int i = 0; i < 5; i++)
+        printf("%5u  power of two: %-3s  rounded up: %5u  bits set: %u\n", tests[i],
+               is_power_of_two(tests[i]) ? "yes" : "no", round_up_pow2(tests[i]), popcount32(tests[i]));
+    return 0;
+}
+```
+
+```text
+    1  power of two: yes  rounded up:     1  bits set: 1
+    6  power of two: no   rounded up:     8  bits set: 2
+   64  power of two: yes  rounded up:    64  bits set: 1
+  100  power of two: no   rounded up:   128  bits set: 3
+ 1000  power of two: no   rounded up:  1024  bits set: 6
+```
+
+</Run>
+
+`static inline` is the one exception to "headers don't define things". Each file that includes the header gets its own private copy, so there's no multiple-definition error, and the compiler can inline the body at each call. Use it only for very small functions; anything bigger belongs in a `.c` file.
+
+<Run title="5. Function pointers keep modules apart">
+
+```c
+#include <stdio.h>
+
+/* ---- notify.h: the module doesn't know who's listening ---- */
+typedef void (*Listener)(const char *event, int value);
+void notify_subscribe(Listener fn);
+void notify_publish(const char *event, int value);
+
+/* ---- notify.c ---- */
+#define MAX_LISTENERS 4
+static Listener listeners[MAX_LISTENERS];
+static int listener_count;
+
+void notify_subscribe(Listener fn) {
+    if (listener_count < MAX_LISTENERS) listeners[listener_count++] = fn;
+}
+void notify_publish(const char *event, int value) {
+    for (int i = 0; i < listener_count; i++) listeners[i](event, value);
+}
+
+/* ---- logger.c and alarm.c each register themselves ---- */
+static void logger(const char *event, int value) { printf("log: %s = %d\n", event, value); }
+static void alarm_check(const char *event, int value) {
+    if (value > 100) printf("ALARM: %s is %d\n", event, value);
+}
+
+/* ---- main.c ---- */
+int main(void) {
+    notify_subscribe(logger);
+    notify_subscribe(alarm_check);
+    notify_publish("temperature", 72);
+    notify_publish("pressure", 130);
+    return 0;
+}
+```
+
+```text
+log: temperature = 72
+log: pressure = 130
+ALARM: pressure is 130
+```
+
+</Run>
+
+`logger` and `alarm_check` are `static`, yet `notify.c` calls them: a function pointer passes the function itself, not its name, so linkage doesn't matter. This keeps dependencies pointing one way: `notify.c` needs nothing from the modules that use it. Lesson C6 covers function pointers in depth.
+
+## <span class="sec-tag">Build it</span>A library and an app, built with CMake
+
+The module project splits a small statistics library from the program that uses it. Here are the four files for your own computer:
+
+`include/stats.h`
+
+```c
+#ifndef STATS_H
+#define STATS_H
+#include <stddef.h>
+
+typedef struct {
+    double min, max, mean, stddev;
+    size_t count;
+} Stats;
+
+/* Fills *out from values[0..n-1]. Returns 0 on success, -1 if n is 0. */
+int stats_compute(const double *values, size_t n, Stats *out);
+double stats_median(double *values, size_t n);     /* sorts values in place */
+
+#endif
+```
+
+`src/stats.c`
+
+```c
+#include "stats.h"
+#include <math.h>
+#include <stdlib.h>
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+int stats_compute(const double *v, size_t n, Stats *out) {
+    if (n == 0) return -1;
+    double sum = 0, lo = v[0], hi = v[0];
+    for (size_t i = 0; i < n; i++) {
+        sum += v[i];
+        if (v[i] < lo) lo = v[i];
+        if (v[i] > hi) hi = v[i];
+    }
+    double mean = sum / n, sq = 0;
+    for (size_t i = 0; i < n; i++) sq += (v[i] - mean) * (v[i] - mean);
+    *out = (Stats){ .min = lo, .max = hi, .mean = mean, .stddev = sqrt(sq / n), .count = n };
+    return 0;
+}
+
+double stats_median(double *v, size_t n) {
+    qsort(v, n, sizeof v[0], cmp_double);
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+```
+
+`app/main.c`
+
+```c
+#include <stdio.h>
+#include "stats.h"
+
+int main(void) {
+    double v[256];
+    size_t n = 0;
+    while (n < 256 && scanf("%lf", &v[n]) == 1) n++;
+    Stats s;
+    if (stats_compute(v, n, &s) != 0) { fprintf(stderr, "no numbers\n"); return 1; }
+    printf("count %zu  min %g  max %g  mean %.2f  sd %.2f  median %g\n",
+           s.count, s.min, s.max, s.mean, s.stddev, stats_median(v, n));
+    return 0;
+}
+```
+
+`CMakeLists.txt`
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(stats_demo C)
+set(CMAKE_C_STANDARD 17)
+
+add_library(stats src/stats.c)                    # static by default
+target_include_directories(stats PUBLIC include)  # users of stats see include/
+target_link_libraries(stats PRIVATE m)            # the maths library, for sqrt
+
+add_executable(app app/main.c)
+target_link_libraries(app PRIVATE stats)
+```
+
+Build and run it:
+
+```sh
+cmake -S . -B build
+cmake --build build
+echo "4 8 15 16 23 42" | ./build/app
+```
+
+And the same build by hand, to see what CMake is doing:
+
+```sh
+gcc -c -Iinclude src/stats.c -o stats.o     # compile the library
+ar rcs libstats.a stats.o                   # pack it as a static library
+gcc -c -Iinclude app/main.c -o main.o       # compile the app
+gcc main.o -L. -lstats -lm -o app           # link: the app first, then what it needs
+nm stats.o                                  # T stats_compute, t cmp_double, U sqrt ...
+```
+
+For a shared library, compile with `-fPIC`, link with `gcc -shared stats.o -o libstats.so`, and set `LD_LIBRARY_PATH=.` (or install it) so the loader can find it when `app` starts.
+
+Here is the same code joined into one file, so you can run it here:
+
+<Run title="6. Project: the stats library and app in one file" stdin="4 8 15 16 23 42">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <stddef.h>
+
+/* ---- include/stats.h ---- */
+typedef struct {
+    double min, max, mean, stddev;
+    size_t count;
+} Stats;
+int stats_compute(const double *values, size_t n, Stats *out);
+double stats_median(double *values, size_t n);
+
+/* ---- src/stats.c ---- */
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+int stats_compute(const double *v, size_t n, Stats *out) {
+    if (n == 0) return -1;
+    double sum = 0, lo = v[0], hi = v[0];
+    for (size_t i = 0; i < n; i++) {
+        sum += v[i];
+        if (v[i] < lo) lo = v[i];
+        if (v[i] > hi) hi = v[i];
+    }
+    double mean = sum / n, sq = 0;
+    for (size_t i = 0; i < n; i++) sq += (v[i] - mean) * (v[i] - mean);
+    *out = (Stats){ .min = lo, .max = hi, .mean = mean, .stddev = sqrt(sq / n), .count = n };
+    return 0;
+}
+
+double stats_median(double *v, size_t n) {
+    qsort(v, n, sizeof v[0], cmp_double);
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+/* ---- app/main.c ---- */
+int main(void) {
+    double v[256];
+    size_t n = 0;
+    while (n < 256 && scanf("%lf", &v[n]) == 1) n++;
+    Stats s;
+    if (stats_compute(v, n, &s) != 0) { fprintf(stderr, "no numbers\n"); return 1; }
+    printf("count %zu  min %g  max %g  mean %.2f  sd %.2f  median %g\n",
+           s.count, s.min, s.max, s.mean, s.stddev, stats_median(v, n));
+    return 0;
+}
+```
+
+```text
+count 6  min 4  max 42  mean 18.00  sd 12.32  median 15.5
+```
+
+</Run>
+
+Notice what's `static` (`cmp_double`, an internal detail) and what's in the header (the two functions and the `Stats` type a user needs). `stats.c` includes `stats.h` itself, so a prototype that drifts from its definition is a compile error, not a mystery crash. In CMake, `PUBLIC include` means anyone linking `stats` also gets its headers, while `PRIVATE m` keeps the maths library an internal detail of `stats`.
+
+## Check yourself
+
+<Quiz q={[
+{q:"stats.h contains int call_count = 0; and is included by three .c files. What happens?", o:["Works fine, one shared variable","Link error: multiple definition of call_count","Each file shares the first one's value","Compile error in the header"], a:1, w:"Each file defines its own call_count, so the linker finds three definitions. The header should say extern int call_count; and one .c file should define it."},
+{q:"What does static mean on a function defined at file level?", o:["It runs only once","It keeps its local variables between calls","It's visible only inside its own .c file","It's stored on the stack"], a:2, w:"File-level static gives internal linkage: the name never leaves its translation unit."},
+{q:"What can code do with a pointer to an opaque type it only knows as typedef struct Counter Counter; ?", o:["Read and write all its fields","Call sizeof(Counter)","Store and pass the pointer to the module's functions, but not see inside","Nothing, it won't compile"], a:2, w:"An incomplete type can be pointed to, but its fields and size are unknown outside the file that completes it."},
+{q:"You edit stats.h. Which files must be recompiled?", o:["Only stats.c","Every .c file that includes stats.h","None, headers aren't compiled","Only main.c"], a:1, w:"A header becomes part of every translation unit that includes it, so they all change. Build tools track this dependency."},
+{q:"Why should stats.c include stats.h, even though it defines everything itself?", o:["It's required to compile","So the compiler checks the definitions match the declarations other files rely on","To make the library smaller","To avoid a link error"], a:1, w:"The linker matches only names, not types. Including the header in its own .c file makes a mismatched prototype a compile error."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Find the link errors
+
+A project has `util.h` containing `int debug_level = 0;` and `int square(int x) { return x * x; }`, included by `main.c` and `report.c`. Explain why the link fails, then fix `util.h` and write the matching `util.c`. Run the fixed code as one file.
+
+<details>
+<summary>Show a solution</summary>
+
+Both lines are **definitions**, so each `.c` file that includes the header creates its own `debug_level` and its own `square`, and the linker finds two of each. The fix keeps only declarations in the header:
+
+```c
+/* util.h */
+#ifndef UTIL_H
+#define UTIL_H
+extern int debug_level;
+int square(int x);
+#endif
+```
+
+```c
+/* util.c */
+#include "util.h"
+int debug_level = 0;
+int square(int x) { return x * x; }
+```
+
+Alternatively, `static inline int square(int x)` may stay in the header, because each file's copy is private.
+
+<Run title="Fixed util module">
+
+```c
+#include <stdio.h>
+
+/* util.h */
+extern int debug_level;
+int square(int x);
+
+/* util.c */
+int debug_level = 0;
+int square(int x) { return x * x; }
+
+/* report.c */
+void report(int n) {
+    if (debug_level > 0) printf("(debug) reporting %d\n", n);
+    printf("%d squared is %d\n", n, square(n));
+}
+
+/* main.c */
+int main(void) {
+    report(7);
+    debug_level = 1;
+    report(12);
+    return 0;
+}
+```
+
+```text
+7 squared is 49
+(debug) reporting 12
+12 squared is 144
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An opaque ring buffer
+
+Write a module with `typedef struct Ring Ring;`, `Ring *ring_new(size_t cap)`, `bool ring_push(Ring *, int)`, `bool ring_pop(Ring *, int *)`, `size_t ring_size(const Ring *)` and `void ring_free(Ring *)`. Keep every helper `static`. Test it by pushing past capacity and popping everything.
+
+<details>
+<summary>Show a solution</summary>
+
+The struct uses a flexible array member (`int data[]`) so the buffer and its bookkeeping come from one `malloc`.
+
+<Run title="Ring buffer module" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+
+/* ring.h */
+typedef struct Ring Ring;
+Ring  *ring_new(size_t cap);
+bool   ring_push(Ring *r, int v);
+bool   ring_pop(Ring *r, int *out);
+size_t ring_size(const Ring *r);
+void   ring_free(Ring *r);
+
+/* ring.c */
+struct Ring { size_t cap, head, count; int data[]; };
+
+static size_t wrap(const Ring *r, size_t i) { return i % r->cap; }
+
+Ring *ring_new(size_t cap) {
+    if (cap == 0) return NULL;
+    Ring *r = malloc(sizeof *r + cap * sizeof r->data[0]);
+    if (r) { r->cap = cap; r->head = 0; r->count = 0; }
+    return r;
+}
+bool ring_push(Ring *r, int v) {
+    if (r->count == r->cap) return false;
+    r->data[wrap(r, r->head + r->count)] = v;
+    r->count++;
+    return true;
+}
+bool ring_pop(Ring *r, int *out) {
+    if (r->count == 0) return false;
+    *out = r->data[r->head];
+    r->head = wrap(r, r->head + 1);
+    r->count--;
+    return true;
+}
+size_t ring_size(const Ring *r) { return r->count; }
+void ring_free(Ring *r) { free(r); }
+
+/* main.c */
+int main(void) {
+    Ring *r = ring_new(3);
+    if (!r) return 1;
+    for (int i = 1; i <= 4; i++) printf("push %d: %s\n", i, ring_push(r, i * 10) ? "ok" : "full");
+    int v;
+    ring_pop(r, &v); printf("pop %d\n", v);
+    ring_push(r, 50); printf("push 50, size %zu\n", ring_size(r));
+    while (ring_pop(r, &v)) printf("pop %d\n", v);
+    ring_free(r);
+    return 0;
+}
+```
+
+```text
+push 1: ok
+push 2: ok
+push 3: ok
+push 4: full
+pop 10
+push 50, size 3
+pop 20
+pop 30
+pop 50
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A Makefile for the project
+
+Write a `Makefile` that builds `app` from `app/main.c` and `libstats.a`, rebuilds only what changed, recompiles both `.c` files when `stats.h` changes, and has a `clean` target. Then check the stats maths with a second data set.
+
+<details>
+<summary>Show a solution</summary>
+
+Each rule is `target: dependencies`, then a tab-indented command. Listing `include/stats.h` as a dependency is what makes a header change trigger recompiles.
+
+```make
+CC     = gcc
+CFLAGS = -std=c17 -O2 -Wall -Wextra -Iinclude
+
+app: main.o libstats.a
+	$(CC) main.o -L. -lstats -lm -o app
+
+main.o: app/main.c include/stats.h
+	$(CC) $(CFLAGS) -c app/main.c -o main.o
+
+stats.o: src/stats.c include/stats.h
+	$(CC) $(CFLAGS) -c src/stats.c -o stats.o
+
+libstats.a: stats.o
+	ar rcs libstats.a stats.o
+
+clean:
+	rm -f app main.o stats.o libstats.a
+
+.PHONY: clean
+```
+
+Run `make` twice: the second time it says `app` is up to date. Touch `include/stats.h` and both `.o` files rebuild. Here's the program with another set of numbers:
+
+<Run title="Stats, second data set" stdin="2.5 2.5 3 10 -1 7">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+
+typedef struct { double min, max, mean, stddev; size_t count; } Stats;
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+int stats_compute(const double *v, size_t n, Stats *out) {
+    if (n == 0) return -1;
+    double sum = 0, lo = v[0], hi = v[0];
+    for (size_t i = 0; i < n; i++) { sum += v[i]; if (v[i] < lo) lo = v[i]; if (v[i] > hi) hi = v[i]; }
+    double mean = sum / n, sq = 0;
+    for (size_t i = 0; i < n; i++) sq += (v[i] - mean) * (v[i] - mean);
+    *out = (Stats){ lo, hi, mean, sqrt(sq / n), n };
+    return 0;
+}
+double stats_median(double *v, size_t n) {
+    qsort(v, n, sizeof v[0], cmp_double);
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+}
+
+int main(void) {
+    double v[256];
+    size_t n = 0;
+    while (n < 256 && scanf("%lf", &v[n]) == 1) n++;
+    Stats s;
+    if (stats_compute(v, n, &s) != 0) { fprintf(stderr, "no numbers\n"); return 1; }
+    printf("count %zu  min %g  max %g  mean %.2f  sd %.2f  median %g\n",
+           s.count, s.min, s.max, s.mean, s.stddev, stats_median(v, n));
+    return 0;
+}
+```
+
+```text
+count 6  min -1  max 10  mean 4.00  sd 3.55  median 2.75
+```
+
+</Run>
+
+</details>
+</div>

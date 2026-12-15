@@ -285,7 +285,7 @@ function runner(el){
   bar.innerHTML='<button type="button" class="btn pri rb">Run it</button><button type="button" class="btn eb">Edit</button><button type="button" class="btn xb" hidden>Reset</button><a class="ce" target="_blank" rel="noopener">Open in Compiler Explorer ↗</a><span class="rs" aria-live="polite"></span>';
   blocks[0].after(bar);
   const [rb,eb,xb]=$$('button',bar),st=$('.rs',bar),ce=$('.ce',bar);
-  const flags=()=>`${cfg.std} -O2 -Wall -Wextra ${el.dataset.flags||''}`.trim();
+  const flags=()=>`${cfg.std} -O2 -Wall -Wextra ${el.dataset.flags||''}${cfg.lang==='c'?' -lm':''}`.trim();
   const src=()=>(codeEl.innerText??codeEl.textContent).replace(/ /g,' ');
   const link=()=>{const state={sessions:[{id:1,language:cfg.lang,source:src(),compilers:[{id:cfg.id,options:flags()}],executors:[{compiler:{id:cfg.id,options:flags(),libs:[]},stdin:el.dataset.stdin||''}]}]};
     ce.href='https://godbolt.org/clientstate/'+btoa(unescape(encodeURIComponent(JSON.stringify(state))));};

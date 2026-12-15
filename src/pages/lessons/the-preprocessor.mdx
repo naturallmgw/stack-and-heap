@@ -1,0 +1,610 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The preprocessor"
+track: c
+num: 4
+module: c4
+meta: C · Intermediate · about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Before the C compiler reads a single line, another program rewrites your file: it pastes in headers, swaps macros for their text and drops code that's switched off. This lesson covers macros and the traps that come with them, include guards, conditional compilation, the X-macro trick for keeping lists in sync, and _Generic for type-based dispatch. The project is a logging macro that knows its file and line."
+next:
+  href: lessons/multi-file-programs/
+  label: "Next: multi-file programs and build tools"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A text rewriter in front of the compiler
+
+<Fig name="c4-preprocessor" wide caption="<b>Top:</b> every line starting with <code>#</code> is an instruction to the preprocessor. Its output, one long file of plain C called a <b>translation unit</b>, is what the compiler actually compiles. <code>gcc -E file.c</code> shows it to you. <b>Bottom:</b> macros swap text, not values, so a missing pair of parentheses changes the arithmetic." />
+
+Three ideas carry this lesson:
+
+1. **It's text, not code.** The preprocessor knows nothing about types, scopes or values. A macro argument is pasted in as written, which is why macros need parentheses around every parameter and around the whole body, and why an argument with a side effect can run twice.
+2. **Use macros for what only macros can do.** Constants and small helpers are better as `enum`, `static const` and `static inline` functions, which have types and obey scope. Macros earn their place for the things functions can't do: knowing the caller's file and line, turning code into strings, compiling code in or out, and generating repetitive declarations.
+3. **Configuration happens at build time.** `#if`, `#ifdef` and `-D` flags let one source file build differently for debug and release, or for Linux and Windows. That power is also how codebases end up with untested combinations, so keep switches few.
+
+## <span class="sec-tag">The theory</span>The directives
+
+### #include
+
+`#include <stdio.h>` searches the system's include folders; `#include "mylib.h"` searches next to the current file first. Either way the file's text is pasted in place. A header included twice would declare things twice, so every header has an **include guard**:
+
+```c
+#ifndef MYLIB_H
+#define MYLIB_H
+/* declarations */
+#endif
+```
+
+`#pragma once` at the top does the same job and is supported by every major compiler, though it isn't in the C standard.
+
+### #define
+
+- Object-like: `#define BUFFER_SIZE 4096`. Prefer `enum { BUFFER_SIZE = 4096 };` or a `const` variable when you can, because those show up in the debugger and have a type.
+- Function-like: `#define MAX(a, b) ((a) > (b) ? (a) : (b))`. No space between the name and `(`.
+- Variadic: `#define LOG(...) printf(__VA_ARGS__)`.
+- `#x` turns an argument into a string literal; `a ## b` glues two tokens into one.
+- `#undef NAME` removes a definition.
+
+A macro that expands to several statements must be wrapped in `do { ... } while (0)` so it behaves like one statement after an `if` without braces and still needs its semicolon.
+
+### Predefined macros
+
+`__FILE__`, `__LINE__`, `__DATE__` and `__TIME__` are always there, and `__func__` (strictly a variable, not a macro) holds the current function's name. `__STDC_VERSION__` tells you the C standard in use (201710L for C17). Compilers and platforms add their own, such as `__GNUC__`, `__linux__`, `_WIN32` and `__x86_64__`.
+
+### Conditional compilation
+
+`#if`, `#elif`, `#else`, `#endif`, plus `#ifdef NAME` and `#if defined(A) && !defined(B)`. Conditions are evaluated with integers only, and an undefined name counts as 0. `#error "message"` stops the build, which is handy for "this platform isn't supported". Values come from the code or from the command line: `gcc -DDEBUG -DLEVEL=2 file.c`.
+
+`assert` from `<assert.h>` is itself a macro that disappears when `NDEBUG` is defined, which release builds usually do. Never put work with a side effect inside `assert`.
+
+### _Generic
+
+C11's `_Generic(expr, int: f_int, double: f_double, default: f_other)` picks a branch by the **type** of `expr`, at compile time. Wrapped in a macro, it gives C a limited form of overloading; `<tgmath.h>` uses it so that `sqrt` works on `float` and `double` alike.
+
+<Callout kind="core">
+Run <code>gcc -E hello.c | wc -l</code> on a five-line program that includes <code>stdio.h</code> and you'll get several hundred lines: every declaration from the header, plus line markers so error messages point back to the right file. That expansion happens for every <code>.c</code> file, for every header it includes, on every build. It's why large C and especially C++ projects compile slowly, and why C++20 added modules. Core 1 follows the translation unit through the rest of the pipeline.
+</Callout>
+
+## <span class="sec-tag">The code</span>Macros at work
+
+<Run title="1. Macro traps: parentheses and double evaluation">
+
+```c
+#include <stdio.h>
+
+#define SQUARE_BAD(x)  x * x
+#define SQUARE(x)      ((x) * (x))
+#define DOUBLE_BAD(x)  (x) + (x)
+#define MAX(a, b)      ((a) > (b) ? (a) : (b))
+
+static inline int max_int(int a, int b) { return a > b ? a : b; }
+
+int main(void) {
+    int a = 3;
+    printf("SQUARE_BAD(a + 1) = %d   (a + 1 * a + 1)\n", SQUARE_BAD(a + 1));
+    printf("SQUARE(a + 1)     = %d\n", SQUARE(a + 1));
+    printf("10 / DOUBLE_BAD(5) = %d  (10 / (5) + (5))\n", 10 / DOUBLE_BAD(5));
+
+    int i = 5, j = 3;
+    int m = MAX(i++, j);                // i++ appears twice in the expansion
+    printf("MAX(i++, j) = %d, and i is now %d (incremented twice)\n", m, i);
+
+    i = 5;
+    m = max_int(i++, j);                // a function evaluates each argument once
+    printf("max_int(i++, j) = %d, and i is now %d\n", m, i);
+    return 0;
+}
+```
+
+```text
+SQUARE_BAD(a + 1) = 7   (a + 1 * a + 1)
+SQUARE(a + 1)     = 16
+10 / DOUBLE_BAD(5) = 7  (10 / (5) + (5))
+MAX(i++, j) = 6, and i is now 7 (incremented twice)
+max_int(i++, j) = 5, and i is now 6
+```
+
+</Run>
+
+Every result is what the text substitution says, even though none is what the writer meant. The fix for the first two is parentheses. The fix for the third is to not use a macro: `static inline` functions are just as fast once the optimiser runs, and they evaluate each argument exactly once.
+
+<Run title="2. What only macros can do: #, ## and the caller's location">
+
+```c
+#include <stdio.h>
+
+#define SHOW_INT(expr)   printf("%-14s = %d\n", #expr, (expr))
+#define WHERE()          printf("at %s:%d in %s()\n", __FILE__, __LINE__, __func__)
+#define GLUE(a, b)       a ## b
+#define SWAP(T, x, y)    do { T tmp_ = (x); (x) = (y); (y) = tmp_; } while (0)
+
+int counter1 = 10, counter2 = 20;
+
+void helper(void) { WHERE(); }
+
+int main(void) {
+    int width = 7, height = 6;
+    SHOW_INT(width * height);
+    SHOW_INT(width > height);
+    SHOW_INT(1 << 10);
+
+    printf("GLUE(counter, 2) is counter2 = %d\n", GLUE(counter, 2));
+
+    WHERE();
+    helper();
+
+    if (width > height)
+        SWAP(int, width, height);       // works without braces thanks to do/while(0)
+    else
+        printf("already in order\n");
+    printf("after swap: width %d, height %d\n", width, height);
+    printf("compiled as C version %ld\n", __STDC_VERSION__);
+    return 0;
+}
+```
+
+```text
+width * height = 42
+width > height = 1
+1 << 10        = 1024
+GLUE(counter, 2) is counter2 = 20
+at example.c:20 in main()
+at example.c:10 in helper()
+after swap: width 6, height 7
+compiled as C version 201710
+```
+
+</Run>
+
+`#expr` gives the expression's source text, so test and debug output can label itself. `__FILE__` and `__LINE__` expand where the macro is **used**, not where it's defined, which is what makes them useful inside macros. Try removing the `do`/`while (0)` from `SWAP`: the `else` stops compiling, because the macro's `;` ends the `if`.
+
+<Run title="3. Conditional compilation and -D flags" flags="-DLEVEL=2">
+
+```c
+#include <stdio.h>
+
+#ifndef LEVEL
+#define LEVEL 0                         // default if the build didn't set it
+#endif
+
+#if LEVEL < 0 || LEVEL > 3
+#error "LEVEL must be 0 to 3"
+#endif
+
+#if defined(__linux__)
+#define PLATFORM "Linux"
+#elif defined(_WIN32)
+#define PLATFORM "Windows"
+#elif defined(__APPLE__)
+#define PLATFORM "macOS"
+#else
+#define PLATFORM "something else"
+#endif
+
+int main(void) {
+    printf("built for %s, LEVEL %d\n", PLATFORM, LEVEL);
+#if LEVEL >= 1
+    printf("level 1: basic messages\n");
+#endif
+#if LEVEL >= 2
+    printf("level 2: detailed messages\n");
+#endif
+#if LEVEL >= 3
+    printf("level 3: everything\n");
+#endif
+#ifdef __GNUC__
+    printf("compiler: GCC-compatible, major version %d\n", __GNUC__);
+#endif
+#ifdef NDEBUG
+    printf("asserts are off\n");
+#else
+    printf("asserts are on\n");
+#endif
+    return 0;
+}
+```
+
+```text
+built for Linux, LEVEL 2
+level 1: basic messages
+level 2: detailed messages
+compiler: GCC-compatible, major version 13
+asserts are on
+```
+
+</Run>
+
+This program was built with `-DLEVEL=2`. Code inside a false `#if` isn't compiled at all, so it costs nothing at run time and doesn't even need to be valid for the other platform. Change the flag to `-DLEVEL=5` on your own computer to see `#error` stop the build.
+
+<Run title="4. X-macros: one list, many uses">
+
+```c
+#include <stdio.h>
+
+// The single source of truth: name, symbol, hex value
+#define COLOURS(X)                \
+    X(RED,     "red",     0xFF0000) \
+    X(GREEN,   "green",   0x00FF00) \
+    X(BLUE,    "blue",    0x0000FF) \
+    X(ORANGE,  "orange",  0xFF8800)
+
+#define AS_ENUM(name, text, hex)   COLOUR_##name,
+#define AS_TEXT(name, text, hex)   text,
+#define AS_HEX(name, text, hex)    hex,
+#define AS_ONE(name, text, hex)    + 1
+
+typedef enum { COLOURS(AS_ENUM) } Colour;
+static const char *const COLOUR_NAME[] = { COLOURS(AS_TEXT) };
+static const unsigned COLOUR_HEX[] = { COLOURS(AS_HEX) };
+enum { COLOUR_COUNT = 0 COLOURS(AS_ONE) };
+
+int main(void) {
+    printf("%d colours\n", COLOUR_COUNT);
+    for (int c = 0; c < COLOUR_COUNT; c++)
+        printf("%d  %-7s #%06X\n", c, COLOUR_NAME[c], COLOUR_HEX[c]);
+    Colour fav = COLOUR_ORANGE;
+    printf("favourite: %s\n", COLOUR_NAME[fav]);
+    return 0;
+}
+```
+
+```text
+4 colours
+0  red     #FF0000
+1  green   #00FF00
+2  blue    #0000FF
+3  orange  #FF8800
+favourite: orange
+```
+
+</Run>
+
+The list is written once and expanded three ways: into enum values, a name table and a value table. Add a colour to `COLOURS` and all three update together, so they can never fall out of step. Compilers, interpreters and protocol code use this trick for opcodes and error codes.
+
+<Run title="5. _Generic: choose by type">
+
+```c
+#include <stdio.h>
+#include <stdbool.h>
+
+void print_int(int x)            { printf("int %d\n", x); }
+void print_double(double x)      { printf("double %g\n", x); }
+void print_str(const char *s)    { printf("string \"%s\"\n", s); }
+void print_bool(bool b)          { printf("bool %s\n", b ? "true" : "false"); }
+void print_other(const void *p)  { (void)p; printf("something else\n"); }
+
+#define print(x) _Generic((x),         \
+    int: print_int,                    \
+    double: print_double,              \
+    float: print_double,               \
+    bool: print_bool,                  \
+    char *: print_str,                 \
+    const char *: print_str,           \
+    default: print_other)(x)
+
+#define TYPE_NAME(x) _Generic((x), int: "int", long: "long", unsigned: "unsigned", \
+    float: "float", double: "double", char: "char", default: "other")
+
+int main(void) {
+    print(42);
+    print(3.5);
+    print(2.5f);
+    print("hello");
+    print((bool)1);
+    int arr[3];
+    print(arr);
+
+    char c = 'A';
+    printf("'A' is %s, c is %s, c + 1 is %s, 1u is %s, 1.0f * 2 is %s\n",
+           TYPE_NAME('A'), TYPE_NAME(c), TYPE_NAME(c + 1), TYPE_NAME(1u), TYPE_NAME(1.0f * 2));
+    return 0;
+}
+```
+
+```text
+int 42
+double 3.5
+double 2.5
+string "hello"
+bool true
+something else
+'A' is int, c is char, c + 1 is int, 1u is unsigned, 1.0f * 2 is float
+```
+
+</Run>
+
+`TYPE_NAME` reveals a classic C surprise: the character constant `'A'` has type `int`, not `char`, and `c + 1` is `int` too, because small integer types are promoted before arithmetic. `_Generic` sees the real types, so it's also a tool for learning them.
+
+<Run title="6. assert and NDEBUG">
+
+```c
+#include <stdio.h>
+#include <assert.h>
+
+int average(const int *v, int n) {
+    assert(v != NULL && "need an array");
+    assert(n > 0 && "can't average zero numbers");
+    long sum = 0;
+    for (int i = 0; i < n; i++) sum += v[i];
+    return (int)(sum / n);
+}
+
+int main(void) {
+    int scores[] = { 70, 85, 92 };
+    printf("average: %d\n", average(scores, 3));
+    fflush(stdout);
+    printf("average of nothing: %d\n", average(scores, 0));
+    return 0;
+}
+```
+
+```text
+average: 82
+a.out: example.c:6: average: Assertion `n > 0 && "can't average zero numbers"' failed.
+```
+
+</Run>
+
+A failed `assert` prints the condition, file, line and function, then aborts. The `&& "message"` trick puts a readable reason into that output, since a string literal is always true. Asserts are for things that should never happen if the code is correct; checking user input belongs in real `if` statements, because a release build compiled with `-DNDEBUG` removes every `assert`.
+
+## <span class="sec-tag">Build it</span>A debug logging macro
+
+The module project is a logging macro that records where each message came from, filters by level, and compiles out completely when you raise the minimum level. It prints to standard output here so you see it in order with the program's other output; real loggers usually write to `stderr`.
+
+<Run title="7. Project: LOG with file, line and levels" flags="-DLOG_MIN_LEVEL=1">
+
+```c
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+
+#define LOG_LEVELS(X) X(DEBUG) X(INFO) X(WARN) X(ERROR)
+#define AS_ENUM(n) LOG_##n,
+#define AS_TEXT(n) #n,
+typedef enum { LOG_LEVELS(AS_ENUM) } LogLevel;
+static const char *const LEVEL_NAME[] = { LOG_LEVELS(AS_TEXT) };
+
+#ifndef LOG_MIN_LEVEL
+#define LOG_MIN_LEVEL 0                 // build with -DLOG_MIN_LEVEL=2 to drop DEBUG and INFO
+#endif
+
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void log_write(LogLevel lvl, const char *file, int line, const char *func, const char *fmt, ...) {
+    printf("[%-5s] %s:%d %s(): ", LEVEL_NAME[lvl], base_name(file), line, func);
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+}
+
+// The `if` on a constant is removed by the compiler when the level is too low.
+#define LOG(lvl, ...) do {                                               \
+        if (LOG_##lvl >= LOG_MIN_LEVEL)                                  \
+            log_write(LOG_##lvl, __FILE__, __LINE__, __func__, __VA_ARGS__); \
+    } while (0)
+
+#define CHECK(cond) do {                                                 \
+        if (!(cond)) LOG(ERROR, "check failed: %s", #cond);              \
+    } while (0)
+
+int parse_port(const char *s) {
+    LOG(DEBUG, "parsing \"%s\"", s);            // dropped: below the minimum level
+    int port = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') { LOG(WARN, "bad character '%c'", *s); return -1; }
+        port = port * 10 + (*s - '0');
+    }
+    CHECK(port <= 65535);
+    return port;
+}
+
+int main(void) {
+    LOG(INFO, "starting with minimum level %s", LEVEL_NAME[LOG_MIN_LEVEL]);
+    const char *inputs[] = { "8080", "80a", "99999" };
+    for (int i = 0; i < 3; i++) {
+        int p = parse_port(inputs[i]);
+        LOG(INFO, "%s -> %d", inputs[i], p);
+    }
+    LOG(DEBUG, "this line is compiled out too");
+    return 0;
+}
+```
+
+```text
+[INFO ] example.c:51 main(): starting with minimum level INFO
+[INFO ] example.c:55 main(): 8080 -> 8080
+[WARN ] example.c:43 parse_port(): bad character 'a'
+[INFO ] example.c:55 main(): 80a -> -1
+[ERROR] example.c:46 parse_port(): check failed: port <= 65535
+[INFO ] example.c:55 main(): 99999 -> 99999
+```
+
+</Run>
+
+The program was built with `-DLOG_MIN_LEVEL=1`, so the two `DEBUG` lines never run. Because `LOG_DEBUG >= LOG_MIN_LEVEL` is a constant, the optimiser deletes those calls entirely, arguments included. The X-macro keeps the level names and enum in step, `#cond` turns the checked condition into readable text, and `__FILE__`, `__LINE__` and `__func__` record where each message came from.
+
+## Check yourself
+
+<Quiz q={[
+{q:"#define TRIPLE(x) x * 3  What is TRIPLE(2 + 1)?", o:["9","5","7","6"], a:1, w:"It expands to 2 + 1 * 3, which is 2 + 3 = 5. Write ((x) * 3)."},
+{q:"Why wrap a multi-statement macro in do { ... } while (0)?", o:["It makes the code faster","So it acts as a single statement, works after an if without braces, and still needs a semicolon","It's required by the standard","To stop the macro being expanded twice"], a:1, w:"Without it, only the first statement belongs to an unbraced if, and an else after it won't compile."},
+{q:"What does #x do inside a function-like macro?", o:["Comments out x","Turns the argument x into a string literal of its source text","Counts the characters in x","Makes x a preprocessor number"], a:1, w:"The # operator stringifies: SHOW(a + b) can print \"a + b\" alongside its value."},
+{q:"A build adds -DNDEBUG. What happens to assert(check_config()) ?", o:["It still runs check_config() but doesn't abort","The whole assert, including the call to check_config(), is removed","The build fails","It prints a warning"], a:1, w:"assert expands to nothing under NDEBUG, so side effects inside it vanish. Call the function outside the assert."},
+{q:"What problem do X-macros solve?", o:["Slow compilation","Keeping several lists (an enum, a names table, a values table) in step by writing the list once","Type checking of macro arguments","Including a header twice"], a:1, w:"One master list is expanded several ways, so adding an entry updates every derived table together."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fix three broken macros
+
+These macros each have a bug: `#define ABS(x) x < 0 ? -x : x`, `#define IS_EVEN(n) n % 2 == 0`, and a two-statement `#define RESET(a, b) a = 0; b = 0`. Show each failing, then fix them.
+
+<details>
+<summary>Show a solution</summary>
+
+Parenthesise every parameter and the whole body, and wrap statements in `do`/`while (0)`.
+
+<Run title="Fixed macros" check="nowarn">
+
+```c
+#include <stdio.h>
+
+#define ABS_BAD(x)      x < 0 ? -x : x
+#define IS_EVEN_BAD(n)  n % 2 == 0
+#define RESET_BAD(a, b) a = 0; b = 0
+
+#define ABS(x)      ((x) < 0 ? -(x) : (x))
+#define IS_EVEN(n)  ((n) % 2 == 0)
+#define RESET(a, b) do { (a) = 0; (b) = 0; } while (0)
+
+int main(void) {
+    int v = -3;
+    printf("ABS_BAD(v - 1) = %d, ABS(v - 1) = %d\n", ABS_BAD(v - 1), ABS(v - 1));
+    printf("10 + ABS_BAD(-2) = %d, 10 + ABS(-2) = %d\n", 10 + ABS_BAD(-2), 10 + ABS(-2));
+    printf("IS_EVEN_BAD(3 + 1) = %d, IS_EVEN(3 + 1) = %d\n", IS_EVEN_BAD(3 + 1), IS_EVEN(3 + 1));
+
+    int x = 5, y = 7, flag = 0;
+    if (flag) RESET_BAD(x, y);           // b = 0 runs even though flag is 0
+    printf("after RESET_BAD under a false if: x %d, y %d\n", x, y);
+    x = 5; y = 7;
+    if (flag) RESET(x, y);
+    printf("after RESET under a false if:     x %d, y %d\n", x, y);
+    return 0;
+}
+```
+
+```text
+ABS_BAD(v - 1) = 2, ABS(v - 1) = 4
+10 + ABS_BAD(-2) = -2, 10 + ABS(-2) = 12
+IS_EVEN_BAD(3 + 1) = 0, IS_EVEN(3 + 1) = 1
+after RESET_BAD under a false if: x 5, y 0
+after RESET under a false if:     x 5, y 7
+```
+
+</Run>
+
+`ABS_BAD(v - 1)` becomes `v - 1 < 0 ? -v - 1 : v - 1`, which negates only `v`. `10 + ABS_BAD(-2)` parses as `(10 + -2 < 0) ? ...` because `+` binds tighter than `?:`. `IS_EVEN_BAD(3 + 1)` becomes `3 + 1 % 2 == 0`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>HTTP status codes with an X-macro
+
+Write one X-macro list of HTTP status codes (200 OK, 201 Created, 301 Moved Permanently, 404 Not Found, 500 Internal Server Error). Generate an enum of names, a lookup function `const char *status_text(int code)` built from a `switch`, and print the text for 200, 404, 418 and 500.
+
+<details>
+<summary>Show a solution</summary>
+
+Each list entry expands into a `case` label inside the function.
+
+<Run title="Status codes">
+
+```c
+#include <stdio.h>
+
+#define HTTP_STATUS(X)                         \
+    X(200, OK,                    "OK")        \
+    X(201, CREATED,               "Created")   \
+    X(301, MOVED_PERMANENTLY,     "Moved Permanently") \
+    X(404, NOT_FOUND,             "Not Found") \
+    X(500, INTERNAL_SERVER_ERROR, "Internal Server Error")
+
+#define AS_ENUM(code, name, text) HTTP_##name = code,
+#define AS_CASE(code, name, text) case code: return text;
+#define AS_ONE(code, name, text)  + 1
+
+enum { HTTP_STATUS(AS_ENUM) };
+enum { HTTP_STATUS_COUNT = 0 HTTP_STATUS(AS_ONE) };
+
+const char *status_text(int code) {
+    switch (code) {
+        HTTP_STATUS(AS_CASE)
+    }
+    return "Unknown";
+}
+
+int main(void) {
+    int codes[] = { HTTP_OK, HTTP_NOT_FOUND, 418, HTTP_INTERNAL_SERVER_ERROR };
+    for (int i = 0; i < 4; i++) printf("%d %s\n", codes[i], status_text(codes[i]));
+    printf("%d codes known\n", HTTP_STATUS_COUNT);
+    return 0;
+}
+```
+
+```text
+200 OK
+404 Not Found
+418 Unknown
+500 Internal Server Error
+5 codes known
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A type-generic max
+
+Write a `max(a, b)` macro with `_Generic` that calls `max_int`, `max_long`, `max_double` or `max_str` (which compares with `strcmp`) based on the type of `a`. Show it working for all four.
+
+<details>
+<summary>Show a solution</summary>
+
+Dispatch on the first argument's type. The functions evaluate each argument once, so `max(i++, j)` is safe here, unlike the macro in program 1.
+
+<Run title="Generic max">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+static inline int         max_int(int a, int b)            { return a > b ? a : b; }
+static inline long        max_long(long a, long b)         { return a > b ? a : b; }
+static inline double      max_double(double a, double b)   { return a > b ? a : b; }
+static inline const char *max_str(const char *a, const char *b) { return strcmp(a, b) >= 0 ? a : b; }
+
+#define max(a, b) _Generic((a),        \
+    int: max_int,                      \
+    long: max_long,                    \
+    double: max_double,                \
+    char *: max_str,                   \
+    const char *: max_str)((a), (b))
+
+int main(void) {
+    int i = 5, j = 3;
+    printf("int:    %d\n", max(i++, j));
+    printf("i is now %d (incremented once)\n", i);
+    printf("long:   %ld\n", max(4000000000L, 7L));
+    printf("double: %g\n", max(2.5, -1.0));
+    printf("string: %s\n", max("pear", "apple"));
+    return 0;
+}
+```
+
+```text
+int:    5
+i is now 6 (incremented once)
+long:   4000000000
+double: 2.5
+string: pear
+```
+
+</Run>
+
+</details>
+</div>

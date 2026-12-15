@@ -1,0 +1,870 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Data structures in C"
+track: c
+num: 7
+module: c7
+meta: C · Intermediate · about 75 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "C has arrays and nothing else built in, so every other data structure is something you build from structs, pointers and malloc. That's the best way to really understand them. This lesson builds linked lists, stacks, queues, binary search trees, heaps and the intrusive lists used inside operating systems, then finishes with a hash map and its tests."
+next:
+  href: lessons/cpp-refs/
+  label: "Next: from C to C++"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From a key to a bucket
+
+<Fig name="c7-hashmap" wide caption="A hash map turns a key into a number, and that number (modulo the bucket count) into a bucket. Each bucket holds a short linked list of entries, so two keys that land in the same bucket simply share it. Keeping the lists short, by growing the table as it fills, is what makes lookups take about the same time however many entries there are." />
+
+Three ideas carry this lesson:
+
+1. **Pick the structure by what you do most.** Arrays are fastest to scan and index; linked structures are cheap to insert into and remove from in the middle; trees keep things sorted; heaps always know the smallest; hash maps find by key. Each is the answer to a particular question.
+2. **Every node you allocate, you free.** Data structures in C come with an ownership story: who allocated each node, and the one function that frees them all. Write the `free` function with the `insert` function, and test under AddressSanitizer.
+3. **Pointer-to-pointer simplifies links.** Code that changes a list or tree often needs to change "the pointer that points at this node", whether that's the head or some node's `next`. A `Node **` lets one piece of code handle both cases without special-casing the head.
+
+## <span class="sec-tag">The theory</span>The common shapes
+
+| Structure | Good at | Costs |
+|---|---|---|
+| Dynamic array | indexing, scanning, appending | inserting in the middle moves everything after |
+| Linked list | inserting and removing anywhere you already have a pointer to | finding something means walking; poor cache use |
+| Stack (array) | last in, first out: undo, parsing, depth-first search | only the top is reachable |
+| Queue (ring buffer) | first in, first out: tasks, breadth-first search | fixed capacity unless it grows |
+| Binary search tree | sorted order, range queries, find in O(log n) when balanced | can become a list if keys arrive sorted |
+| Binary heap | the smallest (or largest) item, in O(log n) per push or pop | everything else is unordered |
+| Hash map | find, insert and remove by key in O(1) on average | no order; memory overhead; needs a good hash |
+
+"O(log n)" means the work grows with the number of halvings: a million items take about 20 steps. "O(1)" means the time doesn't grow with the size.
+
+### Lists and pointer-to-pointer
+
+A singly linked list is a chain of nodes, each holding a value and a `next` pointer, ending in `NULL`. To delete a node you must update whatever pointed at it. Walking with `Node **link`, which starts at `&head` and moves to `&(*link)->next`, means "the pointer I may need to change" is always at hand, so removing the first node needs no special case.
+
+### Trees
+
+Each node of a binary search tree has a left subtree with smaller keys and a right subtree with larger ones. Insertion and search walk down from the root, choosing a side at each step. An in-order walk (left, node, right) visits keys in sorted order. Unbalanced trees can degrade into lists, so production code uses self-balancing variants such as red-black or AVL trees.
+
+### Heaps
+
+A binary heap is a complete tree stored in an array: the children of index `i` are at `2i + 1` and `2i + 2`, and every parent is no bigger than its children, so the smallest item is always at index 0. Pushing adds at the end and "sifts up"; popping moves the last item to the top and "sifts down". It's the usual priority queue, used by schedulers, timers and Dijkstra's shortest path.
+
+### Intrusive containers
+
+Instead of a list node that points at your data, put the link inside your data: `struct Task { int id; struct ListLink link; }`. One allocation per item instead of two, and an object can sit in several lists at once through several links. A `container_of` macro gets back from the link to the whole struct using `offsetof`. The Linux kernel is built on this pattern.
+
+### Hashing
+
+A hash function mixes a key's bytes into a number, so that similar keys land far apart. FNV-1a, used below, is short and decent for strings. When the table's **load factor** (entries per bucket) passes a limit such as 0.75, the table doubles its bucket count and moves every entry, which keeps the chains short. Each resize is expensive, but doubling makes the average cost per insert constant.
+
+<Callout kind="core">
+Big-O counts steps, but real speed is dominated by memory. Reading an array walks through memory in order, so the CPU's prefetcher has the next values in cache before you ask. A linked list sends the CPU to a different address at each step, and each cache miss can cost around 100 times as much as an add. That's why an array with occasional shifting often beats a linked list in practice, and why serious hash maps store entries in flat arrays rather than chains. Core 3 explains caches, and Core 12 measures this effect.
+</Callout>
+
+## <span class="sec-tag">The code</span>Building the structures
+
+All programs on this page run under AddressSanitizer, so every leak or bad pointer would be reported. None is.
+
+<Run title="1. A singly linked list" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct Node { int value; struct Node *next; } Node;
+
+int push_front(Node **head, int value) {
+    Node *n = malloc(sizeof *n);
+    if (!n) return -1;
+    n->value = value;
+    n->next = *head;
+    *head = n;
+    return 0;
+}
+
+void print_list(const char *label, const Node *n) {
+    printf("%-14s", label);
+    for (; n; n = n->next) printf("%d -> ", n->value);
+    printf("NULL\n");
+}
+
+// Removes the first node with this value. Works for the head too.
+int remove_value(Node **head, int value) {
+    for (Node **link = head; *link; link = &(*link)->next) {
+        if ((*link)->value == value) {
+            Node *dead = *link;
+            *link = dead->next;          // whatever pointed at dead now skips it
+            free(dead);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void reverse(Node **head) {
+    Node *prev = NULL, *cur = *head;
+    while (cur) {
+        Node *next = cur->next;
+        cur->next = prev;
+        prev = cur;
+        cur = next;
+    }
+    *head = prev;
+}
+
+void free_list(Node **head) {
+    while (*head) {
+        Node *next = (*head)->next;
+        free(*head);
+        *head = next;
+    }
+}
+
+int main(void) {
+    Node *list = NULL;
+    for (int i = 1; i <= 5; i++) push_front(&list, i * 10);
+    print_list("built:", list);
+    remove_value(&list, 50);            // the head
+    remove_value(&list, 30);            // the middle
+    remove_value(&list, 99);            // not there
+    print_list("removed:", list);
+    reverse(&list);
+    print_list("reversed:", list);
+    free_list(&list);
+    print_list("freed:", list);
+    return 0;
+}
+```
+
+```text
+built:        50 -> 40 -> 30 -> 20 -> 10 -> NULL
+removed:      40 -> 20 -> 10 -> NULL
+reversed:     10 -> 20 -> 40 -> NULL
+freed:        NULL
+```
+
+</Run>
+
+`remove_value` has no special case for the head: `link` starts as `&head`, so changing `*link` changes `head` itself. `free_list` saves `next` before freeing each node, because reading `node->next` after `free(node)` is a use-after-free.
+
+<Run title="2. A stack and a ring-buffer queue" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+
+// Stack on a growable array
+typedef struct { char *data; size_t len, cap; } Stack;
+bool stack_push(Stack *s, char c) {
+    if (s->len == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 8;
+        char *p = realloc(s->data, cap);
+        if (!p) return false;
+        s->data = p; s->cap = cap;
+    }
+    s->data[s->len++] = c;
+    return true;
+}
+bool stack_pop(Stack *s, char *out) { if (!s->len) return false; *out = s->data[--s->len]; return true; }
+
+// Do the brackets in a string match? The classic stack problem.
+bool balanced(const char *text) {
+    Stack s = { 0 };
+    bool ok = true;
+    for (const char *p = text; *p && ok; p++) {
+        char want = 0, got;
+        switch (*p) {
+        case '(': case '[': case '{': ok = stack_push(&s, *p); break;
+        case ')': want = '('; break;
+        case ']': want = '['; break;
+        case '}': want = '{'; break;
+        }
+        if (want) ok = stack_pop(&s, &got) && got == want;
+    }
+    ok = ok && s.len == 0;
+    free(s.data);
+    return ok;
+}
+
+// Queue on a fixed ring buffer
+typedef struct { int data[4]; size_t head, count; } Queue;
+bool enqueue(Queue *q, int v) {
+    if (q->count == 4) return false;
+    q->data[(q->head + q->count++) % 4] = v;
+    return true;
+}
+bool dequeue(Queue *q, int *out) {
+    if (!q->count) return false;
+    *out = q->data[q->head];
+    q->head = (q->head + 1) % 4;
+    q->count--;
+    return true;
+}
+
+int main(void) {
+    const char *tests[] = { "f(a[1], {b})", "(]", "((x)", "{[()()]}", "" };
+    for (int i = 0; i < 5; i++) printf("%-14s %s\n", tests[i], balanced(tests[i]) ? "balanced" : "NOT balanced");
+
+    Queue q = { 0 };
+    int v = 0;
+    for (int i = 1; i <= 5; i++) printf("enqueue %d: %s\n", i, enqueue(&q, i) ? "ok" : "full");
+    dequeue(&q, &v); printf("dequeue -> %d\n", v);
+    dequeue(&q, &v); printf("dequeue -> %d\n", v);
+    enqueue(&q, 6); enqueue(&q, 7);          // these wrap around to the start of the array
+    printf("drain:");
+    while (dequeue(&q, &v)) printf(" %d", v);
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+f(a[1], {b})   balanced
+(]             NOT balanced
+((x)           NOT balanced
+{[()()]}       balanced
+               balanced
+enqueue 1: ok
+enqueue 2: ok
+enqueue 3: ok
+enqueue 4: ok
+enqueue 5: full
+dequeue -> 1
+dequeue -> 2
+drain: 3 4 6 7
+```
+
+</Run>
+
+<Run title="3. A binary search tree" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Tree { char word[16]; int count; struct Tree *left, *right; } Tree;
+
+// Insert or count a word. Returns the (possibly new) subtree root.
+Tree *tree_add(Tree *t, const char *word) {
+    if (!t) {
+        t = calloc(1, sizeof *t);
+        if (t) { snprintf(t->word, sizeof t->word, "%s", word); t->count = 1; }
+        return t;
+    }
+    int c = strcmp(word, t->word);
+    if (c < 0) t->left = tree_add(t->left, word);
+    else if (c > 0) t->right = tree_add(t->right, word);
+    else t->count++;
+    return t;
+}
+
+const Tree *tree_find(const Tree *t, const char *word, int *steps) {
+    while (t) {
+        ++*steps;
+        int c = strcmp(word, t->word);
+        if (c == 0) return t;
+        t = c < 0 ? t->left : t->right;
+    }
+    return NULL;
+}
+
+void in_order(const Tree *t) {                // left, node, right = sorted
+    if (!t) return;
+    in_order(t->left);
+    printf("%s(%d) ", t->word, t->count);
+    in_order(t->right);
+}
+
+int height(const Tree *t) {
+    if (!t) return 0;
+    int l = height(t->left), r = height(t->right);
+    return 1 + (l > r ? l : r);
+}
+
+void tree_free(Tree *t) {                     // children first, then the node
+    if (!t) return;
+    tree_free(t->left);
+    tree_free(t->right);
+    free(t);
+}
+
+int main(void) {
+    const char *words[] = { "map", "heap", "tree", "list", "array", "stack", "queue", "heap", "graph", "tree", "heap" };
+    Tree *root = NULL;
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) root = tree_add(root, words[i]);
+    printf("sorted: "); in_order(root); printf("\nheight %d\n", height(root));
+    const char *look[] = { "queue", "array", "deque" };
+    for (int i = 0; i < 3; i++) {
+        int steps = 0;
+        const Tree *t = tree_find(root, look[i], &steps);
+        printf("find %-6s %s after %d comparisons\n", look[i], t ? "found" : "missing", steps);
+    }
+    tree_free(root);
+
+    Tree *line = NULL;                        // sorted input makes a "tree" that's a list
+    const char *sorted[] = { "a", "b", "c", "d", "e", "f", "g", "h" };
+    for (int i = 0; i < 8; i++) line = tree_add(line, sorted[i]);
+    printf("8 sorted inserts give height %d (a balanced tree would be 4)\n", height(line));
+    tree_free(line);
+    return 0;
+}
+```
+
+```text
+sorted: array(1) graph(1) heap(3) list(1) map(1) queue(1) stack(1) tree(2) 
+height 4
+find queue  found after 4 comparisons
+find array  found after 3 comparisons
+find deque  missing after 4 comparisons
+8 sorted inserts give height 8 (a balanced tree would be 4)
+```
+
+</Run>
+
+The last part shows the weakness of a plain BST: inserting keys in sorted order sends each one to the right, so the tree becomes a linked list and lookups slow to a walk. Balanced trees rotate nodes on insert to stop this.
+
+<Run title="4. A binary heap as a priority queue" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+
+typedef struct { int priority; const char *job; } Item;
+typedef struct { Item items[32]; int n; } Heap;       // smallest priority on top
+
+static void swap(Item *a, Item *b) { Item t = *a; *a = *b; *b = t; }
+
+int heap_push(Heap *h, int priority, const char *job) {
+    if (h->n == 32) return -1;
+    int i = h->n++;
+    h->items[i] = (Item){ priority, job };
+    while (i > 0) {                                   // sift up
+        int parent = (i - 1) / 2;
+        if (h->items[parent].priority <= h->items[i].priority) break;
+        swap(&h->items[parent], &h->items[i]);
+        i = parent;
+    }
+    return 0;
+}
+
+int heap_pop(Heap *h, Item *out) {
+    if (h->n == 0) return -1;
+    *out = h->items[0];
+    h->items[0] = h->items[--h->n];
+    int i = 0;
+    for (;;) {                                        // sift down
+        int l = 2 * i + 1, r = l + 1, small = i;
+        if (l < h->n && h->items[l].priority < h->items[small].priority) small = l;
+        if (r < h->n && h->items[r].priority < h->items[small].priority) small = r;
+        if (small == i) break;
+        swap(&h->items[i], &h->items[small]);
+        i = small;
+    }
+    return 0;
+}
+
+int main(void) {
+    Heap h = { .n = 0 };
+    heap_push(&h, 5, "write report");
+    heap_push(&h, 1, "fix outage");
+    heap_push(&h, 3, "review code");
+    heap_push(&h, 4, "answer email");
+    heap_push(&h, 2, "deploy patch");
+    printf("array order: ");
+    for (int i = 0; i < h.n; i++) printf("%d ", h.items[i].priority);
+    printf("(a heap, not sorted)\n");
+    Item it;
+    while (heap_pop(&h, &it) == 0) printf("priority %d: %s\n", it.priority, it.job);
+    return 0;
+}
+```
+
+```text
+array order: 1 2 3 5 4 (a heap, not sorted)
+priority 1: fix outage
+priority 2: deploy patch
+priority 3: review code
+priority 4: answer email
+priority 5: write report
+```
+
+</Run>
+
+The array isn't sorted, only heap-ordered: each parent is no larger than its children. That weaker rule is cheaper to keep than full sorting, yet still guarantees the smallest item is at the top. Popping everything does come out sorted, which is the idea behind heapsort.
+
+<Run title="5. An intrusive list with container_of" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+
+typedef struct Link { struct Link *prev, *next; } Link;
+
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+static void list_init(Link *head) { head->prev = head->next = head; }     // circular, with a dummy head
+static void list_add_tail(Link *head, Link *n) {
+    n->prev = head->prev; n->next = head;
+    head->prev->next = n; head->prev = n;
+}
+static void list_remove(Link *n) { n->prev->next = n->next; n->next->prev = n->prev; n->next = n->prev = n; }
+
+typedef struct {
+    int  id;
+    const char *name;
+    Link all;          // in the list of every task
+    Link ready;        // in the list of ready tasks, if it is ready
+} Task;
+
+static void show(const char *label, Link *head, size_t offset) {
+    printf("%-6s", label);
+    for (Link *l = head->next; l != head; l = l->next) {
+        Task *t = (Task *)((char *)l - offset);
+        printf(" %s#%d", t->name, t->id);
+    }
+    printf("\n");
+}
+
+int main(void) {
+    Task tasks[] = { { 1, "boot", {0}, {0} }, { 2, "net", {0}, {0} }, { 3, "disk", {0}, {0} }, { 4, "ui", {0}, {0} } };
+    Link all, ready;
+    list_init(&all);
+    list_init(&ready);
+    for (int i = 0; i < 4; i++) {
+        list_init(&tasks[i].ready);
+        list_add_tail(&all, &tasks[i].all);
+        if (tasks[i].id % 2 == 0) list_add_tail(&ready, &tasks[i].ready);   // the same object in two lists
+    }
+    show("all:", &all, offsetof(Task, all));
+    show("ready:", &ready, offsetof(Task, ready));
+
+    list_remove(&tasks[1].ready);                                   // net is no longer ready
+    list_add_tail(&ready, &tasks[2].ready);                         // disk is
+    show("ready:", &ready, offsetof(Task, ready));
+
+    Task *first = container_of(ready.next, Task, ready);            // from a link back to its task
+    printf("first ready task: %s (id %d)\n", first->name, first->id);
+    return 0;
+}
+```
+
+```text
+all:   boot#1 net#2 disk#3 ui#4
+ready: net#2 ui#4
+ready: ui#4 disk#3
+first ready task: ui (id 4)
+```
+
+</Run>
+
+No `malloc` anywhere: the links live inside the tasks, so adding a task to a list can't fail. Each task sits in two lists at once through its two `Link` members. `container_of` subtracts the link's offset to get back to the start of the `Task`. The circular dummy head means insert and remove never check for `NULL`.
+
+## <span class="sec-tag">Build it</span>A hash map with tests
+
+The module project is a string-to-int hash map with chaining, automatic growth and removal, plus a small test harness that checks it, including against a simple reference version.
+
+<Run title="6. Project: a hash map and its tests" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct Entry { char *key; int value; struct Entry *next; } Entry;
+typedef struct { Entry **buckets; size_t nbuckets, count; } Map;
+
+static uint64_t fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037u;
+    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211u; }
+    return h;
+}
+
+bool map_init(Map *m, size_t nbuckets) {
+    m->buckets = calloc(nbuckets, sizeof *m->buckets);
+    m->nbuckets = nbuckets;
+    m->count = 0;
+    return m->buckets != NULL;
+}
+
+static bool map_grow(Map *m) {
+    size_t n = m->nbuckets * 2;
+    Entry **b = calloc(n, sizeof *b);
+    if (!b) return false;
+    for (size_t i = 0; i < m->nbuckets; i++) {
+        for (Entry *e = m->buckets[i], *next; e; e = next) {   // move each entry, no copying
+            next = e->next;
+            size_t j = fnv1a(e->key) % n;
+            e->next = b[j];
+            b[j] = e;
+        }
+    }
+    free(m->buckets);
+    m->buckets = b;
+    m->nbuckets = n;
+    return true;
+}
+
+bool map_put(Map *m, const char *key, int value) {
+    size_t i = fnv1a(key) % m->nbuckets;
+    for (Entry *e = m->buckets[i]; e; e = e->next)
+        if (strcmp(e->key, key) == 0) { e->value = value; return true; }
+    if ((m->count + 1) * 4 > m->nbuckets * 3) {                  // load factor over 0.75
+        if (!map_grow(m)) return false;
+        i = fnv1a(key) % m->nbuckets;
+    }
+    Entry *e = malloc(sizeof *e);
+    size_t len = strlen(key) + 1;
+    char *k = malloc(len);
+    if (!e || !k) { free(e); free(k); return false; }
+    memcpy(k, key, len);                                         // the map owns its own copy
+    *e = (Entry){ k, value, m->buckets[i] };
+    m->buckets[i] = e;
+    m->count++;
+    return true;
+}
+
+bool map_get(const Map *m, const char *key, int *out) {
+    for (Entry *e = m->buckets[fnv1a(key) % m->nbuckets]; e; e = e->next)
+        if (strcmp(e->key, key) == 0) { *out = e->value; return true; }
+    return false;
+}
+
+bool map_remove(Map *m, const char *key) {
+    for (Entry **link = &m->buckets[fnv1a(key) % m->nbuckets]; *link; link = &(*link)->next) {
+        if (strcmp((*link)->key, key) == 0) {
+            Entry *dead = *link;
+            *link = dead->next;
+            free(dead->key);
+            free(dead);
+            m->count--;
+            return true;
+        }
+    }
+    return false;
+}
+
+void map_free(Map *m) {
+    for (size_t i = 0; i < m->nbuckets; i++)
+        for (Entry *e = m->buckets[i], *next; e; e = next) { next = e->next; free(e->key); free(e); }
+    free(m->buckets);
+    *m = (Map){ 0 };
+}
+
+/* ---------------- tests ---------------- */
+static int passed, failed;
+#define CHECK(cond) do { if (cond) passed++; else { failed++; printf("FAILED line %d: %s\n", __LINE__, #cond); } } while (0)
+
+static void test_basics(void) {
+    Map m; CHECK(map_init(&m, 4));
+    int v = 0;
+    CHECK(!map_get(&m, "missing", &v));
+    CHECK(map_put(&m, "one", 1) && map_put(&m, "two", 2));
+    CHECK(map_get(&m, "one", &v) && v == 1);
+    CHECK(map_put(&m, "one", 100) && map_get(&m, "one", &v) && v == 100);   // overwrite
+    CHECK(m.count == 2);
+    CHECK(map_remove(&m, "one") && !map_get(&m, "one", &v) && m.count == 1);
+    CHECK(!map_remove(&m, "one"));
+    map_free(&m);
+}
+
+static void test_key_is_copied(void) {
+    Map m; map_init(&m, 4);
+    char buf[8] = "temp";
+    map_put(&m, buf, 7);
+    strcpy(buf, "XXXX");                       // changing the caller's buffer must not matter
+    int v = 0;
+    CHECK(map_get(&m, "temp", &v) && v == 7);
+    map_free(&m);
+}
+
+static void test_growth_against_reference(void) {
+    Map m; map_init(&m, 2);
+    enum { N = 2000 };
+    static int reference[N];                   // simple array: the "obviously right" version
+    char key[16];
+    for (int i = 0; i < N; i++) {
+        snprintf(key, sizeof key, "key%d", i);
+        reference[i] = i * 3;
+        CHECK(map_put(&m, key, i * 3));
+    }
+    for (int i = 0; i < N; i += 2) {           // remove the even keys
+        snprintf(key, sizeof key, "key%d", i);
+        CHECK(map_remove(&m, key));
+        reference[i] = -1;
+    }
+    int mismatches = 0;
+    for (int i = 0; i < N; i++) {
+        snprintf(key, sizeof key, "key%d", i);
+        int v;
+        bool found = map_get(&m, key, &v);
+        if (found != (reference[i] != -1) || (found && v != reference[i])) mismatches++;
+    }
+    CHECK(mismatches == 0);
+    CHECK(m.count == N / 2);
+    size_t longest = 0;
+    for (size_t i = 0; i < m.nbuckets; i++) {
+        size_t len = 0;
+        for (Entry *e = m.buckets[i]; e; e = e->next) len++;
+        if (len > longest) longest = len;
+    }
+    printf("after %d inserts and %d removals: %zu buckets, %zu entries, longest chain %zu\n",
+           N, N / 2, m.nbuckets, m.count, longest);
+    map_free(&m);
+}
+
+int main(void) {
+    test_basics();
+    test_key_is_copied();
+    test_growth_against_reference();
+    printf("%d checks passed, %d failed\n", passed, failed);
+    return failed != 0;
+}
+```
+
+```text
+after 2000 inserts and 1000 removals: 4096 buckets, 1000 entries, longest chain 2
+3011 checks passed, 0 failed
+```
+
+</Run>
+
+The tests do three jobs. `test_basics` covers each operation's normal and edge cases. `test_key_is_copied` checks an ownership rule that's easy to get wrong: if the map stored the caller's pointer, changing the caller's buffer would corrupt the map. `test_growth_against_reference` runs thousands of operations against a plain array that's obviously correct and compares every answer, which catches bugs in growth and removal that small hand-written cases miss. AddressSanitizer watches it all and reports nothing.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Why does remove_value take Node **head instead of Node *head?", o:["It's faster","Removing the first node must change the caller's head pointer, and a copy of the pointer can't do that","Linked lists require double pointers","To allow NULL"], a:1, w:"With Node **, the function can change the caller's pointer itself, so removing the head needs no special handling."},
+{q:"Keys \"a\" to \"h\" are inserted into a plain binary search tree in alphabetical order. What happens?", o:["It stays balanced","Every node goes to the right, so the tree is a linked list of height 8","It crashes","The keys are rejected"], a:1, w:"Each new key is bigger than all before it. Balanced trees (red-black, AVL) rotate to prevent this."},
+{q:"In an array-based binary heap, where are the children of index i?", o:["i + 1 and i + 2","2i + 1 and 2i + 2","i / 2","At the end of the array"], a:1, w:"The tree is stored level by level, so index i's children sit at 2i + 1 and 2i + 2, and its parent at (i - 1) / 2."},
+{q:"Why does a hash map grow when its load factor passes about 0.75?", o:["To use more memory","To keep the bucket chains short, so lookups stay fast on average","Because the hash function stops working","To sort the keys"], a:1, w:"More entries per bucket means longer chains to search. Doubling the buckets and rehashing keeps chains short."},
+{q:"What does container_of(ptr, Task, link) compute?", o:["The size of a Task","The address of the Task that contains the link ptr points to, by subtracting offsetof(Task, link)","The next link in the list","A copy of the Task"], a:1, w:"An intrusive link sits inside the struct, at a known offset. Subtracting that offset from the link's address gives the struct's address."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Does the list loop?
+
+A bug has made a list's last node point back into the middle. Write `bool has_cycle(const Node *head)` using two pointers, one moving one step at a time and one moving two, without any extra memory. Test it on a normal list and a looped one.
+
+<details>
+<summary>Show a solution</summary>
+
+This is Floyd's "tortoise and hare". If there's a loop, the fast pointer eventually laps the slow one and they meet; if not, the fast pointer reaches `NULL`.
+
+<Run title="Cycle detection">
+
+```c
+#include <stdio.h>
+#include <stdbool.h>
+
+typedef struct Node { int value; struct Node *next; } Node;
+
+bool has_cycle(const Node *head) {
+    const Node *slow = head, *fast = head;
+    while (fast && fast->next) {
+        slow = slow->next;
+        fast = fast->next->next;
+        if (slow == fast) return true;
+    }
+    return false;
+}
+
+int main(void) {
+    Node n[6];
+    for (int i = 0; i < 6; i++) { n[i].value = i; n[i].next = i < 5 ? &n[i + 1] : NULL; }
+    printf("straight list: %s\n", has_cycle(&n[0]) ? "cycle" : "no cycle");
+    n[5].next = &n[2];                                  // 5 points back to 2
+    printf("looped list:   %s\n", has_cycle(&n[0]) ? "cycle" : "no cycle");
+    printf("empty list:    %s\n", has_cycle(NULL) ? "cycle" : "no cycle");
+    return 0;
+}
+```
+
+```text
+straight list: no cycle
+looped list:   cycle
+empty list:    no cycle
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Delete from a binary search tree
+
+Write `Tree *tree_delete(Tree *t, int key)` for an int BST. Handle all three cases: a leaf, a node with one child, and a node with two children (replace its key with the smallest key in its right subtree, then delete that one). Check the in-order output after each delete, under ASan.
+
+<details>
+<summary>Show a solution</summary>
+
+Like insert, it returns the new subtree root, so the parent's pointer is updated on the way back up.
+
+<Run title="BST delete" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct Tree { int key; struct Tree *left, *right; } Tree;
+
+Tree *insert(Tree *t, int key) {
+    if (!t) { t = calloc(1, sizeof *t); if (t) t->key = key; return t; }
+    if (key < t->key) t->left = insert(t->left, key);
+    else if (key > t->key) t->right = insert(t->right, key);
+    return t;
+}
+
+Tree *tree_delete(Tree *t, int key) {
+    if (!t) return NULL;
+    if (key < t->key) { t->left = tree_delete(t->left, key); return t; }
+    if (key > t->key) { t->right = tree_delete(t->right, key); return t; }
+    if (!t->left || !t->right) {                // zero or one child
+        Tree *child = t->left ? t->left : t->right;
+        free(t);
+        return child;
+    }
+    Tree *min = t->right;                       // two children: smallest on the right
+    while (min->left) min = min->left;
+    t->key = min->key;
+    t->right = tree_delete(t->right, min->key);
+    return t;
+}
+
+void walk(const Tree *n) { if (!n) return; walk(n->left); printf("%d ", n->key); walk(n->right); }
+void show(const char *label, const Tree *t) { printf("%-14s", label); walk(t); printf("\n"); }
+void tree_free(Tree *t) { if (!t) return; tree_free(t->left); tree_free(t->right); free(t); }
+
+int main(void) {
+    int keys[] = { 50, 30, 70, 20, 40, 60, 80, 65 };
+    Tree *root = NULL;
+    for (int i = 0; i < 8; i++) root = insert(root, keys[i]);
+    show("start:", root);
+    root = tree_delete(root, 20); show("leaf 20:", root);
+    root = tree_delete(root, 60); show("one child 60:", root);
+    root = tree_delete(root, 50); show("root 50:", root);
+    root = tree_delete(root, 99); show("missing 99:", root);
+    printf("new root: %d\n", root->key);
+    tree_free(root);
+    return 0;
+}
+```
+
+```text
+start:        20 30 40 50 60 65 70 80 
+leaf 20:      30 40 50 60 65 70 80 
+one child 60: 30 40 50 65 70 80 
+root 50:      30 40 65 70 80 
+missing 99:   30 40 65 70 80 
+new root: 65
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Count words with the hash map
+
+Use the project's hash map to count how often each word appears in standard input (lowercase, letters only), then print the three most common words. Collect the entries into an array and sort it with `qsort`.
+
+<details>
+<summary>Show a solution</summary>
+
+The map does the counting; turning it into a sorted array is a separate step, because hash maps have no order.
+
+<Run title="Word counts" flags="-g -fsanitize=address" check="asan" stdin="The cat sat on the mat. The dog sat on the cat!
+A cat, a dog, and THE end.">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct Entry { char *key; int value; struct Entry *next; } Entry;
+typedef struct { Entry **buckets; size_t nbuckets, count; } Map;
+
+static uint64_t fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037u;
+    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211u; }
+    return h;
+}
+static Entry *find(Map *m, const char *key) {
+    for (Entry *e = m->buckets[fnv1a(key) % m->nbuckets]; e; e = e->next)
+        if (strcmp(e->key, key) == 0) return e;
+    return NULL;
+}
+static bool add_one(Map *m, const char *key) {          // fixed size here, to keep it short
+    Entry *e = find(m, key);
+    if (e) { e->value++; return true; }
+    e = malloc(sizeof *e);
+    char *k = malloc(strlen(key) + 1);
+    if (!e || !k) { free(e); free(k); return false; }
+    strcpy(k, key);
+    size_t i = fnv1a(key) % m->nbuckets;
+    *e = (Entry){ k, 1, m->buckets[i] };
+    m->buckets[i] = e;
+    m->count++;
+    return true;
+}
+
+static int by_count_desc(const void *a, const void *b) {
+    const Entry *x = *(Entry *const *)a, *y = *(Entry *const *)b;
+    if (x->value != y->value) return y->value - x->value;   // small counts: no overflow risk
+    return strcmp(x->key, y->key);
+}
+
+int main(void) {
+    Map m = { calloc(64, sizeof(Entry *)), 64, 0 };
+    if (!m.buckets) return 1;
+    char word[32];
+    size_t len = 0;
+    int c;
+    do {
+        c = getchar();
+        if (c != EOF && isalpha(c)) { if (len < sizeof word - 1) word[len++] = (char)tolower(c); }
+        else if (len) { word[len] = '\0'; add_one(&m, word); len = 0; }
+    } while (c != EOF);
+
+    Entry **all = malloc(m.count * sizeof *all);
+    size_t k = 0;
+    for (size_t i = 0; i < m.nbuckets; i++)
+        for (Entry *e = m.buckets[i]; e; e = e->next) all[k++] = e;
+    qsort(all, k, sizeof *all, by_count_desc);
+    printf("%zu different words\n", k);
+    for (size_t i = 0; i < 3 && i < k; i++) printf("%d  %s\n", all[i]->value, all[i]->key);
+
+    free(all);
+    for (size_t i = 0; i < m.nbuckets; i++)
+        for (Entry *e = m.buckets[i], *next; e; e = next) { next = e->next; free(e->key); free(e); }
+    free(m.buckets);
+    return 0;
+}
+```
+
+```text
+9 different words
+5  the
+3  cat
+2  a
+```
+
+</Run>
+
+</details>
+</div>

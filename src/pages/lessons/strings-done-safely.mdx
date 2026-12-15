@@ -1,0 +1,678 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Strings done safely"
+track: c
+num: 3
+module: c3
+meta: C · Intermediate · about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "More security bugs have come from C strings than from any other feature of the language. This lesson shows why, then gives you the safe habits: always know the buffer's size, copy with snprintf, convert numbers with strtol and check every way it can fail, split text without breaking it, and remember that UTF-8 characters can be several bytes. You finish by building a small string builder that grows by itself."
+next:
+  href: lessons/the-preprocessor/
+  label: "Next: the preprocessor"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Length is not size
+
+<Fig name="c3-strings" wide caption="<b>Top:</b> a string's <b>length</b> is the bytes before the terminating 0; the buffer's <b>size</b> is fixed when you declare it. <b>Middle:</b> <code>strcpy</code> doesn't know the size, so a long source writes past the end into whatever lives next. <code>snprintf</code> takes the size, always leaves room for the 0, and tells you when it had to cut. <b>Bottom:</b> in UTF-8, one character can be up to 4 bytes, so <code>strlen</code> counts bytes." />
+
+Three ideas carry this lesson:
+
+1. **Every write needs the destination's size.** A C string doesn't carry its size; a `char *` is just an address. So every function that writes into a buffer must be told how big it is, and functions that aren't told (`strcpy`, `strcat`, `gets`, `sprintf`) are the source of buffer overflows.
+2. **Check every conversion.** `atoi("12abc")` returns 12 and `atoi("hello")` returns 0 without telling you anything went wrong. `strtol` reports where it stopped and whether the number was out of range; use it and check all of that.
+3. **Bytes are not characters.** Text from users is UTF-8 in practice. Byte functions (`strlen`, indexing, `toupper`) work on bytes, which is fine for ASCII and wrong for anything else.
+
+## <span class="sec-tag">The theory</span>The string functions and their traps
+
+### The size rule
+
+Keep the size next to the buffer: either it's an array in scope (`sizeof buf` works) or you pass `buf, size` together into every function. `sizeof` on a pointer gives the pointer's size (8), not the buffer's, which is why passing an array to a function loses it.
+
+### Which functions to use
+
+| Job | Avoid | Use |
+|---|---|---|
+| Copy a string | `strcpy`, `strncpy` | `snprintf(dst, size, "%s", src)`, or `memcpy` when you've checked the length |
+| Join strings | `strcat`, `strncat` | `snprintf` at the current end, or a string builder |
+| Format | `sprintf` | `snprintf`, and check its return value |
+| Read a line | `gets` (removed in C11) | `fgets`, then strip the newline |
+| Text to number | `atoi`, `atof` | `strtol`, `strtoul`, `strtod` with full checks |
+| Split | `strtok` (changes the string, not thread-safe) | `strspn` and `strcspn`, or `strtok_r` on POSIX |
+
+`strncpy` deserves its warning: if the source is as long as the size or longer, it does **not** write a terminating 0, and if it's shorter it fills the rest with zeros. It was designed for fixed-width record fields, not for strings.
+
+### snprintf's return value
+
+`snprintf(dst, size, fmt, ...)` writes at most `size - 1` characters plus a 0, and returns the length the full result **would** have had. So `n >= size` means it was cut. A negative return means an encoding error. This one check turns silent truncation into something you can handle.
+
+### strtol's three failure modes
+
+`long strtol(const char *s, char **end, int base)` skips leading spaces, reads an optional sign and digits, and sets `*end` to the first character it didn't use. Check:
+
+- `end == s`: no digits at all;
+- `*end != '\0'` (after allowing trailing spaces if you like): junk after the number;
+- `errno == ERANGE`: too big or too small for `long`, and the result is clamped to `LONG_MAX` or `LONG_MIN`. Set `errno = 0` before the call, because nothing clears it for you.
+
+Base 10 is the usual choice; base 0 accepts `0x1F` as hex and `017` as octal, which surprises people who type a leading zero.
+
+### UTF-8 in one paragraph
+
+ASCII characters (0 to 127) are one byte, unchanged. Every other character is 2 to 4 bytes: the first byte starts with `110`, `1110` or `11110` and says how many follow; each continuation byte starts with `10`. So you can count characters by counting bytes that are **not** continuation bytes, and you can always find where a character starts. Never cut a UTF-8 string at an arbitrary byte, and don't use `toupper` on its bytes.
+
+<Callout kind="core">
+A buffer overflow on the stack is dangerous because the stack also holds the function's return address. Write past a local array and you can overwrite where the function returns to; that's the classic attack. Modern systems add defences (stack canaries, non-executable stacks, address randomisation), and GCC's <code>-D_FORTIFY_SOURCE=2</code> swaps many string calls for checked versions when the size is known. They make attacks harder, not impossible. Core 3 and Core 4 show the stack frame these bugs write over.
+</Callout>
+
+## <span class="sec-tag">The code</span>Safe string handling
+
+<Run title="1. Length, size and the strncpy trap" check="nowarn">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+void show(const char *label, const char *buf, size_t size) {
+    printf("%-10s", label);
+    for (size_t i = 0; i < size; i++) {
+        if (buf[i] == '\0') printf(" \\0");
+        else printf("  %c", buf[i]);
+    }
+    printf("\n");
+}
+
+void takes_array(char arr[16]) {                // really a pointer
+    printf("inside a function, sizeof = %zu\n", sizeof arr);
+}
+
+int main(void) {
+    char name[8] = "Ada";
+    printf("strlen %zu, sizeof %zu\n", strlen(name), sizeof name);
+    takes_array(name);
+
+    char a[6], b[6];
+    memset(a, 'x', sizeof a);
+    memset(b, 'x', sizeof b);
+    strncpy(a, "hi", sizeof a);                 // short source: fills the rest with 0
+    strncpy(b, "Hello!", sizeof b);             // 6 chars into 6: no terminating 0
+    show("short", a, sizeof a);
+    show("exact", b, sizeof b);
+    printf("b ends in a 0? %s\n", memchr(b, '\0', sizeof b) ? "yes" : "no: printing it would run off the end");
+    return 0;
+}
+```
+
+```text
+strlen 3, sizeof 8
+inside a function, sizeof = 8
+short       h  i \0 \0 \0 \0
+exact       H  e  l  l  o  !
+b ends in a 0? no: printing it would run off the end
+```
+
+</Run>
+
+GCC warns about `sizeof arr` on a parameter, and that warning is the lesson: inside the function, the array has turned into a pointer.
+
+<Run title="2. snprintf: copy, join and detect truncation" check="nowarn">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+
+// Copy src into dst; returns false if it had to cut.
+bool copy_str(char *dst, size_t size, const char *src) {
+    int n = snprintf(dst, size, "%s", src);
+    return n >= 0 && (size_t)n < size;
+}
+
+// Append src at the end of dst; returns false if it had to cut.
+bool append_str(char *dst, size_t size, const char *src) {
+    size_t used = strlen(dst);
+    if (used >= size) return false;
+    int n = snprintf(dst + used, size - used, "%s", src);
+    return n >= 0 && (size_t)n < size - used;
+}
+
+int main(void) {
+    char name[8];
+    printf("copy \"Ada\":      %s -> \"%s\"\n", copy_str(name, sizeof name, "Ada") ? "ok " : "cut", name);
+    printf("copy \"Margaret\": %s -> \"%s\"\n", copy_str(name, sizeof name, "Margaret") ? "ok " : "cut", name);
+
+    char path[16] = "/home";
+    append_str(path, sizeof path, "/ada");
+    printf("join:            \"%s\"\n", path);
+    bool ok = append_str(path, sizeof path, "/projects/c");
+    printf("join more:       %s -> \"%s\"\n", ok ? "ok " : "cut", path);
+
+    char line[32];
+    int would = snprintf(line, sizeof line, "%s scored %d of %d (%.1f%%)", "Grace", 47, 50, 94.0);
+    printf("formatted %d chars into %zu: \"%s\"\n", would, sizeof line, line);
+    return 0;
+}
+```
+
+```text
+copy "Ada":      ok  -> "Ada"
+copy "Margaret": cut -> "Margare"
+join:            "/home/ada"
+join more:       cut -> "/home/ada/proje"
+formatted 29 chars into 32: "Grace scored 47 of 50 (94.0%)"
+```
+
+</Run>
+
+Both helpers return a `bool` the caller can act on: show an error, grow the buffer, or accept the cut. `snprintf` also handles formatting, so the same function covers copying, joining and building messages.
+
+<Run title="3. What strcpy does with a long string" flags="-g -fsanitize=address -U_FORTIFY_SOURCE" check="asan nowarn">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    char *name = malloc(8);
+    if (!name) return 1;
+    const char *input = "Margaret";          // 8 letters + the 0 = 9 bytes
+    printf("copying %zu bytes into 8\n", strlen(input) + 1);
+    fflush(stdout);
+    strcpy(name, input);                     // one byte too many
+    printf("name = %s\n", name);
+    free(name);
+    return 0;
+}
+```
+
+```text
+copying 9 bytes into 8
+=================================================================
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x... at pc 0x... bp 0x... sp 0x...
+WRITE of size 9 at 0x... thread T0
+    #0 0x... in memcpy ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors_memintrinsics.inc:115
+    #1 0x... in main example.c:11
+
+0x... is located 0 bytes after 8-byte region [0x...,0x...)
+allocated by thread T0 here:
+    #0 0x... in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69
+    #1 0x... in main example.c:6
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors_memintrinsics.inc:115 in memcpy
+```
+
+</Run>
+
+Without AddressSanitizer this program usually prints `name = Margaret` and seems fine: the extra byte landed in the heap's bookkeeping, and the damage shows up later, somewhere else. ASan stops it at the exact line: a 9-byte write into an 8-byte block. The report names `memcpy` because GCC turned the `strcpy` of a known-length string into a `memcpy` (the extra `-U_FORTIFY_SOURCE` flag just keeps some Linux systems from swapping in their own checked version, so your output matches this one). An off-by-one on the terminating 0 is the most common string bug of all.
+
+<Run title="4. strtol with every check">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
+#include <ctype.h>
+#include <stdbool.h>
+
+typedef enum { NUM_OK, NUM_EMPTY, NUM_JUNK, NUM_RANGE } NumError;
+static const char *const NUM_TEXT[] = { "ok", "no digits", "junk after the number", "out of range" };
+
+NumError parse_int(const char *s, int *out) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s) return NUM_EMPTY;
+    while (isspace((unsigned char)*end)) end++;          // allow trailing spaces
+    if (*end != '\0') return NUM_JUNK;
+    if (errno == ERANGE || v < INT_MIN || v > INT_MAX) return NUM_RANGE;
+    *out = (int)v;
+    return NUM_OK;
+}
+
+int main(void) {
+    const char *inputs[] = { "42", "  -17  ", "12abc", "", "abc", "99999999999", "0x1F", "007" };
+    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        int v = 0;
+        NumError e = parse_int(inputs[i], &v);
+        printf("%-15s atoi %-11d strtol: ", inputs[i], atoi(inputs[i]));
+        if (e == NUM_OK) printf("%d\n", v);
+        else printf("%s\n", NUM_TEXT[e]);
+    }
+    printf("base 0 reads \"0x1F\" as %ld and \"017\" as %ld\n",
+           strtol("0x1F", NULL, 0), strtol("017", NULL, 0));
+    return 0;
+}
+```
+
+```text
+42              atoi 42          strtol: 42
+  -17           atoi -17         strtol: -17
+12abc           atoi 12          strtol: junk after the number
+                atoi 0           strtol: no digits
+abc             atoi 0           strtol: no digits
+99999999999     atoi 1215752191  strtol: out of range
+0x1F            atoi 0           strtol: junk after the number
+007             atoi 7           strtol: 7
+base 0 reads "0x1F" as 31 and "017" as 15
+```
+
+</Run>
+
+Compare the two columns: `atoi` turns "12abc" into 12, "abc" into 0 and a huge number into garbage, with no way to tell. `parse_int` says exactly what was wrong. The `(unsigned char)` cast on `isspace` matters: passing a negative `char` (any non-ASCII byte) to the `ctype.h` functions is undefined behaviour.
+
+<Run title="5. Splitting without changing the string">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+// Calls back for each field between separators. The input is not modified.
+void for_each_field(const char *s, const char *seps) {
+    int n = 0;
+    while (*s) {
+        s += strspn(s, seps);                 // skip separators
+        if (!*s) break;
+        size_t len = strcspn(s, seps);        // length of the field
+        printf("field %d: \"%.*s\" (%zu bytes)\n", ++n, (int)len, s, len);
+        s += len;
+    }
+}
+
+int main(void) {
+    const char *line = "  red, green,,blue ;  yellow  ";
+    for_each_field(line, " ,;");
+    printf("original still intact: \"%s\"\n", line);
+
+    const char *csv = "id,name,score";
+    size_t first = strcspn(csv, ",");
+    printf("first column: %.*s\n", (int)first, csv);
+    const char *last = strrchr(csv, ',');
+    printf("last column:  %s\n", last ? last + 1 : csv);
+    return 0;
+}
+```
+
+```text
+field 1: "red" (3 bytes)
+field 2: "green" (5 bytes)
+field 3: "blue" (4 bytes)
+field 4: "yellow" (6 bytes)
+original still intact: "  red, green,,blue ;  yellow  "
+first column: id
+last column:  score
+```
+
+</Run>
+
+`strspn` counts how many leading characters are in a set, `strcspn` counts how many are **not**. Together with `%.*s` (print exactly this many bytes) they split text without copying it and without writing zeros into it, so they work on string literals and `const` data, which `strtok` can't touch.
+
+<Run title="6. UTF-8: bytes versus characters" check="nowarn">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+size_t utf8_count(const char *s) {                 // count bytes that start a character
+    size_t n = 0;
+    for (; *s; s++)
+        if (((unsigned char)*s & 0xC0) != 0x80) n++;
+    return n;
+}
+
+int utf8_len(unsigned char lead) {                 // bytes in the character starting here
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;                                      // invalid: treat as one byte
+}
+
+int main(void) {
+    const char *words[] = { "hello", "héllo", "Straße", "日本語", "🙂 ok" };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+        printf("%-10s bytes %2zu  characters %zu\n", words[i], strlen(words[i]), utf8_count(words[i]));
+
+    const char *s = "aé日🙂";
+    printf("characters of \"%s\":\n", s);
+    for (const char *p = s; *p; ) {
+        int len = utf8_len((unsigned char)*p);
+        printf("  %.*s  %d byte%s:", len, p, len, len == 1 ? " " : "s");
+        for (int j = 0; j < len; j++) printf(" %02X", (unsigned char)p[j]);
+        printf("\n");
+        p += len;
+    }
+
+    char cut[5];
+    snprintf(cut, sizeof cut, "%s", "日本語");      // 4 bytes: one whole char + 1 stray byte
+    printf("cutting \"日本語\" to 4 bytes leaves %zu bytes, the last one a broken piece\n", strlen(cut));
+    return 0;
+}
+```
+
+```text
+hello      bytes  5  characters 5
+héllo     bytes  6  characters 5
+Straße    bytes  7  characters 6
+日本語  bytes  9  characters 3
+🙂 ok    bytes  7  characters 4
+characters of "aé日🙂":
+  a  1 byte : 61
+  é  2 bytes: C3 A9
+  日  3 bytes: E6 97 A5
+  🙂  4 bytes: F0 9F 99 82
+cutting "日本語" to 4 bytes leaves 4 bytes, the last one a broken piece
+```
+
+</Run>
+
+The `%-10s` column doesn't line up for the non-ASCII words, because `printf` pads by bytes too. The last line shows the danger of byte-based cutting: `snprintf` stopped at 4 bytes, which is one complete character plus the first byte of the next. A safe truncate backs up to the last byte that starts a character.
+
+## <span class="sec-tag">Build it</span>A safe string builder
+
+The module project is a tiny library that owns a growing buffer, so callers never think about sizes. It's the C version of a `StringBuilder`, and you'll reuse it in later lessons.
+
+<Run title="7. Project: a string builder" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdbool.h>
+
+typedef struct {
+    char  *data;     // always 0-terminated once anything is added
+    size_t len;      // bytes used, not counting the 0
+    size_t cap;      // bytes allocated
+} StrBuf;
+
+static bool sb_reserve(StrBuf *sb, size_t extra) {
+    size_t need = sb->len + extra + 1;
+    if (need <= sb->cap) return true;
+    size_t cap = sb->cap ? sb->cap : 16;
+    while (cap < need) cap *= 2;
+    char *p = realloc(sb->data, cap);
+    if (!p) return false;
+    sb->data = p;
+    sb->cap = cap;
+    return true;
+}
+
+bool sb_append_n(StrBuf *sb, const char *s, size_t n) {
+    if (!sb_reserve(sb, n)) return false;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+    return true;
+}
+
+bool sb_append(StrBuf *sb, const char *s) { return sb_append_n(sb, s, strlen(s)); }
+
+bool sb_appendf(StrBuf *sb, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);          // measure first
+    va_end(ap);
+    bool ok = n >= 0 && sb_reserve(sb, (size_t)n);
+    if (ok) {
+        vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap2);
+        sb->len += (size_t)n;
+    }
+    va_end(ap2);
+    return ok;
+}
+
+const char *sb_str(const StrBuf *sb) { return sb->data ? sb->data : ""; }
+void sb_clear(StrBuf *sb) { sb->len = 0; if (sb->data) sb->data[0] = '\0'; }
+void sb_free(StrBuf *sb) { free(sb->data); *sb = (StrBuf){ 0 }; }
+
+int main(void) {
+    StrBuf sb = { 0 };
+    sb_append(&sb, "Hello");
+    sb_append(&sb, ", ");
+    sb_appendf(&sb, "%s! You have %d new messages.", "Grace", 3);
+    printf("%s\n(len %zu, cap %zu)\n", sb_str(&sb), sb.len, sb.cap);
+
+    sb_clear(&sb);
+    const char *names[] = { "ada", "linus", "grace", "dennis" };
+    for (size_t i = 0; i < 4; i++)
+        sb_appendf(&sb, "%s%s", i ? "," : "", names[i]);
+    printf("joined: %s\n", sb_str(&sb));
+
+    sb_clear(&sb);
+    for (int i = 1; i <= 40; i++) sb_appendf(&sb, "%d ", i * i);
+    printf("squares: %.40s... (len %zu, cap %zu)\n", sb_str(&sb), sb.len, sb.cap);
+
+    sb_free(&sb);
+    printf("after free: \"%s\", len %zu\n", sb_str(&sb), sb.len);
+    return 0;
+}
+```
+
+```text
+Hello, Grace! You have 3 new messages.
+(len 38, cap 64)
+joined: ada,linus,grace,dennis
+squares: 1 4 9 16 25 36 49 64 81 100 121 144 169 ... (len 157, cap 256)
+after free: "", len 0
+```
+
+</Run>
+
+It runs under AddressSanitizer with no reports, so every write stays inside its block and nothing leaks. `sb_appendf` calls `vsnprintf` twice: once with a NULL buffer to measure, then for real after growing. The `va_copy` is needed because a `va_list` can only be walked once.
+
+## Check yourself
+
+<Quiz q={[
+{q:"char buf[8] = \"hi\"; What are strlen(buf) and sizeof buf?", o:["2 and 2","2 and 8","3 and 8","8 and 8"], a:1, w:"strlen counts bytes before the 0 (2); sizeof is the array's declared size (8)."},
+{q:"snprintf(buf, 8, \"%s\", \"elephant\") returns 8. What does that tell you?", o:["It wrote 8 characters and a 0","The output was cut: the full result needed 8 characters but only 7 fit","An error happened","Nothing useful"], a:1, w:"snprintf returns the length it would have written. A result of size or more means truncation; the buffer holds 7 characters and a 0."},
+{q:"What's wrong with strncpy(dst, src, sizeof dst)?", o:["Nothing, it's the safe version","If src is as long as dst or longer, dst gets no terminating 0","It's slower than strcpy","It only works on ASCII"], a:1, w:"strncpy only adds a 0 when there's room after the copied bytes. Use snprintf or set the last byte yourself."},
+{q:"strtol(\"12abc\", &end, 10) returns 12. How do you know the input wasn't a clean number?", o:["errno is set to EINVAL","end points at 'a', not at the string's terminating 0","It returns -1","You can't tell"], a:1, w:"end marks the first unused character. A clean number leaves end at the 0 (or at trailing spaces you choose to allow)."},
+{q:"strlen(\"日本\") is 6. Why?", o:["strlen has a bug with Unicode","Each of those characters is 3 bytes in UTF-8, and strlen counts bytes","The string has hidden spaces","C stores Unicode as 3-byte characters always"], a:1, w:"UTF-8 uses 1 to 4 bytes per character. strlen counts bytes up to the 0, so 2 characters of 3 bytes each give 6."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A copy that reports truncation
+
+Write `size_t str_copy(char *dst, const char *src, size_t size)` that always leaves `dst` terminated (when `size` is at least 1) and returns `strlen(src)`, so the caller can check `result >= size` to spot truncation. This is how BSD's `strlcpy` works. Test it with sizes 0, 1, 4 and 16.
+
+<details>
+<summary>Show a solution</summary>
+
+Copy at most `size - 1` bytes, put a 0 after them, and return the source's full length.
+
+<Run title="str_copy">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+size_t str_copy(char *dst, const char *src, size_t size) {
+    size_t len = strlen(src);
+    if (size > 0) {
+        size_t n = len < size - 1 ? len : size - 1;
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+    }
+    return len;
+}
+
+int main(void) {
+    const char *src = "cabbage";
+    size_t sizes[] = { 0, 1, 4, 16 };
+    for (int i = 0; i < 4; i++) {
+        char buf[16] = "untouched";
+        size_t r = str_copy(buf, src, sizes[i]);
+        printf("size %2zu: \"%s\"  returned %zu%s\n", sizes[i], buf, r,
+               r >= sizes[i] ? "  (cut)" : "");
+    }
+    return 0;
+}
+```
+
+```text
+size  0: "untouched"  returned 7  (cut)
+size  1: ""  returned 7  (cut)
+size  4: "cab"  returned 7  (cut)
+size 16: "cabbage"  returned 7
+```
+
+</Run>
+
+With size 0 nothing is written, which is why `buf` still says "untouched". Returning the source length rather than the copied length lets one comparison detect truncation.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Read a settings file
+
+Read lines of the form `name = value` from standard input, where each value must be a whole number between 0 and 1000. Skip blank lines and lines starting with `#`. For each line, print the setting or a clear error with the line number. Use `fgets`, `strcspn` and your own `parse_int`.
+
+<details>
+<summary>Show a solution</summary>
+
+Trim spaces around both sides of the `=`, then hand the value to a checked `strtol`.
+
+<Run title="Settings reader" stdin="# window settings
+width = 800
+height=600
+
+depth = 32bits
+volume = 5000
+= 3
+title = 12">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <ctype.h>
+
+static char *trim(char *s) {
+    while (isspace((unsigned char)*s)) s++;
+    char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) *--end = '\0';
+    return s;
+}
+
+static int parse_int(const char *s, long lo, long hi, long *out) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') return -1;
+    if (errno == ERANGE || v < lo || v > hi) return -2;
+    *out = v;
+    return 0;
+}
+
+int main(void) {
+    char line[256];
+    int lineno = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        lineno++;
+        line[strcspn(line, "\n")] = '\0';
+        char *s = trim(line);
+        if (*s == '\0' || *s == '#') continue;
+        char *eq = strchr(s, '=');
+        if (!eq) { printf("line %d: missing '='\n", lineno); continue; }
+        *eq = '\0';
+        char *name = trim(s), *value = trim(eq + 1);
+        if (*name == '\0') { printf("line %d: missing name\n", lineno); continue; }
+        long v;
+        int r = parse_int(value, 0, 1000, &v);
+        if (r == -1) printf("line %d: %s: \"%s\" is not a whole number\n", lineno, name, value);
+        else if (r == -2) printf("line %d: %s: %s is outside 0 to 1000\n", lineno, name, value);
+        else printf("%s = %ld\n", name, v);
+    }
+    return 0;
+}
+```
+
+```text
+width = 800
+height = 600
+line 5: depth: "32bits" is not a whole number
+line 6: volume: 5000 is outside 0 to 1000
+line 7: missing name
+title = 12
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Reverse a UTF-8 string
+
+Write `void utf8_reverse(const char *src, char *dst, size_t size)` that reverses the **characters** of a UTF-8 string, keeping each multi-byte character's bytes in order. Reversing bytes would scramble anything that isn't ASCII; show both results for "añob" and "日本".
+
+<details>
+<summary>Show a solution</summary>
+
+Walk from the end: step back over continuation bytes (those starting with `10`) to find each character's first byte, then copy that whole character.
+
+<Run title="utf8_reverse">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+void utf8_reverse(const char *src, char *dst, size_t size) {
+    size_t len = strlen(src), out = 0;
+    if (size == 0) return;
+    size_t i = len;
+    while (i > 0) {
+        size_t end = i;
+        do { i--; } while (i > 0 && ((unsigned char)src[i] & 0xC0) == 0x80);
+        size_t n = end - i;
+        if (out + n >= size) break;              // no room for the whole character
+        memcpy(dst + out, src + i, n);
+        out += n;
+    }
+    dst[out] = '\0';
+}
+
+void byte_reverse(const char *src, char *dst) {
+    size_t len = strlen(src);
+    for (size_t i = 0; i < len; i++) dst[i] = src[len - 1 - i];
+    dst[len] = '\0';
+}
+
+int main(void) {
+    const char *tests[] = { "añob", "日本", "hello" };
+    char a[64], b[64];
+    for (int t = 0; t < 3; t++) {
+        utf8_reverse(tests[t], a, sizeof a);
+        byte_reverse(tests[t], b);
+        printf("%-6s by characters: %-6s by bytes:", tests[t], a);
+        for (size_t i = 0; b[i]; i++) printf(" %02X", (unsigned char)b[i]);
+        printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+añob  by characters: boña  by bytes: 62 6F B1 C3 61
+日本 by characters: 本日 by bytes: AC 9C E6 A5 97 E6
+hello  by characters: olleh  by bytes: 6F 6C 6C 65 68
+```
+
+</Run>
+
+The byte-reversed versions are shown as hex because they aren't valid UTF-8 any more (a terminal would show replacement marks). The character-reversed ones print correctly.
+
+</details>
+</div>

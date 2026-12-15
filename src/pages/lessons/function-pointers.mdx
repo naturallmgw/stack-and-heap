@@ -1,0 +1,804 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Function pointers"
+track: c
+num: 6
+module: c6
+meta: C · Intermediate · about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "In C, a function has an address just like a variable, and you can store that address, pass it around and call through it. That one feature gives you callbacks, sorting by any rule with qsort, tables that map names to actions, state machines, and the plugin-style interfaces behind most large C programs. The project is a calculator driven by a dispatch table."
+next:
+  href: lessons/data-structures-in-c/
+  label: "Next: data structures in C"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Code has an address too
+
+<Fig name="c6-dispatch" wide caption="Each row pairs a symbol with a pointer to the function that handles it. The pointer is the address where that function's machine code starts. Choosing behaviour becomes a table lookup followed by an indirect call, instead of a growing chain of <code>if</code>/<code>else</code>." />
+
+Three ideas carry this lesson:
+
+1. **A function's name is its address.** Wherever you use a function's name without calling it, you get a pointer to it. A variable of the right type can hold that pointer, and `fp(args)` calls whichever function it points to.
+2. **Callbacks invert control.** `qsort` doesn't know how to compare your structs; you pass it a function that does. Library code calls back into your code, which lets one sorting routine, one event loop or one tree walker serve every program.
+3. **Tables of functions replace switches.** An array or struct of function pointers is how C does dispatch: commands, opcodes, states, and interfaces with several implementations. It's the same mechanism C++ uses underneath virtual functions.
+
+## <span class="sec-tag">The theory</span>Syntax, callbacks and tables
+
+### Declaring a function pointer
+
+```c
+int add(int a, int b);         // a function
+int (*op)(int, int);           // a pointer to a function taking two ints, returning int
+op = add;                      // or &add: same thing
+int r = op(2, 3);              // or (*op)(2, 3): same thing
+```
+
+The parentheses around `*op` are essential: `int *op(int, int)` declares a function returning `int *`. Because the syntax gets heavy fast, name the type with `typedef`:
+
+```c
+typedef int (*BinOp)(int, int);
+BinOp ops[4];                       // an array of them
+int apply(BinOp f, int a, int b);   // a parameter
+BinOp pick(char symbol);            // a return value
+```
+
+To read a hard declaration, start at the name and go right when you can, left when you must: in `void (*signal(int, void (*)(int)))(int)`, `signal` is a function taking an `int` and a handler, returning a pointer to a function taking `int` and returning `void`. A `typedef` turns that into `Handler signal(int, Handler)`.
+
+### Callbacks and context
+
+A callback is a function pointer you hand to other code to call later. The callback often needs extra data (a running total, a file to write to), so well-designed C APIs pass a `void *` "context" or "user data" pointer alongside it, which the library hands back untouched on every call. The callback casts it back to the real type.
+
+### qsort and bsearch
+
+```c
+void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));
+```
+
+The comparator gets pointers to two elements and returns negative, zero or positive. Two rules: cast the `const void *` to a pointer to your element type, and don't return `a - b` for integers, because the subtraction can overflow. Return `(a > b) - (a < b)` instead. `qsort` isn't guaranteed stable, so add a tie-break if equal elements must keep an order. `bsearch` uses the same comparator style to search a sorted array.
+
+### Tables and interfaces
+
+- A **dispatch table** maps keys (strings, opcodes, enum values) to handlers.
+- A **state machine** stores the current state as a function pointer; each state function handles one input and returns the next state.
+- An **interface** is a struct of function pointers. Several "classes" fill it differently, and code that only knows the struct works with all of them. Linux's file system layer, SQLite's storage engines and most plugin systems are built this way. Real plugins are loaded at run time from shared libraries with `dlopen` and `dlsym`, which return exactly such pointers.
+
+<Callout kind="core">
+A direct call like <code>add(2, 3)</code> compiles to <code>call add</code>, with the target known at link time. A call through a pointer compiles to <code>call *%rax</code>: jump to whatever address is in a register. The CPU has to predict that target, and when it guesses wrong it throws away work, which is why hot loops sometimes avoid indirect calls. Indirect calls are also what attackers aim at, so modern CPUs and compilers add control-flow checks. Core 7 shows both kinds of call in real assembly, and Core 8 shows C++ virtual calls as the same instruction.
+</Callout>
+
+## <span class="sec-tag">The code</span>Function pointers at work
+
+<Run title="1. Declare, assign, call">
+
+```c
+#include <stdio.h>
+
+int add(int a, int b) { return a + b; }
+int sub(int a, int b) { return a - b; }
+int mul(int a, int b) { return a * b; }
+
+typedef int (*BinOp)(int, int);
+
+int apply_twice(BinOp f, int x, int y) { return f(f(x, y), y); }
+
+BinOp choose(char c) {
+    switch (c) {
+    case '+': return add;
+    case '-': return sub;
+    case '*': return mul;
+    default:  return NULL;
+    }
+}
+
+int main(void) {
+    int (*op)(int, int) = add;          // without the typedef
+    printf("op(2, 3) = %d\n", op(2, 3));
+    op = mul;
+    printf("now op(2, 3) = %d\n", op(2, 3));
+
+    printf("apply_twice(add, 10, 5) = %d\n", apply_twice(add, 10, 5));
+    printf("apply_twice(sub, 10, 5) = %d\n", apply_twice(sub, 10, 5));
+
+    const char *symbols = "+-*/";
+    for (const char *s = symbols; *s; s++) {
+        BinOp f = choose(*s);
+        if (f) printf("6 %c 3 = %d\n", *s, f(6, 3));
+        else   printf("6 %c 3: no function for '%c'\n", *s, *s);
+    }
+    BinOp p1 = add, p2 = &add;
+    printf("add and &add give the same address: %s\n", p1 == p2 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+op(2, 3) = 5
+now op(2, 3) = 6
+apply_twice(add, 10, 5) = 20
+apply_twice(sub, 10, 5) = 0
+6 + 3 = 9
+6 - 3 = 3
+6 * 3 = 18
+6 / 3: no function for '/'
+add and &add give the same address: yes
+```
+
+</Run>
+
+Always check a function pointer for `NULL` before calling it, the same as any pointer: calling through `NULL` crashes immediately.
+
+<Run title="2. qsort with several comparators">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { const char *name; int age; double score; } Student;
+
+static int by_name(const void *a, const void *b) {
+    const Student *x = a, *y = b;
+    return strcmp(x->name, y->name);
+}
+static int by_age(const void *a, const void *b) {
+    const Student *x = a, *y = b;
+    int c = (x->age > y->age) - (x->age < y->age);
+    return c ? c : strcmp(x->name, y->name);           // tie-break keeps the order predictable
+}
+static int by_score_desc(const void *a, const void *b) {
+    const Student *x = a, *y = b;
+    return (x->score < y->score) - (x->score > y->score);  // reversed: highest first
+}
+
+static void print_all(const char *title, const Student *s, size_t n) {
+    printf("%s:", title);
+    for (size_t i = 0; i < n; i++) printf(" %s(%d, %.0f)", s[i].name, s[i].age, s[i].score);
+    printf("\n");
+}
+
+int main(void) {
+    Student class[] = {
+        { "Linus", 21, 78 }, { "Ada", 23, 95 }, { "Grace", 21, 88 }, { "Dennis", 22, 91 },
+    };
+    size_t n = sizeof class / sizeof class[0];
+
+    struct { const char *title; int (*cmp)(const void *, const void *); } orders[] = {
+        { "by name ", by_name }, { "by age  ", by_age }, { "by score", by_score_desc },
+    };
+    for (size_t i = 0; i < 3; i++) {
+        qsort(class, n, sizeof class[0], orders[i].cmp);
+        print_all(orders[i].title, class, n);
+    }
+    return 0;
+}
+```
+
+```text
+by name : Ada(23, 95) Dennis(22, 91) Grace(21, 88) Linus(21, 78)
+by age  : Grace(21, 88) Linus(21, 78) Dennis(22, 91) Ada(23, 95)
+by score: Ada(23, 95) Dennis(22, 91) Grace(21, 88) Linus(21, 78)
+```
+
+</Run>
+
+One `qsort`, three orders. The comparators assign the `const void *` arguments straight to `const Student *` (C converts `void *` implicitly), and `by_age` breaks ties by name so Linus and Grace, both 21, always come out in the same order.
+
+<Run title="3. Callbacks with a context pointer">
+
+```c
+#include <stdio.h>
+#include <limits.h>
+
+typedef void (*Visit)(int value, void *ctx);
+
+void for_each(const int *v, size_t n, Visit fn, void *ctx) {
+    for (size_t i = 0; i < n; i++) fn(v[i], ctx);
+}
+
+static void print_value(int value, void *ctx) {
+    const char *sep = ctx;
+    printf("%d%s", value, sep);
+}
+
+typedef struct { long sum; int min, max; size_t count; } Summary;
+
+static void summarise(int value, void *ctx) {
+    Summary *s = ctx;
+    s->sum += value;
+    if (value < s->min) s->min = value;
+    if (value > s->max) s->max = value;
+    s->count++;
+}
+
+typedef struct { int threshold; size_t above; } CountAbove;
+
+static void count_above(int value, void *ctx) {
+    CountAbove *c = ctx;
+    if (value > c->threshold) c->above++;
+}
+
+int main(void) {
+    int data[] = { 12, 7, 31, 4, 19, 25 };
+    size_t n = sizeof data / sizeof data[0];
+
+    for_each(data, n, print_value, " | ");
+    printf("\n");
+
+    Summary s = { 0, INT_MAX, INT_MIN, 0 };
+    for_each(data, n, summarise, &s);
+    printf("count %zu, sum %ld, min %d, max %d\n", s.count, s.sum, s.min, s.max);
+
+    CountAbove c = { .threshold = 15 };
+    for_each(data, n, count_above, &c);
+    printf("%zu values above %d\n", c.above, c.threshold);
+    return 0;
+}
+```
+
+```text
+12 | 7 | 31 | 4 | 19 | 25 | 
+count 6, sum 98, min 4, max 31
+3 values above 15
+```
+
+</Run>
+
+`for_each` never learns what the context holds; it just passes the pointer through. That one `void *` is what lets a single walker do printing, summarising and counting, each with its own state, and no global variables.
+
+<Run title="4. A state machine: each state is a function">
+
+```c
+#include <stdio.h>
+#include <ctype.h>
+
+// Counts words, numbers and the longest word in a line of text.
+typedef struct { int words, numbers, len, longest; } Counts;
+
+typedef struct State State;
+struct State { State (*next)(char c, Counts *k); const char *name; };
+
+static State in_space(char c, Counts *k);
+static State in_word(char c, Counts *k);
+static State in_number(char c, Counts *k);
+
+static State in_space(char c, Counts *k) {
+    if (isalpha((unsigned char)c)) { k->words++; k->len = 1; return (State){ in_word, "word" }; }
+    if (isdigit((unsigned char)c)) { k->numbers++; return (State){ in_number, "number" }; }
+    return (State){ in_space, "space" };
+}
+static State in_word(char c, Counts *k) {
+    if (isalpha((unsigned char)c) || c == '\'') {
+        if (++k->len > k->longest) k->longest = k->len;
+        return (State){ in_word, "word" };
+    }
+    if (k->len > k->longest) k->longest = k->len;
+    return in_space(c, k);
+}
+static State in_number(char c, Counts *k) {
+    if (isdigit((unsigned char)c) || c == '.') return (State){ in_number, "number" };
+    return in_space(c, k);
+}
+
+int main(void) {
+    const char *text = "It's 2024, and 3.5 million people read 12 books.";
+    Counts k = { 0 };
+    State s = { in_space, "space" };
+    for (const char *p = text; *p; p++) s = s.next(*p, &k);
+    printf("\"%s\"\n", text);
+    printf("words %d, numbers %d, longest word %d letters, ended in state '%s'\n",
+           k.words, k.numbers, k.longest, s.name);
+    return 0;
+}
+```
+
+```text
+"It's 2024, and 3.5 million people read 12 books."
+words 6, numbers 3, longest word 7 letters, ended in state 'space'
+```
+
+</Run>
+
+C can't write "a function returning a pointer to a function of its own type" directly, so the state is wrapped in a struct that holds the pointer. Each state decides what the next state is, so adding a new kind of token means adding one function, and the main loop never changes.
+
+<Run title="5. An interface: a struct of function pointers" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The interface: what every storage backend must provide
+typedef struct Store Store;
+typedef struct {
+    const char *name;
+    int  (*put)(Store *s, const char *key, int value);
+    int  (*get)(Store *s, const char *key, int *out);
+    void (*destroy)(Store *s);
+} StoreOps;
+struct Store { const StoreOps *ops; };
+
+// Backend 1: a fixed array searched in order
+typedef struct { Store base; int n; char keys[8][16]; int vals[8]; } ArrayStore;
+static int arr_put(Store *s, const char *k, int v) {
+    ArrayStore *a = (ArrayStore *)s;
+    for (int i = 0; i < a->n; i++) if (strcmp(a->keys[i], k) == 0) { a->vals[i] = v; return 0; }
+    if (a->n == 8) return -1;
+    snprintf(a->keys[a->n], sizeof a->keys[0], "%s", k);
+    a->vals[a->n++] = v;
+    return 0;
+}
+static int arr_get(Store *s, const char *k, int *out) {
+    ArrayStore *a = (ArrayStore *)s;
+    for (int i = 0; i < a->n; i++) if (strcmp(a->keys[i], k) == 0) { *out = a->vals[i]; return 0; }
+    return -1;
+}
+static void arr_destroy(Store *s) { free(s); }
+static const StoreOps ARRAY_OPS = { "array", arr_put, arr_get, arr_destroy };
+Store *array_store_new(void) {
+    ArrayStore *a = calloc(1, sizeof *a);
+    if (a) a->base.ops = &ARRAY_OPS;
+    return (Store *)a;
+}
+
+// Backend 2: a "store" that only remembers the last value, to show a different behaviour
+typedef struct { Store base; char key[16]; int val; int has; } LastStore;
+static int last_put(Store *s, const char *k, int v) {
+    LastStore *l = (LastStore *)s;
+    snprintf(l->key, sizeof l->key, "%s", k);
+    l->val = v; l->has = 1;
+    return 0;
+}
+static int last_get(Store *s, const char *k, int *out) {
+    LastStore *l = (LastStore *)s;
+    if (!l->has || strcmp(l->key, k) != 0) return -1;
+    *out = l->val;
+    return 0;
+}
+static void last_destroy(Store *s) { free(s); }
+static const StoreOps LAST_OPS = { "last-only", last_put, last_get, last_destroy };
+Store *last_store_new(void) {
+    LastStore *l = calloc(1, sizeof *l);
+    if (l) l->base.ops = &LAST_OPS;
+    return (Store *)l;
+}
+
+// Code that knows only the interface
+void exercise(Store *s) {
+    s->ops->put(s, "apples", 3);
+    s->ops->put(s, "pears", 5);
+    s->ops->put(s, "apples", 4);
+    const char *keys[] = { "apples", "pears", "plums" };
+    printf("%-9s:", s->ops->name);
+    for (int i = 0; i < 3; i++) {
+        int v;
+        if (s->ops->get(s, keys[i], &v) == 0) printf(" %s=%d", keys[i], v);
+        else printf(" %s=missing", keys[i]);
+    }
+    printf("\n");
+}
+
+int main(void) {
+    Store *stores[] = { array_store_new(), last_store_new() };
+    for (int i = 0; i < 2; i++) {
+        if (!stores[i]) return 1;
+        exercise(stores[i]);
+        stores[i]->ops->destroy(stores[i]);
+    }
+    return 0;
+}
+```
+
+```text
+array    : apples=4 pears=5 plums=missing
+last-only: apples=4 pears=missing plums=missing
+```
+
+</Run>
+
+Each backend struct begins with a `Store`, so a pointer to the backend is also a valid pointer to its first member, and the casts in both directions are safe. `exercise` calls `put` and `get` without knowing which backend it has. This pattern, one shared table of operations per type plus a pointer to it in every object, is exactly how C++ implements virtual functions.
+
+<Run title="6. bsearch: look up in a sorted table">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { const char *code; const char *country; } Entry;
+
+static const Entry CODES[] = {               // must stay sorted by code
+    { "AR", "Argentina" }, { "BD", "Bangladesh" }, { "BR", "Brazil" }, { "DE", "Germany" },
+    { "IN", "India" }, { "JP", "Japan" }, { "KE", "Kenya" }, { "NZ", "New Zealand" },
+};
+
+static int cmp_entry(const void *key, const void *elem) {
+    const char *k = key;                     // bsearch passes the key first
+    const Entry *e = elem;
+    return strcmp(k, e->code);
+}
+
+int main(void) {
+    const char *wanted[] = { "JP", "BD", "FR", "AR", "NZ" };
+    size_t n = sizeof CODES / sizeof CODES[0];
+    for (int i = 0; i < 5; i++) {
+        const Entry *e = bsearch(wanted[i], CODES, n, sizeof CODES[0], cmp_entry);
+        printf("%s -> %s\n", wanted[i], e ? e->country : "(not in table)");
+    }
+    return 0;
+}
+```
+
+```text
+JP -> Japan
+BD -> Bangladesh
+FR -> (not in table)
+AR -> Argentina
+NZ -> New Zealand
+```
+
+</Run>
+
+`bsearch` halves the range each step, so 8 entries take at most 4 comparisons and a million take about 20. Its comparator receives the key you searched for as its first argument, which may be a different type from the elements: here it's a plain string compared against `Entry` structs.
+
+## <span class="sec-tag">Build it</span>A calculator with a dispatch table
+
+The module project reads lines like `12 * 4` and evaluates them. Each operator is a row in a table: its symbol, a description and a function. Errors such as division by zero are reported through a status code, not by crashing.
+
+<Run title="7. Project: a table-driven calculator" stdin="12 * 4
+7 / 2
+7 % 0
+2 ^ 10
+-3 - -8
+9 & 5
+hello
+help">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+
+typedef enum { CALC_OK, CALC_DIV_ZERO, CALC_DOMAIN } CalcStatus;
+typedef CalcStatus (*OpFn)(double a, double b, double *out);
+
+static CalcStatus op_add(double a, double b, double *r) { *r = a + b; return CALC_OK; }
+static CalcStatus op_sub(double a, double b, double *r) { *r = a - b; return CALC_OK; }
+static CalcStatus op_mul(double a, double b, double *r) { *r = a * b; return CALC_OK; }
+static CalcStatus op_div(double a, double b, double *r) {
+    if (b == 0) return CALC_DIV_ZERO;
+    *r = a / b; return CALC_OK;
+}
+static CalcStatus op_mod(double a, double b, double *r) {
+    if (b == 0) return CALC_DIV_ZERO;
+    *r = fmod(a, b); return CALC_OK;
+}
+static CalcStatus op_pow(double a, double b, double *r) {
+    if (a < 0 && b != floor(b)) return CALC_DOMAIN;
+    *r = pow(a, b); return CALC_OK;
+}
+
+typedef struct { char symbol; const char *help; OpFn fn; } Op;
+
+static const Op OPS[] = {
+    { '+', "add",                 op_add },
+    { '-', "subtract",            op_sub },
+    { '*', "multiply",            op_mul },
+    { '/', "divide",              op_div },
+    { '%', "remainder",           op_mod },
+    { '^', "raise to a power",    op_pow },
+};
+enum { OP_COUNT = sizeof OPS / sizeof OPS[0] };
+
+static const Op *find_op(char symbol) {
+    for (int i = 0; i < OP_COUNT; i++)
+        if (OPS[i].symbol == symbol) return &OPS[i];
+    return NULL;
+}
+
+static void show_help(void) {
+    printf("operators:");
+    for (int i = 0; i < OP_COUNT; i++) printf("  %c %s", OPS[i].symbol, OPS[i].help);
+    printf("\n");
+}
+
+int main(void) {
+    static const char *const STATUS_TEXT[] = { "ok", "division by zero", "no real answer" };
+    char line[128];
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\n")] = '\0';
+        if (strcmp(line, "help") == 0) { show_help(); continue; }
+        double a, b, result;
+        char sym;
+        if (sscanf(line, "%lf %c %lf", &a, &sym, &b) != 3) {
+            printf("%-10s -> can't read this; try something like 3 + 4, or help\n", line);
+            continue;
+        }
+        const Op *op = find_op(sym);
+        if (!op) { printf("%-10s -> unknown operator '%c'\n", line, sym); continue; }
+        CalcStatus st = op->fn(a, b, &result);
+        if (st == CALC_OK) printf("%-10s -> %g\n", line, result);
+        else printf("%-10s -> error: %s\n", line, STATUS_TEXT[st]);
+    }
+    return 0;
+}
+```
+
+```text
+12 * 4     -> 48
+7 / 2      -> 3.5
+7 % 0      -> error: division by zero
+2 ^ 10     -> 1024
+-3 - -8    -> 5
+9 & 5      -> unknown operator '&'
+hello      -> can't read this; try something like 3 + 4, or help
+operators:  + add  - subtract  * multiply  / divide  % remainder  ^ raise to a power
+```
+
+</Run>
+
+The `help` output is generated from the same table that does the work, so it can't go out of date. To add an operator you write one small function and one row; `main` doesn't change. Every handler has the same signature, including the status return, which is what makes them interchangeable in the table.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What does int *f(int); declare, compared with int (*f)(int); ?", o:["They're the same","The first is a function returning int *; the second is a pointer to a function returning int","The first is a pointer to a function; the second is an array","Both are errors"], a:1, w:"Without the parentheses, * binds to the return type. (*f) makes f the pointer."},
+{q:"Why is return a - b; a poor qsort comparator for ints?", o:["It sorts in reverse","It's slower","The subtraction can overflow for large values of opposite sign, giving the wrong sign","qsort needs a bool"], a:2, w:"INT_MAX - (-1) overflows. (a > b) - (a < b) gives -1, 0 or 1 with no overflow."},
+{q:"What is the void *ctx parameter in a callback API for?", o:["To return errors","To let the caller pass its own data through the library to the callback without globals","To make the call faster","It's required by the compiler"], a:1, w:"The library passes the pointer back untouched, and the callback casts it to the type it expects."},
+{q:"A struct with function pointers name, put and get, filled differently by two backends, is an example of what?", o:["A union","An interface with several implementations, like a C++ class with virtual functions","A macro","A linked list"], a:1, w:"Code that only knows the struct of operations can work with any backend. C++ virtual functions use the same idea underneath."},
+{q:"What happens if you call through a function pointer that is NULL?", o:["Nothing, the call is skipped","It returns 0","The program crashes (undefined behaviour)","The compiler always catches it"], a:2, w:"Calling through NULL jumps to address 0. Check before calling when the pointer might be NULL."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>map, filter and reduce
+
+Write `size_t filter(const int *in, size_t n, int *out, bool (*keep)(int))`, `void map(int *v, size_t n, int (*f)(int))` and `int reduce(const int *v, size_t n, int start, int (*f)(int, int))`. Use them to keep the odd numbers from 1 to 10, square them, and add them up.
+
+<details>
+<summary>Show a solution</summary>
+
+Each function does one job and takes the rule as a function pointer, so they combine freely.
+
+<Run title="map, filter, reduce">
+
+```c
+#include <stdio.h>
+#include <stdbool.h>
+
+size_t filter(const int *in, size_t n, int *out, bool (*keep)(int)) {
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) if (keep(in[i])) out[k++] = in[i];
+    return k;
+}
+void map(int *v, size_t n, int (*f)(int)) {
+    for (size_t i = 0; i < n; i++) v[i] = f(v[i]);
+}
+int reduce(const int *v, size_t n, int start, int (*f)(int, int)) {
+    int acc = start;
+    for (size_t i = 0; i < n; i++) acc = f(acc, v[i]);
+    return acc;
+}
+
+static bool is_odd(int x) { return x % 2 != 0; }
+static int square(int x) { return x * x; }
+static int plus(int a, int b) { return a + b; }
+static int larger(int a, int b) { return a > b ? a : b; }
+
+static void show(const char *label, const int *v, size_t n) {
+    printf("%-8s", label);
+    for (size_t i = 0; i < n; i++) printf(" %d", v[i]);
+    printf("\n");
+}
+
+int main(void) {
+    int nums[10], odd[10];
+    for (int i = 0; i < 10; i++) nums[i] = i + 1;
+    size_t k = filter(nums, 10, odd, is_odd);
+    show("odd:", odd, k);
+    map(odd, k, square);
+    show("squared:", odd, k);
+    printf("sum:     %d\n", reduce(odd, k, 0, plus));
+    printf("largest: %d\n", reduce(odd, k, odd[0], larger));
+    return 0;
+}
+```
+
+```text
+odd:     1 3 5 7 9
+squared: 1 9 25 49 81
+sum:     165
+largest: 81
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A command menu
+
+Build a small text menu with a table of `{ name, help, handler }` rows for the commands `add`, `list`, `clear` and `help` acting on a list of numbers. Read commands from standard input; `add 5` adds a number. Unknown commands should print a hint. Generate the `help` text from the table.
+
+<details>
+<summary>Show a solution</summary>
+
+Every handler takes the shared state and the rest of the line, so they can sit in one table.
+
+<Run title="Command menu" stdin="add 5
+add 12
+list
+remove 5
+add 3
+list
+clear
+list
+help">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+typedef struct { int items[32]; int n; } List;
+typedef void (*Handler)(List *list, const char *arg);
+
+static void cmd_add(List *l, const char *arg) {
+    char *end;
+    long v = strtol(arg, &end, 10);
+    if (end == arg) { printf("add needs a number\n"); return; }
+    if (l->n == 32) { printf("list is full\n"); return; }
+    l->items[l->n++] = (int)v;
+    printf("added %ld\n", v);
+}
+static void cmd_list(List *l, const char *arg) {
+    (void)arg;
+    if (l->n == 0) { printf("(empty)\n"); return; }
+    for (int i = 0; i < l->n; i++) printf("%d%s", l->items[i], i + 1 < l->n ? ", " : "\n");
+}
+static void cmd_clear(List *l, const char *arg) { (void)arg; l->n = 0; printf("cleared\n"); }
+static void cmd_help(List *l, const char *arg);
+
+typedef struct { const char *name, *help; Handler fn; } Command;
+static const Command COMMANDS[] = {
+    { "add",   "add N: append a number", cmd_add },
+    { "list",  "show all numbers",       cmd_list },
+    { "clear", "remove everything",      cmd_clear },
+    { "help",  "show this list",         cmd_help },
+};
+enum { NCMD = sizeof COMMANDS / sizeof COMMANDS[0] };
+
+static void cmd_help(List *l, const char *arg) {
+    (void)l; (void)arg;
+    for (int i = 0; i < NCMD; i++) printf("  %-6s %s\n", COMMANDS[i].name, COMMANDS[i].help);
+}
+
+int main(void) {
+    List list = { .n = 0 };
+    char line[128];
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\n")] = '\0';
+        size_t len = strcspn(line, " ");
+        const char *arg = line + len + (line[len] == ' ');
+        const Command *cmd = NULL;
+        for (int i = 0; i < NCMD; i++)
+            if (strlen(COMMANDS[i].name) == len && strncmp(COMMANDS[i].name, line, len) == 0) cmd = &COMMANDS[i];
+        if (cmd) cmd->fn(&list, arg);
+        else printf("unknown command '%.*s'; type help\n", (int)len, line);
+    }
+    return 0;
+}
+```
+
+```text
+added 5
+added 12
+5, 12
+unknown command 'remove'; type help
+added 3
+5, 12, 3
+cleared
+(empty)
+  add    add N: append a number
+  list   show all numbers
+  clear  remove everything
+  help   show this list
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Sort by any column
+
+Given an array of `Book { title, author, year, pages }`, write one `sort_books(Book *b, size_t n, const char *column, bool descending)` that picks a comparator from a table by column name. Because `qsort` gives the comparator no context, use a file-level `static int sort_direction` set before sorting, and note why that's a weakness.
+
+<details>
+<summary>Show a solution</summary>
+
+The table maps column names to comparators. The direction has to travel through a global because `qsort`'s comparator takes only the two elements; that makes `sort_books` unsafe to call from two threads at once. (`qsort_r` on Linux and `qsort_s` in C11's optional Annex K add a context pointer to fix exactly this.)
+
+<Run title="Sort by column">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+
+typedef struct { const char *title, *author; int year, pages; } Book;
+
+static int sort_direction = 1;                  // 1 ascending, -1 descending
+
+static int cmp_int(int a, int b) { return (a > b) - (a < b); }
+static int by_title(const void *a, const void *b)  { return sort_direction * strcmp(((const Book *)a)->title, ((const Book *)b)->title); }
+static int by_author(const void *a, const void *b) { return sort_direction * strcmp(((const Book *)a)->author, ((const Book *)b)->author); }
+static int by_year(const void *a, const void *b)   { return sort_direction * cmp_int(((const Book *)a)->year, ((const Book *)b)->year); }
+static int by_pages(const void *a, const void *b)  { return sort_direction * cmp_int(((const Book *)a)->pages, ((const Book *)b)->pages); }
+
+static const struct { const char *column; int (*cmp)(const void *, const void *); } SORTS[] = {
+    { "title", by_title }, { "author", by_author }, { "year", by_year }, { "pages", by_pages },
+};
+
+bool sort_books(Book *b, size_t n, const char *column, bool descending) {
+    for (size_t i = 0; i < sizeof SORTS / sizeof SORTS[0]; i++) {
+        if (strcmp(SORTS[i].column, column) == 0) {
+            sort_direction = descending ? -1 : 1;
+            qsort(b, n, sizeof *b, SORTS[i].cmp);
+            return true;
+        }
+    }
+    return false;
+}
+
+int main(void) {
+    Book shelf[] = {
+        { "The C Programming Language", "Kernighan", 1978, 272 },
+        { "Expert C Programming", "van der Linden", 1994, 384 },
+        { "Modern C", "Gustedt", 2019, 408 },
+        { "C Interfaces and Implementations", "Hanson", 1996, 519 },
+    };
+    size_t n = sizeof shelf / sizeof shelf[0];
+    const struct { const char *col; bool desc; } runs[] = { { "year", false }, { "pages", true }, { "author", false }, { "isbn", false } };
+    for (int r = 0; r < 4; r++) {
+        if (!sort_books(shelf, n, runs[r].col, runs[r].desc)) { printf("no column '%s'\n", runs[r].col); continue; }
+        printf("by %s%s:\n", runs[r].col, runs[r].desc ? " (descending)" : "");
+        for (size_t i = 0; i < n; i++)
+            printf("  %d  %3d pages  %-15s %s\n", shelf[i].year, shelf[i].pages, shelf[i].author, shelf[i].title);
+    }
+    return 0;
+}
+```
+
+```text
+by year:
+  1978  272 pages  Kernighan       The C Programming Language
+  1994  384 pages  van der Linden  Expert C Programming
+  1996  519 pages  Hanson          C Interfaces and Implementations
+  2019  408 pages  Gustedt         Modern C
+by pages (descending):
+  1996  519 pages  Hanson          C Interfaces and Implementations
+  2019  408 pages  Gustedt         Modern C
+  1994  384 pages  van der Linden  Expert C Programming
+  1978  272 pages  Kernighan       The C Programming Language
+by author:
+  2019  408 pages  Gustedt         Modern C
+  1996  519 pages  Hanson          C Interfaces and Implementations
+  1978  272 pages  Kernighan       The C Programming Language
+  1994  384 pages  van der Linden  Expert C Programming
+no column 'isbn'
+```
+
+</Run>
+
+</details>
+</div>
