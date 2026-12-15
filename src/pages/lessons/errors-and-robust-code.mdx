@@ -1,0 +1,758 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Errors and robust code"
+track: c
+num: 8
+module: c8
+meta: C · Intermediate · about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "C has no exceptions. Every failure comes back as a return value, an errno code or a crash you could have prevented, and robust C is the habit of checking each one and cleaning up properly. This lesson covers return codes, errno, the goto cleanup pattern, assertions, checked arithmetic, and how to design functions that are hard to call wrongly. The project hardens the CSV reader from Foundations 8 against bad input."
+next:
+  href: lessons/c-standard-library/
+  label: "Next: tour of the C standard library"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One way in, one way out
+
+<Fig name="c8-cleanup" wide caption="A function that acquires several resources lists them in order, and the cleanup labels at the bottom release them in reverse. Any failure jumps to the label that undoes exactly what was acquired so far, and the success path falls through all of them. There's one return, and no resource is leaked or released twice." />
+
+Three ideas carry this lesson:
+
+1. **Errors are values.** In C a failure is reported by what a function returns: a status code, `NULL`, `-1` or `EOF`, often with details in `errno`. If you don't look at the value, the error didn't happen as far as your program knows, and it carries on with garbage.
+2. **Bugs and errors are different things.** A missing file or a bad line of input is an *error*: expected, handled, reported. A `NULL` passed where the contract forbids it is a *bug*: the program itself is wrong. Handle errors with return codes; catch bugs with `assert` so they fail loudly during development.
+3. **Clean up on every path.** Each early return is a chance to leak memory or leave a file open. Structure functions so there's one cleanup sequence that every path goes through, and test the failure paths, not just the happy one.
+
+## <span class="sec-tag">The theory</span>How C reports failure
+
+### Return codes
+
+There are a few common conventions, and a good codebase picks one and sticks to it:
+
+| Style | Example | Notes |
+|---|---|---|
+| 0 for success, nonzero for failure | `int save(...)` | the POSIX and Linux kernel style; negative codes often carry the reason |
+| A status enum | `Status parse(..., int *out)` | self-documenting; the result goes through an out-parameter |
+| A pointer, `NULL` on failure | `fopen`, `malloc`, `strchr` | simple, but says nothing about why |
+| A special value | `getchar` returns `EOF`, `read` returns `-1` | the return type must be wide enough to hold it, which is why `getchar` returns `int` |
+
+The out-parameter style keeps "did it work?" separate from "what's the answer?", so no valid answer has to be sacrificed as an error marker.
+
+### errno
+
+Many library functions report the *reason* for a failure in the global `errno` (really a per-thread value) declared in `errno.h`. The rules are easy to get wrong:
+
+- Check the **return value first**. `errno` only means something after a function has reported failure; successful calls may leave it set to anything.
+- For functions such as `strtol` that can't signal failure through the return value alone, set `errno = 0` before the call and check it afterwards.
+- Read or save `errno` **immediately**. Any later call, even `printf`, may change it.
+- `strerror(errno)` gives a readable message, and `perror("prefix")` prints one to `stderr`.
+
+### Bugs: assert
+
+`assert(expr)` from `assert.h` aborts with the file, line and expression if `expr` is false. It documents the function's assumptions and catches broken ones at the spot. Compiling with `-DNDEBUG` removes every assert, so never put work with side effects inside one, and never use it for things that can go wrong at run time, such as bad input or a failed `malloc`. `static_assert` checks a condition at compile time instead, at no run-time cost.
+
+### Arithmetic is a source of errors too
+
+Signed overflow is undefined behaviour, and size calculations such as `count * sizeof(Item)` can wrap around to a small number, so `malloc` succeeds and the later writes overflow the buffer. Check before you compute, or use GCC and Clang's `__builtin_mul_overflow` and friends, which C23 standardises as `ckd_mul` in `stdckdint.h`.
+
+### Designing APIs that are hard to misuse
+
+- Take a size with every buffer, and say whether it includes the terminating `'\0'`.
+- Use `const` for inputs, so the signature tells you what's read and what's written.
+- Make ownership obvious from names: `foo_create` pairs with `foo_destroy`, and a function that returns memory the caller must free says so.
+- Return a distinct code for each failure the caller might handle differently, and give a way to turn codes into messages.
+- Leave outputs in a known state on failure (unchanged, or zeroed), and say which.
+- Mark functions whose result must be checked with `[[nodiscard]]` (C23) or `__attribute__((warn_unused_result))`, so ignoring it is a warning.
+
+<Callout kind="core">
+<code>errno</code> looks like a global variable, but in a threaded program each thread needs its own, or one thread's failure would overwrite another's. In glibc, <code>errno</code> is a macro that expands to <code>(*__errno_location())</code>: a call that returns a pointer to the current thread's copy, stored in thread-local storage. System calls themselves return a negative number such as <code>-ENOENT</code> in a register, and the small C wrapper around each one stores it in <code>errno</code> and returns <code>-1</code>. Core 2 shows thread-local storage in the object file, and C 10 makes these system calls directly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Handling failure properly
+
+<Run title="1. Status codes with out-parameters">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <ctype.h>
+
+typedef enum { PORT_OK, PORT_EMPTY, PORT_NOT_A_NUMBER, PORT_OUT_OF_RANGE } PortStatus;
+
+const char *port_status_str(PortStatus s) {
+    switch (s) {
+    case PORT_OK:           return "ok";
+    case PORT_EMPTY:        return "empty input";
+    case PORT_NOT_A_NUMBER: return "not a whole number";
+    case PORT_OUT_OF_RANGE: return "must be 1 to 65535";
+    }
+    return "unknown status";
+}
+
+// The result goes through *port, which is only written on success.
+PortStatus parse_port(const char *text, int *port) {
+    while (isspace((unsigned char)*text)) text++;
+    if (*text == '\0') return PORT_EMPTY;
+    char *end;
+    errno = 0;
+    long v = strtol(text, &end, 10);
+    while (isspace((unsigned char)*end)) end++;
+    if (end == text || *end != '\0') return PORT_NOT_A_NUMBER;
+    if (errno == ERANGE || v < 1 || v > 65535) return PORT_OUT_OF_RANGE;
+    *port = (int)v;
+    return PORT_OK;
+}
+
+int main(void) {
+    const char *inputs[] = { "8080", "  443 ", "", "80x", "70000", "-1", "99999999999999999999" };
+    for (int i = 0; i < 7; i++) {
+        int port = 0;
+        PortStatus s = parse_port(inputs[i], &port);
+        if (s == PORT_OK) printf("%-24s -> port %d\n", inputs[i], port);
+        else              printf("%-24s -> error: %s\n", inputs[i], port_status_str(s));
+    }
+    return 0;
+}
+```
+
+```text
+8080                     -> port 8080
+  443                    -> port 443
+                         -> error: empty input
+80x                      -> error: not a whole number
+70000                    -> error: must be 1 to 65535
+-1                       -> error: must be 1 to 65535
+99999999999999999999     -> error: must be 1 to 65535
+```
+
+</Run>
+
+Each failure the caller might treat differently gets its own code, and `port_status_str` turns codes into messages in one place. The `switch` has no `default`, so if someone adds a new status and forgets to describe it, `-Wall` warns about the missing case.
+
+<Run title="2. errno: check the return value, then read the reason">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <limits.h>
+
+int main(void) {
+    // 1. fopen returns NULL and says why in errno
+    FILE *f = fopen("/no/such/folder/settings.txt", "r");
+    if (!f) {
+        int saved = errno;                        // save it before anything else can change it
+        printf("fopen failed: %s (errno %d, ENOENT is %d)\n", strerror(saved), saved, ENOENT);
+    }
+
+    // 2. strtol can't use its return value to signal overflow on its own
+    errno = 0;
+    long big = strtol("123456789012345678901234567890", NULL, 10);
+    if (errno == ERANGE) printf("strtol overflowed: got LONG_MAX? %s\n", big == LONG_MAX ? "yes" : "no");
+
+    // 3. a successful call may leave an old errno behind
+    errno = EINVAL;
+    long ok = strtol("42", NULL, 10);
+    printf("strtol(\"42\") = %ld, yet errno is still %d: only read errno after a failure\n", ok, errno);
+
+    // 4. errors from the maths library
+    errno = 0;
+    double r = strtod("1e999", NULL);
+    printf("strtod(\"1e999\") = %g, errno == ERANGE: %s\n", r, errno == ERANGE ? "yes" : "no");
+
+    // 5. a handful of codes and their messages
+    int codes[] = { EACCES, ENOMEM, EEXIST, EINVAL };
+    for (int i = 0; i < 4; i++) printf("  %3d  %s\n", codes[i], strerror(codes[i]));
+    return 0;
+}
+```
+
+```text
+fopen failed: No such file or directory (errno 2, ENOENT is 2)
+strtol overflowed: got LONG_MAX? yes
+strtol("42") = 42, yet errno is still 22: only read errno after a failure
+strtod("1e999") = inf, errno == ERANGE: yes
+   13  Permission denied
+   12  Cannot allocate memory
+   17  File exists
+   22  Invalid argument
+```
+
+</Run>
+
+`errno` is only meaningful straight after a function has *reported* failure through its return value. The third case shows why: `strtol("42")` succeeded but didn't touch `errno`, so a stale value was still sitting there. Real programs usually print these messages to `stderr` with `perror` or `fprintf(stderr, ...)`; the examples on this page print to standard output so the order of lines is easy to follow.
+
+<Run title="3. The goto cleanup pattern, tested on every failure" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// A test hook: make the Nth acquisition fail, so every error path gets run.
+static int fail_at = 0, step = 0;
+static void *try_malloc(size_t n) { return ++step == fail_at ? NULL : malloc(n); }
+static FILE *try_tmpfile(void)    { return ++step == fail_at ? NULL : tmpfile(); }
+
+typedef enum { OK, NO_MEMORY, NO_INPUT, NO_OUTPUT } Status;
+static const char *NAMES[] = { "OK", "NO_MEMORY", "NO_INPUT", "NO_OUTPUT" };
+
+// Copies text through a buffer and two temporary files, uppercasing it.
+Status shout_copy(const char *text, char *result, size_t size) {
+    Status status = NO_MEMORY;
+    char *buf = try_malloc(256);
+    if (!buf) goto done;
+
+    status = NO_INPUT;
+    FILE *in = try_tmpfile();
+    if (!in) goto free_buf;
+    fputs(text, in);
+    rewind(in);
+
+    status = NO_OUTPUT;
+    FILE *out = try_tmpfile();
+    if (!out) goto close_in;
+
+    size_t n = fread(buf, 1, 255, in);
+    for (size_t i = 0; i < n; i++) buf[i] = (char)(buf[i] >= 'a' && buf[i] <= 'z' ? buf[i] - 32 : buf[i]);
+    fwrite(buf, 1, n, out);
+    rewind(out);
+    n = fread(result, 1, size - 1, out);
+    result[n] = '\0';
+    status = OK;
+
+    fclose(out);
+close_in:
+    fclose(in);
+free_buf:
+    free(buf);
+done:
+    return status;
+}
+
+int main(void) {
+    for (fail_at = 1; fail_at <= 4; fail_at++) {   // 4 means nothing fails
+        step = 0;
+        char result[64] = "(unchanged)";
+        Status s = shout_copy("robust code cleans up", result, sizeof result);
+        printf("fail step %d: %-9s result: %s\n", fail_at, NAMES[s], result);
+    }
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+fail step 1: NO_MEMORY result: (unchanged)
+fail step 2: NO_INPUT  result: (unchanged)
+fail step 3: NO_OUTPUT result: (unchanged)
+fail step 4: OK        result: ROBUST CODE CLEANS UP
+```
+
+</Run>
+
+Every acquisition is followed by a check that jumps to the label releasing only what came before it, and the success path runs through the same labels. The `try_` wrappers are a cheap form of *fault injection*: they make each step fail in turn, so the error paths actually run. Under AddressSanitizer, any leak or double free on any path would be reported, and none is. Jumping forward past a declaration is allowed in C (not C++), as long as the skipped variable isn't used on the path that jumped.
+
+<Run title="4. Assertions catch bugs, not errors">
+
+```c
+#include <stdio.h>
+#include <assert.h>
+#include <string.h>
+
+// static_assert: checked when compiling, costs nothing when running
+static_assert(sizeof(int) >= 4, "this code assumes 32-bit int or wider");
+
+typedef struct { int items[8]; int count; } Bag;
+
+// Contract: b must not be NULL, and the bag must not be full. Breaking it is a bug.
+void bag_add(Bag *b, int value) {
+    assert(b != NULL);
+    assert(b->count < 8 && "bag_add called on a full bag");
+    b->items[b->count++] = value;
+}
+
+// Running out of room *is* expected here, so it's an error the caller handles.
+int bag_try_add(Bag *b, int value) {
+    if (b->count == 8) return -1;
+    b->items[b->count++] = value;
+    return 0;
+}
+
+int main(void) {
+    Bag b = { .count = 0 };
+    for (int i = 0; i < 10; i++)
+        if (bag_try_add(&b, i * i) != 0) printf("bag_try_add(%d): full, handled\n", i * i);
+    printf("bag holds %d items\n", b.count);
+
+    Bag c = { .count = 0 };
+    for (int i = 0; i < 8; i++) bag_add(&c, i);
+    printf("8 items added with bag_add; the 9th breaks the contract:\n");
+    fflush(stdout);
+    bag_add(&c, 99);                     // assert fires and the program aborts
+    printf("never printed\n");
+    return 0;
+}
+```
+
+```text
+bag_try_add(64): full, handled
+bag_try_add(81): full, handled
+bag holds 8 items
+8 items added with bag_add; the 9th breaks the contract:
+a.out: example.c:13: bag_add: Assertion `b->count < 8 && "bag_add called on a full bag"' failed.
+```
+
+</Run>
+
+The program stops right at the broken assumption, with the expression and line number, instead of silently writing past the end of `items` and failing somewhere else later. Adding a string with `&&` is a common trick: a string literal is always true, so it doesn't change the test, but it appears in the message. The abort ends the program with the signal SIGABRT, which shells report as exit status 134 (128 plus signal number 6).
+
+<Run title="5. Checked arithmetic for sizes and counts">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
+
+typedef struct { char name[48]; double price; } Item;
+
+// Allocates count items, refusing sizes that would overflow.
+Item *items_new(size_t count) {
+    size_t bytes;
+    if (__builtin_mul_overflow(count, sizeof(Item), &bytes)) return NULL;  // C23: ckd_mul
+    return malloc(bytes);
+}
+
+// Adds two ints, reporting overflow instead of invoking undefined behaviour.
+int add_checked(int a, int b, int *sum) {
+    if ((b > 0 && a > INT_MAX - b) || (b < 0 && a < INT_MIN - b)) return -1;
+    *sum = a + b;
+    return 0;
+}
+
+int main(void) {
+    size_t huge = SIZE_MAX / sizeof(Item) + 2;     // just past the largest count that fits
+    printf("sizeof(Item) = %zu\n", sizeof(Item));
+    printf("huge * sizeof(Item) wraps around to %zu bytes\n", huge * sizeof(Item));
+    Item *p = items_new(huge);
+    printf("items_new(huge): %s\n", p ? "allocated?!" : "refused, NULL");
+    free(p);
+    Item *q = items_new(1000);
+    printf("items_new(1000): %s\n", q ? "allocated" : "failed");
+    free(q);
+
+    int s;
+    int pairs[][2] = { { 2000000000, 100000000 }, { 2000000000, 2000000000 }, { -2000000000, -2000000000 } };
+    for (int i = 0; i < 3; i++) {
+        if (add_checked(pairs[i][0], pairs[i][1], &s) == 0) printf("%d + %d = %d\n", pairs[i][0], pairs[i][1], s);
+        else printf("%d + %d would overflow\n", pairs[i][0], pairs[i][1]);
+    }
+    return 0;
+}
+```
+
+```text
+sizeof(Item) = 56
+huge * sizeof(Item) wraps around to 96 bytes
+items_new(huge): refused, NULL
+items_new(1000): allocated
+2000000000 + 100000000 = 2100000000
+2000000000 + 2000000000 would overflow
+-2000000000 + -2000000000 would overflow
+```
+
+</Run>
+
+Without the check, `huge * sizeof(Item)` wraps around to a much smaller number, `malloc` happily returns a small block, and code that then writes `huge` items overflows it. This exact bug has caused many real security holes. The overflow test for addition is written so that the check itself never overflows: it compares against `INT_MAX - b` rather than computing `a + b` first.
+
+## <span class="sec-tag">Build it</span>Hardening the CSV reader
+
+The Foundations 8 reader assumed well-formed input. This version treats every line as untrusted: it checks the header, the number of fields, each number, lines that are too long, Windows line endings and blank lines. Each problem is reported with its line number, the bad row is skipped, and the summary says how many rows were used. The exit status is nonzero if anything was rejected, so scripts can tell.
+
+<Run title="6. Project: a CSV reader that survives bad input" stdin="name,score,minutes
+alice,91.5,42
+bob,eighty,37
+carol,77,
+
+dave,88,51,extra
+erin,1e999,30
+frank,64.25,28
+grace,  70 , 33
+heidi,95,45
+ivan,-5,20
+judy,100,49">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <math.h>
+
+#define MAX_LINE 256
+#define NCOLS 3
+
+typedef enum { ROW_OK, ROW_FIELDS, ROW_NUMBER, ROW_RANGE } RowStatus;
+
+// Parses a finite number with nothing but spaces around it.
+static int parse_number(const char *s, double *out) {
+    char *end;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (end == s) return -1;
+    while (*end == ' ') end++;
+    if (*end != '\0' || errno == ERANGE || !isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
+
+// Splits line in place into exactly NCOLS fields.
+static RowStatus parse_row(char *line, double vals[NCOLS - 1], const char **why) {
+    char *field[NCOLS];
+    int n = 0;
+    for (char *p = line; ; p++) {
+        if (n == NCOLS) { *why = "too many fields"; return ROW_FIELDS; }
+        field[n++] = p;
+        p = strchr(p, ',');
+        if (!p) break;
+        *p = '\0';
+    }
+    if (n != NCOLS) { *why = "too few fields"; return ROW_FIELDS; }
+    for (int i = 1; i < NCOLS; i++) {
+        if (parse_number(field[i], &vals[i - 1]) != 0) { *why = "not a number"; return ROW_NUMBER; }
+        if (vals[i - 1] < 0) { *why = "negative value"; return ROW_RANGE; }
+    }
+    return ROW_OK;
+}
+
+int main(void) {
+    char line[MAX_LINE];
+    double sum[NCOLS - 1] = { 0 };
+    int rows = 0, rejected = 0, lineno = 0;
+
+    if (!fgets(line, sizeof line, stdin)) { printf("error: empty input\n"); return EXIT_FAILURE; }
+    lineno++;
+    line[strcspn(line, "\r\n")] = '\0';
+    if (strcmp(line, "name,score,minutes") != 0) { printf("error: unexpected header '%s'\n", line); return EXIT_FAILURE; }
+
+    while (fgets(line, sizeof line, stdin)) {
+        lineno++;
+        size_t len = strcspn(line, "\r\n");
+        if (line[len] == '\0' && !feof(stdin)) {           // no newline: the line was too long
+            printf("line %d: longer than %d characters, skipped\n", lineno, MAX_LINE - 2);
+            int c;
+            while ((c = getchar()) != '\n' && c != EOF) {}
+            rejected++;
+            continue;
+        }
+        line[len] = '\0';
+        if (len == 0) continue;                            // blank lines are fine
+
+        double vals[NCOLS - 1];
+        const char *why = "";
+        if (parse_row(line, vals, &why) != ROW_OK) {
+            printf("line %d: %s, skipped\n", lineno, why);
+            rejected++;
+            continue;
+        }
+        for (int i = 0; i < NCOLS - 1; i++) sum[i] += vals[i];
+        rows++;
+    }
+    if (ferror(stdin)) { printf("error: reading input failed\n"); return EXIT_FAILURE; }
+
+    printf("%d rows used, %d rejected\n", rows, rejected);
+    if (rows > 0) printf("average score %.2f, average minutes %.2f\n", sum[0] / rows, sum[1] / rows);
+    return rejected ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+```
+
+```text
+line 3: not a number, skipped
+line 4: not a number, skipped
+line 6: too many fields, skipped
+line 7: not a number, skipped
+line 11: negative value, skipped
+5 rows used, 5 rejected
+average score 84.15, average minutes 39.40
+```
+
+</Run>
+
+Every way the input can be wrong has a path: the header is checked, each row must have exactly three fields, each number must parse completely and be finite (`1e999` overflows to infinity and is caught), and negative values are rejected by a range rule. A line longer than the buffer would otherwise be read as two half-lines; checking for the missing newline catches it, and the rest of that line is thrown away. The reader keeps going after a bad row, because one bad line shouldn't lose the rest of the data, but it says exactly what it skipped.
+
+## Check yourself
+
+<Quiz q={[
+{q:"When is it meaningful to read errno?", o:["Any time","Straight after a function has reported failure through its return value (or after zeroing it before strtol-style calls)","Only at program exit","Only in signal handlers"], a:1, w:"Successful calls may leave errno unchanged or set it to something unrelated. Check the return value first, then read errno at once."},
+{q:"Which is a job for assert rather than an error code?", o:["A file that doesn't exist","malloc returning NULL","A function receiving NULL when its documented contract forbids it","A user typing letters where a number was expected"], a:2, w:"assert is for conditions that can only be false if the program itself has a bug. The others can happen in a correct program and must be handled."},
+{q:"What does compiling with -DNDEBUG do?", o:["Turns on extra checks","Removes every assert, so code inside them doesn't run","Turns warnings into errors","Disables errno"], a:1, w:"That's why an assert must never contain work the program needs, such as assert(fclose(f) == 0)."},
+{q:"In the goto cleanup pattern, which label does a failure jump to?", o:["Always the first label","The label that releases what was acquired before the failure, in reverse order","The end of main","It returns immediately"], a:1, w:"Labels are in reverse order of acquisition, so jumping into the ladder at the right point releases exactly what exists."},
+{q:"Why check count * sizeof(Item) for overflow before malloc?", o:["malloc is slow with big numbers","If the product wraps around, malloc returns a small block and later writes overflow it","sizeof can be negative","The compiler requires it"], a:1, w:"size_t arithmetic wraps silently. __builtin_mul_overflow or C23's ckd_mul detect it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A file loader with full cleanup
+
+Write `int load_numbers(const char *path, double **out, size_t *count)` that reads one number per line into a growing array. On any failure (file missing, bad line, out of memory) it must free everything, leave `*out` and `*count` unchanged and return a nonzero code; on success the caller owns the array. Use the goto cleanup pattern, and test it with a file that works, one with a bad line and one that doesn't exist.
+
+<details>
+<summary>Show a solution</summary>
+
+The function builds into local variables and only writes the outputs at the very end, so a failure halfway leaves the caller's variables untouched.
+
+<Run title="load_numbers with goto cleanup" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+
+enum { LOAD_OK, LOAD_OPEN, LOAD_PARSE, LOAD_MEMORY };
+
+int load_numbers(const char *path, double **out, size_t *count, int *bad_line) {
+    int status = LOAD_OPEN;
+    double *v = NULL;
+    size_t n = 0, cap = 0;
+    char line[128];
+    int lineno = 0;
+
+    FILE *f = fopen(path, "r");
+    if (!f) goto done;
+
+    status = LOAD_PARSE;
+    while (fgets(line, sizeof line, f)) {
+        lineno++;
+        char *end;
+        errno = 0;
+        double x = strtod(line, &end);
+        if (end == line || (*end != '\n' && *end != '\0') || errno) { *bad_line = lineno; goto free_all; }
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 4;
+            double *p = realloc(v, nc * sizeof *p);
+            if (!p) { status = LOAD_MEMORY; goto free_all; }
+            v = p; cap = nc;
+        }
+        v[n++] = x;
+    }
+    *out = v; *count = n;             // success: hand ownership to the caller
+    v = NULL;
+    status = LOAD_OK;
+free_all:
+    free(v);                           // NULL on success, so this does nothing then
+    fclose(f);
+done:
+    return status;
+}
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+int main(void) {
+    write_file("good.txt", "1.5\n2.5\n3\n4\n5\n6.5\n");
+    write_file("bad.txt", "10\n20\nthirty\n40\n");
+    const char *paths[] = { "good.txt", "bad.txt", "missing.txt" };
+    for (int i = 0; i < 3; i++) {
+        double *nums = NULL;
+        size_t count = 0;
+        int bad = 0;
+        int s = load_numbers(paths[i], &nums, &count, &bad);
+        if (s == LOAD_OK) {
+            double sum = 0;
+            for (size_t k = 0; k < count; k++) sum += nums[k];
+            printf("%-12s %zu numbers, sum %.1f\n", paths[i], count, sum);
+            free(nums);
+        } else if (s == LOAD_PARSE) printf("%-12s bad number on line %d; nums still %s\n", paths[i], bad, nums ? "set" : "NULL");
+        else printf("%-12s could not open: %s\n", paths[i], strerror(errno));
+    }
+    remove("good.txt"); remove("bad.txt");
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+good.txt     6 numbers, sum 22.5
+bad.txt      bad number on line 3; nums still NULL
+missing.txt  could not open: No such file or directory
+```
+
+</Run>
+
+On the bad file, the array that was already partly filled is freed at `free_all`, and AddressSanitizer would report it if it weren't. Setting `v = NULL` after handing it over is what lets the success path share the same cleanup code.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An error type with a message
+
+Status codes say *what* went wrong but not *where*. Write a small `Error` struct holding a code, a line number and a message buffer, plus `int error_set(Error *e, int code, int line, const char *fmt, ...)` that formats the message with `vsnprintf` and returns the code. Use it in a parser for `key = value` lines where the value must be an integer, and print each error as `line N: message`.
+
+<details>
+<summary>Show a solution</summary>
+
+`error_set` returns the code it stores, so a parser can write `return error_set(...)` in one line, and the caller gets a precise message without the parser printing anything itself.
+
+<Run title="Error struct with formatted messages" stdin="width = 80
+height = tall
+= 12
+depth = 15
+colour 7
+margin = 99999999999999999999">
+
+```c
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <ctype.h>
+
+enum { E_OK, E_SYNTAX, E_VALUE };
+typedef struct { int code, line; char msg[96]; } Error;
+
+int error_set(Error *e, int code, int line, const char *fmt, ...) {
+    e->code = code;
+    e->line = line;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->msg, sizeof e->msg, fmt, ap);
+    va_end(ap);
+    return code;
+}
+
+static char *trim(char *s) {
+    while (isspace((unsigned char)*s)) s++;
+    char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) *--end = '\0';
+    return s;
+}
+
+int parse_setting(char *text, int line, char **key, long *value, Error *e) {
+    char *eq = strchr(text, '=');
+    if (!eq) return error_set(e, E_SYNTAX, line, "expected 'key = value'");
+    *eq = '\0';
+    *key = trim(text);
+    char *val = trim(eq + 1);
+    if (**key == '\0') return error_set(e, E_SYNTAX, line, "missing key before '='");
+    char *end;
+    errno = 0;
+    *value = strtol(val, &end, 10);
+    if (end == val || *end) return error_set(e, E_VALUE, line, "'%s' needs a whole number, got '%s'", *key, val);
+    if (errno == ERANGE) return error_set(e, E_VALUE, line, "'%s' value %s is out of range", *key, val);
+    return E_OK;
+}
+
+int main(void) {
+    char buf[128];
+    int line = 0, errors = 0;
+    while (fgets(buf, sizeof buf, stdin)) {
+        line++;
+        buf[strcspn(buf, "\n")] = '\0';
+        char *key;
+        long value;
+        Error e;
+        if (parse_setting(buf, line, &key, &value, &e) == E_OK) printf("set %s to %ld\n", key, value);
+        else { printf("line %d: %s\n", e.line, e.msg); errors++; }
+    }
+    printf("%d error%s\n", errors, errors == 1 ? "" : "s");
+    return 0;
+}
+```
+
+```text
+set width to 80
+line 2: 'height' needs a whole number, got 'tall'
+line 3: missing key before '='
+set depth to 15
+line 5: expected 'key = value'
+line 6: 'margin' value 99999999999999999999 is out of range
+4 errors
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Make the API hard to misuse
+
+This function works, but it's easy to call wrongly: `void join(char *dst, char **parts, int n, char *sep)`. It doesn't know how big `dst` is, takes non-const inputs, and can't report anything. Redesign it as `int join(char *dst, size_t size, const char *const *parts, size_t n, const char *sep)` that never overflows, always terminates `dst`, and returns the length the full result would need (like `snprintf`), so callers can detect truncation and retry with a bigger buffer.
+
+<details>
+<summary>Show a solution</summary>
+
+Returning the full length, as `snprintf` does, lets the caller size a buffer exactly: call once with a small buffer, and if the return value is too big, allocate that much plus one and call again.
+
+<Run title="A safe join" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Writes at most size-1 characters plus '\0'. Returns the length of the full result.
+size_t join(char *dst, size_t size, const char *const *parts, size_t n, const char *sep) {
+    size_t need = 0, seplen = strlen(sep);
+    for (size_t i = 0; i < n; i++) {
+        const char *piece[2] = { i ? sep : "", parts[i] };
+        size_t len[2] = { i ? seplen : 0, strlen(parts[i]) };
+        for (int k = 0; k < 2; k++) {
+            if (size > 0 && need < size - 1) {
+                size_t room = size - 1 - need;
+                size_t copy = len[k] < room ? len[k] : room;
+                memcpy(dst + need, piece[k], copy);
+            }
+            need += len[k];
+        }
+    }
+    if (size > 0) dst[need < size - 1 ? need : size - 1] = '\0';
+    return need;
+}
+
+int main(void) {
+    const char *const words[] = { "stack", "heap", "data", "text" };
+    char small[12];
+    size_t need = join(small, sizeof small, words, 4, ", ");
+    printf("small buffer: \"%s\" (needed %zu, truncated: %s)\n", small, need, need >= sizeof small ? "yes" : "no");
+
+    char *big = malloc(need + 1);                    // retry with exactly enough room
+    if (!big) return 1;
+    join(big, need + 1, words, 4, ", ");
+    printf("exact buffer: \"%s\"\n", big);
+    free(big);
+
+    char none[1];
+    printf("size 1: \"%s\", need %zu\n", none, join(none, 1, words, 4, "-"));
+    printf("size 0 just measures: %zu\n", join(NULL, 0, words, 2, " / "));
+    return 0;
+}
+```
+
+```text
+small buffer: "stack, heap" (needed 23, truncated: yes)
+exact buffer: "stack, heap, data, text"
+size 1: "", need 20
+size 0 just measures: 12
+```
+
+</Run>
+
+Passing `size` 0 with a `NULL` buffer is a supported way to ask "how long would it be?", just like `snprintf(NULL, 0, ...)`. The `const char *const *` parameter promises not to change the strings or the array of pointers, so callers can pass string literals without casts.
+
+</details>
+</div>

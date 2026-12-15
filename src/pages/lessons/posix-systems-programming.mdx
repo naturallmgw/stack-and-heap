@@ -1,0 +1,959 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Systems programming with POSIX"
+track: c
+num: 10
+module: c10
+meta: C · Advanced · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Standard C stops at files and memory. POSIX, the interface Linux, macOS and the BSDs share, adds everything an operating system offers: processes, file descriptors, pipes, signals, memory mapping and network sockets. This lesson uses each one directly, the way shells, servers and databases do. The projects are a tiny shell with pipelines, and a TCP echo server."
+next:
+  href: lessons/cpp-refs/
+  label: "Next: from C to C++"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Processes connected by file descriptors
+
+<Fig name="c10-pipeline" wide caption="A shell runs a pipeline by creating a pipe, forking one child per command, and using dup2 in each child to swap standard output or standard input for an end of the pipe before calling exec. The programs themselves only ever read file descriptor 0 and write file descriptor 1; the plumbing is done for them, which is why any program can be part of a pipeline." />
+
+Three ideas carry this lesson:
+
+1. **Everything is a file descriptor.** Files, pipes, terminals and network connections are all small integers that index the process's table of open files, and `read` and `write` work on all of them. Learn the descriptor calls once and you can talk to anything.
+2. **fork copies, exec replaces.** `fork` makes a near-identical copy of the running process; `exec` replaces the program running in a process with another one, keeping its open descriptors. Every program you start from a shell is launched by these two calls.
+3. **System calls fail, and say why.** Nearly every POSIX call returns `-1` and sets `errno` when it fails. Robust systems code checks every one; the habits from C 8 matter most here.
+
+## <span class="sec-tag">The theory</span>The POSIX toolbox
+
+### Processes
+
+`fork()` returns twice: `0` in the new child, and the child's process ID in the parent (or `-1` on failure). The child gets a copy of the parent's memory, so changes in one don't affect the other, and copies of all its file descriptors, which *do* point to the same open files. The parent collects the child's exit status with `waitpid`; a child that has exited but hasn't been waited for lingers as a *zombie*. The macros `WIFEXITED`/`WEXITSTATUS` and `WIFSIGNALED`/`WTERMSIG` decode the status.
+
+The `exec` family (`execv`, `execvp`, `execl`, ...) loads a new program into the current process. On success it never returns; the code after it only runs if `exec` failed. The `p` versions search `PATH`, the `v` versions take an argument array, and the `l` versions a list of arguments ending in `NULL`.
+
+### File descriptors
+
+`open` returns the lowest unused descriptor number, `read` and `write` transfer bytes and may transfer *fewer* than you asked (always loop), `lseek` moves the position, and `close` releases the number. Descriptors 0, 1 and 2 are standard input, output and error. `dup2(old, new)` makes `new` refer to the same open file as `old`, which is how redirection works: `dup2(fd, 1)` sends everything the process prints to `fd`.
+
+`stdio` sits on top of descriptors and adds a buffer. When standard output is a terminal it's flushed at each newline; when it's a pipe or file it's flushed only when the buffer fills or the program exits. That's why you must `fflush(stdout)` before `fork`, or the buffered text gets copied into the child and printed twice.
+
+### Pipes
+
+`pipe(fd)` creates a one-way channel: bytes written to `fd[1]` come out of `fd[0]`. A reader gets end-of-file only when *every* write end is closed, in every process. Forgetting to close an unused write end is the classic reason a pipeline hangs. Writing to a pipe with no reader left raises `SIGPIPE`.
+
+### Signals
+
+A signal is an asynchronous notification: `SIGINT` from Ctrl+C, `SIGTERM` asking politely to stop, `SIGKILL` stopping immediately, `SIGCHLD` when a child exits, `SIGSEGV` on a bad memory access. Install handlers with `sigaction`. A handler can interrupt the program anywhere, so it may only call *async-signal-safe* functions (`write` is safe, `printf` and `malloc` are not) and should normally just set a `volatile sig_atomic_t` flag. `sigprocmask` blocks signals during critical sections; blocked signals wait as *pending* until unblocked.
+
+### Memory mapping
+
+`mmap` maps a file, or anonymous memory, straight into the address space. Reading the memory reads the file, through the kernel's page cache, with no `read` calls. With `MAP_SHARED`, changes are written back to the file and are visible to other processes mapping it, which also makes `mmap` a simple way to share memory between a parent and its children.
+
+### Sockets
+
+A TCP server calls `socket`, `bind` (to an address and port), `listen`, then `accept` in a loop, each returning a new descriptor for one connected client. A client calls `socket` and `connect`. After that, both sides just `read` and `write`. Ports and addresses are stored in network byte order (big-endian), hence `htons` and `htonl`.
+
+<Callout kind="core">
+Each of these calls is a <em>system call</em>: the C function puts a number identifying the call into a register, its arguments into others, and executes the <code>syscall</code> instruction, which switches the CPU into the kernel. The kernel does the work and returns a result, negative for errors, which the wrapper turns into <code>-1</code> and <code>errno</code>. <code>fork</code> is cheaper than it sounds because the kernel doesn't copy memory up front: parent and child share every page marked read-only, and a page is copied only when one of them writes to it (copy-on-write). Core 3 covers pages and virtual memory, and Core 13 traces system calls with <code>strace</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>The calls in action
+
+Every program here runs as-is on Linux and, with minor changes, on macOS. Where an example needs a second program to run, it runs *itself* again in a different mode, the trick BusyBox uses to pack hundreds of commands into one binary, because the in-browser sandbox has no other programs to start.
+
+<Run title="1. fork, wait, and separate memory">
+
+```c
+#define _GNU_SOURCE        // expose POSIX and GNU names: strict -std=c17 hides them
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int counter = 100;
+
+int main(void) {
+    printf("printed before fork without fflush... ");   // stays in the stdio buffer
+    pid_t pid = fork();                                // the buffer is copied into the child
+    if (pid < 0) { perror("fork"); return 1; }
+    if (pid == 0) {
+        counter += 1;
+        printf("child: counter = %d\n", counter);
+        exit(3);                                      // flushes the child's copy of the buffer
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    printf("parent: counter = %d (the child changed its own copy)\n", counter);
+    if (WIFEXITED(status)) printf("parent: child exited with status %d\n", WEXITSTATUS(status));
+
+    fflush(stdout);                                   // the fix: empty the buffer before forking
+    for (int i = 0; i < 3; i++) {
+        pid = fork();
+        if (pid == 0) { printf("worker %d reporting\n", i); exit(10 + i); }
+        waitpid(pid, &status, 0);                     // wait for each in turn: a fixed order
+        printf("parent: worker %d finished with %d\n", i, WEXITSTATUS(status));
+        fflush(stdout);
+    }
+    return 0;
+}
+```
+
+```text
+printed before fork without fflush... child: counter = 101
+printed before fork without fflush... parent: counter = 100 (the child changed its own copy)
+parent: child exited with status 3
+worker 0 reporting
+parent: worker 0 finished with 10
+worker 1 reporting
+parent: worker 1 finished with 11
+worker 2 reporting
+parent: worker 2 finished with 12
+```
+
+</Run>
+
+The first line appears twice even though it was printed once: when output goes to a pipe (as it does here, and whenever you redirect output), `stdio` holds it in a buffer, and `fork` copies the buffer. In a terminal, output is flushed at each newline, but this line has no newline yet, so you'd see it twice there as well. Always `fflush(stdout)` before `fork`. The workers are waited for one at a time so their output comes in a fixed order; started together, they'd interleave unpredictably.
+
+<Run title="2. exec: replacing the program in a process">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+// When started as "prog greet NAME", act as a different little program.
+static int greet_main(int argc, char **argv) {
+    printf("  [greet] hello, %s! I have %d argument(s), and GREETING=%s\n",
+           argc > 2 ? argv[2] : "nobody", argc - 1, getenv("GREETING") ? getenv("GREETING") : "(unset)");
+    return argc > 2 ? 0 : 2;
+}
+
+static void run(char *const argv[]) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execv("/proc/self/exe", argv);        // this same program, as a new process image
+        perror("execv");                      // only reached if exec failed
+        _exit(127);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status)) printf("exit status %d\n", WEXITSTATUS(status));
+    else if (WIFSIGNALED(status)) printf("killed by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "greet") == 0) return greet_main(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "crash") == 0) { abort(); }
+
+    setenv("GREETING", "salaam", 1);           // the environment is passed through exec
+    run((char *[]){ "prog", "greet", "Ada", NULL });
+    run((char *[]){ "prog", "greet", NULL });
+    run((char *[]){ "prog", "crash", NULL });
+
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execvp("no-such-program-here", (char *[]){ "no-such-program-here", NULL });
+        printf("execvp failed, so this line runs in the child\n");
+        fflush(stdout);
+        _exit(127);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    printf("exit status %d, the shell's code for \"command not found\"\n", WEXITSTATUS(status));
+    return 0;
+}
+```
+
+```text
+  [greet] hello, Ada! I have 2 argument(s), and GREETING=salaam
+exit status 0
+  [greet] hello, nobody! I have 1 argument(s), and GREETING=salaam
+exit status 2
+killed by signal 6 (Aborted)
+execvp failed, so this line runs in the child
+exit status 127, the shell's code for "command not found"
+```
+
+</Run>
+
+A successful `exec` never returns: the old program is gone and `greet_main` runs in its place, with the same process ID, the same open descriptors and the environment the parent set. A child killed by a signal has no exit status; `WIFSIGNALED` and `WTERMSIG` tell you which signal it was. `/proc/self/exe` is a Linux name for "the file this program was loaded from"; elsewhere you'd use a path to a real program, as `execvp` does with `PATH`.
+
+<Run title="3. File descriptors, open/read/write and dup2">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+// write() may write less than asked: loop until it's all out.
+static int write_all(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) return -1;
+        buf += n; len -= (size_t)n;
+    }
+    return 0;
+}
+
+int main(void) {
+    int fd = open("notes.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { perror("open"); return 1; }
+    printf("open gave descriptor %d (0, 1 and 2 were taken)\n", fd);
+    write_all(fd, "first line\n", 11);
+    write_all(fd, "second line\n", 12);
+    close(fd);
+
+    fd = open("notes.txt", O_RDONLY);
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    buf[n] = '\0';
+    printf("read %zd bytes:\n%s", n, buf);
+    lseek(fd, 6, SEEK_SET);                       // jump to byte 6
+    n = read(fd, buf, 4);
+    buf[n] = '\0';
+    printf("after lseek(6): \"%s\"\n", buf);
+    close(fd);
+
+    // Redirect stdout into a file, then put it back: what "cmd > file" does.
+    fflush(stdout);
+    int saved = dup(1);                           // keep a copy of the real stdout
+    int log = open("log.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(log, 1);                                 // fd 1 now refers to log.txt
+    close(log);
+    printf("this goes into log.txt, not the screen\n");
+    fflush(stdout);
+    dup2(saved, 1);                               // restore
+    close(saved);
+
+    fd = open("log.txt", O_RDONLY);
+    n = read(fd, buf, sizeof buf - 1);
+    buf[n] = '\0';
+    close(fd);
+    printf("log.txt contains: %s", buf);
+
+    if (open("no/such/dir/x", O_RDONLY) < 0) perror("open no/such/dir/x");
+    unlink("notes.txt"); unlink("log.txt");
+    return 0;
+}
+```
+
+```text
+open gave descriptor 3 (0, 1 and 2 were taken)
+read 23 bytes:
+first line
+second line
+after lseek(6): "line"
+log.txt contains: this goes into log.txt, not the screen
+open no/such/dir/x: No such file or directory
+```
+
+</Run>
+
+<Run title="4. Pipes between processes">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int main(void) {
+    int to_child[2], to_parent[2];
+    if (pipe(to_child) < 0 || pipe(to_parent) < 0) { perror("pipe"); return 1; }
+
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {                          // child: sum the numbers, report back
+        close(to_child[1]);                  // close the ends this side doesn't use
+        close(to_parent[0]);
+        FILE *in = fdopen(to_child[0], "r");
+        long x, sum = 0, count = 0;
+        while (fscanf(in, "%ld", &x) == 1) { sum += x; count++; }   // ends at EOF
+        dprintf(to_parent[1], "%ld numbers, sum %ld\n", count, sum);
+        fclose(in);
+        close(to_parent[1]);
+        _exit(0);
+    }
+    close(to_child[0]);
+    close(to_parent[1]);
+    for (int i = 1; i <= 100; i++) dprintf(to_child[1], "%d\n", i);
+    close(to_child[1]);                      // without this, the child waits for more forever
+
+    char reply[64];
+    ssize_t n = read(to_parent[0], reply, sizeof reply - 1);
+    reply[n > 0 ? n : 0] = '\0';
+    close(to_parent[0]);
+    waitpid(pid, NULL, 0);
+    printf("child says: %s", reply);
+
+    // A pipe with no reader: the writer gets EPIPE (and SIGPIPE, ignored here).
+    int p[2];
+    if (pipe(p) < 0) { perror("pipe"); return 1; }
+    close(p[0]);
+    signal(SIGPIPE, SIG_IGN);
+    if (write(p[1], "x", 1) < 0) perror("write to a pipe with no reader");
+    close(p[1]);
+    return 0;
+}
+```
+
+```text
+child says: 100 numbers, sum 5050
+write to a pipe with no reader: Broken pipe
+```
+
+</Run>
+
+Each process closes the ends it doesn't use. The child only sees end-of-file once the parent closes `to_child[1]`; if the child had kept its own copy of that write end open, it would wait forever for data that can never come. `dprintf` is `printf` straight to a descriptor.
+
+<Run title="5. Signals: handlers, blocking and death by signal">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+static volatile sig_atomic_t got_usr1 = 0, got_term = 0;
+
+static void handler(int sig) {               // keep it tiny: set a flag, nothing else
+    if (sig == SIGUSR1) got_usr1++;
+    if (sig == SIGTERM) got_term = 1;
+}
+
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    raise(SIGUSR1);                          // delivered before raise returns
+    raise(SIGUSR1);
+    printf("SIGUSR1 handled %d times\n", (int)got_usr1);
+
+    sigset_t block, pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGTERM);
+    sigprocmask(SIG_BLOCK, &block, NULL);    // a critical section: hold SIGTERM back
+    raise(SIGTERM);
+    sigpending(&pending);
+    printf("while blocked: got_term = %d, SIGTERM pending = %d\n", (int)got_term, sigismember(&pending, SIGTERM));
+    sigprocmask(SIG_UNBLOCK, &block, NULL);  // delivered now
+    printf("after unblocking: got_term = %d\n", (int)got_term);
+
+    // A child stopped by signals: politely, then not.
+    signal(SIGTERM, SIG_DFL);                // children start with the default action
+    int sigs[] = { SIGTERM, SIGKILL };
+    for (int i = 0; i < 2; i++) {
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) for (;;) pause();      // wait for a signal, forever
+        kill(pid, sigs[i]);
+        int status;
+        waitpid(pid, &status, 0);
+        if (WIFSIGNALED(status)) printf("child ended by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
+    }
+    return 0;
+}
+```
+
+```text
+SIGUSR1 handled 2 times
+while blocked: got_term = 0, SIGTERM pending = 1
+after unblocking: got_term = 1
+child ended by signal 15 (Terminated)
+child ended by signal 9 (Killed)
+```
+
+</Run>
+
+`SIGTERM` can be caught, so a program can save its work and exit cleanly. `SIGKILL` can't be caught, blocked or ignored, which is why it's the last resort. A real program's handler sets a flag like `got_term`, and its main loop checks the flag at a safe point and shuts down.
+
+<Run title="6. mmap: files as memory, memory shared between processes">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+int main(void) {
+    // 1. Map a file and change it in place, with no read or write calls.
+    int fd = open("words.txt", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    const char text[] = "memory mapped files are just memory\n";
+    if (write(fd, text, sizeof text - 1) < 0) { perror("write"); return 1; }
+    struct stat st;
+    fstat(fd, &st);
+    char *p = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { perror("mmap"); return 1; }
+    close(fd);                                   // the mapping stays valid
+    for (off_t i = 0; i < st.st_size; i++)
+        if (i == 0 || p[i - 1] == ' ') p[i] = (char)toupper((unsigned char)p[i]);
+    msync(p, (size_t)st.st_size, MS_SYNC);
+    munmap(p, (size_t)st.st_size);
+
+    char buf[64] = { 0 };
+    fd = open("words.txt", O_RDONLY);
+    if (read(fd, buf, sizeof buf - 1) < 0) perror("read");
+    close(fd);
+    printf("file after editing the mapping: %s", buf);
+    unlink("words.txt");
+
+    // 2. Anonymous shared memory: parent and children see the same page.
+    long *shared = mmap(NULL, sizeof(long) * 4, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    long ordinary[4] = { 0 };
+    for (int c = 0; c < 4; c++) {
+        fflush(stdout);
+        if (fork() == 0) {
+            long sum = 0;
+            for (long k = c * 250 + 1; k <= (c + 1) * 250; k++) sum += k;
+            shared[c] = sum;                     // visible to the parent
+            ordinary[c] = sum;                   // only changes the child's private copy
+            _exit(0);
+        }
+    }
+    while (wait(NULL) > 0) {}
+    printf("children wrote:   %ld %ld %ld %ld, total %ld\n", shared[0], shared[1], shared[2], shared[3],
+           shared[0] + shared[1] + shared[2] + shared[3]);
+    printf("ordinary array:   %ld %ld %ld %ld\n", ordinary[0], ordinary[1], ordinary[2], ordinary[3]);
+    munmap(shared, sizeof(long) * 4);
+    return 0;
+}
+```
+
+```text
+file after editing the mapping: Memory Mapped Files Are Just Memory
+children wrote:   31375 93875 156375 218875, total 500500
+ordinary array:   0 0 0 0
+```
+
+</Run>
+
+The four children run at the same time, but each writes only its own slot, so there's no conflict. Sharing memory where processes write the same data needs locking, the subject of C 11.
+
+## <span class="sec-tag">Build it</span>A tiny shell, then an echo server
+
+The shell reads command lines, splits them on `|`, creates the pipes, forks a child per command, wires each child's descriptors with `dup2`, and execs it. It supports `<` and `>` redirection, `cd` and `exit` as built-ins (they must run in the shell itself, since a child can't change its parent's directory), and reports exit statuses. Because the browser sandbox has no other programs, the shell carries a few small commands inside itself (`echo`, `upper`, `rev`, `wc`, `cat`, `fail`) and execs its own binary to run them, falling back to a normal `execvp` search for anything else.
+
+<Run title="7. Project: a tiny shell with pipelines and redirection" stdin="echo hello from the tiny shell
+echo pipes connect programs | upper
+echo one two three | rev | upper
+echo saved to a file > out.txt
+cat < out.txt | wc
+fail
+frobnicate --now
+cd /tmp
+cd /definitely/not/here
+echo still running | upper | rev | wc
+exit">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+#define MAX_ARGS 16
+#define MAX_CMDS 8
+
+// ---- built-in little programs, run when the binary is exec'd as "sh applet NAME ..." ----
+static int applet(int argc, char **argv) {
+    const char *name = argv[0];
+    int c;
+    if (strcmp(name, "echo") == 0) {
+        for (int i = 1; i < argc; i++) printf("%s%s", argv[i], i + 1 < argc ? " " : "");
+        printf("\n");
+    } else if (strcmp(name, "upper") == 0) {
+        while ((c = getchar()) != EOF) putchar(toupper(c));
+    } else if (strcmp(name, "cat") == 0) {
+        while ((c = getchar()) != EOF) putchar(c);
+    } else if (strcmp(name, "rev") == 0) {                       // reverse each line
+        char line[256];
+        while (fgets(line, sizeof line, stdin)) {
+            size_t n = strcspn(line, "\n");
+            for (size_t i = n; i > 0; i--) putchar(line[i - 1]);
+            putchar('\n');
+        }
+    } else if (strcmp(name, "wc") == 0) {                        // lines, words, bytes
+        long lines = 0, words = 0, bytes = 0;
+        int in_word = 0;
+        while ((c = getchar()) != EOF) {
+            bytes++;
+            if (c == '\n') lines++;
+            if (isspace(c)) in_word = 0; else if (!in_word) { in_word = 1; words++; }
+        }
+        printf("%ld %ld %ld\n", lines, words, bytes);
+    } else if (strcmp(name, "fail") == 0) {
+        return 3;
+    } else {
+        return -1;                                               // not an applet
+    }
+    return 0;
+}
+
+static const char *APPLETS[] = { "echo", "upper", "cat", "rev", "wc", "fail" };
+
+static int is_applet(const char *name) {
+    for (size_t i = 0; i < sizeof APPLETS / sizeof APPLETS[0]; i++)
+        if (strcmp(APPLETS[i], name) == 0) return 1;
+    return 0;
+}
+
+typedef struct { char *argv[MAX_ARGS + 3]; char *in, *out; } Cmd;
+
+// Splits "a b < f | c > g" into commands. Modifies line in place.
+static int parse(char *line, Cmd cmds[]) {
+    int n = 0, argc = 0;
+    memset(cmds, 0, sizeof(Cmd) * MAX_CMDS);
+    for (char *tok = strtok(line, " \t"); tok; tok = strtok(NULL, " \t")) {
+        if (strcmp(tok, "|") == 0) { if (argc == 0 || ++n == MAX_CMDS) return -1; argc = 0; continue; }
+        if (strcmp(tok, "<") == 0) { cmds[n].in = strtok(NULL, " \t"); continue; }
+        if (strcmp(tok, ">") == 0) { cmds[n].out = strtok(NULL, " \t"); continue; }
+        if (argc < MAX_ARGS) cmds[n].argv[2 + argc++] = tok;    // leave 2 slots for "sh applet"
+    }
+    return argc ? n + 1 : (n ? -1 : 0);
+}
+
+static void child_exec(Cmd *c) {
+    if (c->in)  { int fd = open(c->in, O_RDONLY);  if (fd < 0) { perror(c->in);  _exit(1); } dup2(fd, 0); close(fd); }
+    if (c->out) { int fd = open(c->out, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0) { perror(c->out); _exit(1); } dup2(fd, 1); close(fd); }
+    char **args = &c->argv[2];
+    if (is_applet(args[0])) {
+        c->argv[0] = "sh"; c->argv[1] = "applet";
+        execv("/proc/self/exe", c->argv);
+    } else {
+        execvp(args[0], args);
+    }
+    printf("tsh: %s: command not found\n", args[0]);   // real shells write this to stderr
+    fflush(stdout);
+    _exit(127);
+}
+
+static int run_pipeline(Cmd cmds[], int n) {
+    pid_t pids[MAX_CMDS];
+    int prev_read = -1;
+    for (int i = 0; i < n; i++) {
+        int fd[2] = { -1, -1 };
+        if (i + 1 < n && pipe(fd) < 0) { perror("pipe"); return 1; }
+        fflush(stdout);
+        pids[i] = fork();
+        if (pids[i] == 0) {
+            if (prev_read != -1) { dup2(prev_read, 0); close(prev_read); }
+            if (fd[1] != -1) { dup2(fd[1], 1); close(fd[1]); close(fd[0]); }
+            child_exec(&cmds[i]);
+        }
+        if (prev_read != -1) close(prev_read);       // the parent keeps no pipe ends
+        if (fd[1] != -1) close(fd[1]);
+        prev_read = fd[0];
+    }
+    int status = 0;
+    for (int i = 0; i < n; i++) waitpid(pids[i], &status, 0);   // status of the last command
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2 && strcmp(argv[1], "applet") == 0) return applet(argc - 2, argv + 2);
+
+    char line[512];
+    Cmd cmds[MAX_CMDS];
+    while (printf("tsh$ "), fflush(stdout), fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\n")] = '\0';
+        printf("%s\n", line);                        // echo the command, since input isn't a terminal
+        int n = parse(line, cmds);
+        if (n < 0) { printf("tsh: syntax error\n"); continue; }
+        if (n == 0) continue;
+        char **args = &cmds[0].argv[2];
+        if (strcmp(args[0], "exit") == 0) break;
+        if (strcmp(args[0], "cd") == 0) {            // a built-in: must change *this* process
+            if (chdir(args[1] ? args[1] : "/") < 0) printf("tsh: cd: %s: %s\n", args[1], strerror(errno));
+            else printf("(now in %s)\n", args[1] ? args[1] : "/");
+            continue;
+        }
+        int status = run_pipeline(cmds, n);
+        if (status != 0) printf("[exit status %d]\n", status);
+    }
+    printf("bye\n");
+    return 0;
+}
+```
+
+```text
+tsh$ echo hello from the tiny shell
+hello from the tiny shell
+tsh$ echo pipes connect programs | upper
+PIPES CONNECT PROGRAMS
+tsh$ echo one two three | rev | upper
+EERHT OWT ENO
+tsh$ echo saved to a file > out.txt
+tsh$ cat < out.txt | wc
+1 4 16
+tsh$ fail
+[exit status 3]
+tsh$ frobnicate --now
+tsh: frobnicate: command not found
+[exit status 127]
+tsh$ cd /tmp
+(now in /tmp)
+tsh$ cd /definitely/not/here
+tsh: cd: /definitely/not/here: No such file or directory
+tsh$ echo still running | upper | rev | wc
+1 2 14
+tsh$ exit
+bye
+```
+
+</Run>
+
+The shell's own loop is short; the work is in `run_pipeline`. Each child inherits the read end of the previous pipe as its standard input and the write end of the next pipe as its standard output, and the parent closes its copies straight away so every reader sees end-of-file. `frobnicate` is neither one of the shell's own commands nor a program on the `PATH`, so `execvp` fails and the child reports "command not found" with status 127, exactly as a real shell does. On your own machine, a line like `ls -l` would find and run the real `ls` through the same `execvp` call. (The browser sandbox has no other programs at all, which is why the shell carries its own.)
+
+<Run title="8. Project: a TCP echo server and its client">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+
+// Server: echo each line back in upper case. Returns how many lines it served.
+static int serve_one_client(int listener) {
+    int conn = accept(listener, NULL, NULL);
+    if (conn < 0) { perror("accept"); return -1; }
+    FILE *in = fdopen(conn, "r");
+    char line[256];
+    int served = 0;
+    while (fgets(line, sizeof line, in)) {
+        for (char *p = line; *p; p++) *p = (char)toupper((unsigned char)*p);
+        dprintf(conn, "ECHO %s", line);
+        served++;
+    }
+    fclose(in);                       // closes conn too
+    return served;
+}
+
+int main(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) { perror("socket"); return 1; }
+    int yes = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(0), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    if (bind(listener, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("bind"); return 1; }
+    if (listen(listener, 8) < 0) { perror("listen"); return 1; }
+    socklen_t len = sizeof addr;
+    getsockname(listener, (struct sockaddr *)&addr, &len);    // port 0 means "pick a free one"
+    printf("server listening on 127.0.0.1 (port chosen by the system: %s)\n", ntohs(addr.sin_port) > 0 ? "yes" : "no");
+
+    fflush(stdout);
+    pid_t server = fork();
+    if (server == 0) _exit(serve_one_client(listener));      // the server runs in a child
+    close(listener);
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);              // the client runs in the parent
+    if (connect(sock, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("connect"); return 1; }
+    const char *lines[] = { "hello, server\n", "sockets are file descriptors\n", "bye\n" };
+    FILE *replies = fdopen(dup(sock), "r");
+    char reply[256];
+    for (int i = 0; i < 3; i++) {
+        if (write(sock, lines[i], strlen(lines[i])) < 0) { perror("write"); break; }
+        if (fgets(reply, sizeof reply, replies))
+            printf("sent: %-30.*s got: %s", (int)strcspn(lines[i], "\n"), lines[i], reply);
+    }
+    shutdown(sock, SHUT_WR);                                 // tell the server we're done sending
+    fclose(replies);
+    close(sock);
+
+    int status;
+    waitpid(server, &status, 0);
+    printf("server handled %d lines and exited\n", WEXITSTATUS(status));
+    return 0;
+}
+```
+
+```text
+server listening on 127.0.0.1 (port chosen by the system: yes)
+sent: hello, server                  got: ECHO HELLO, SERVER
+sent: sockets are file descriptors   got: ECHO SOCKETS ARE FILE DESCRIPTORS
+sent: bye                            got: ECHO BYE
+server handled 3 lines and exited
+```
+
+</Run>
+
+The server binds to port 0, which asks the system for any free port, then reads it back with `getsockname`; the client connects to that. After `accept`, the connection is just a descriptor, so the server wraps it in a `FILE *` and uses `fgets`, while the client uses `write` and a second `FILE *` for reading. `shutdown(sock, SHUT_WR)` sends end-of-file to the server while still allowing replies to arrive. To serve many clients at once, a real server would fork per connection, use threads (C 11), or watch many descriptors with `poll` or `epoll`.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What does fork() return in the child process?", o:["The child's process ID","The parent's process ID","0","-1"], a:2, w:"The parent gets the child's ID, the child gets 0, and -1 means the fork failed. That's how the two copies tell themselves apart."},
+{q:"Why can text printed before fork() appear twice?", o:["fork runs main twice","The stdio buffer hadn't been flushed, and fork copies it into the child, so both processes flush it","The kernel duplicates writes","printf is not thread-safe"], a:1, w:"When output is a pipe or file it's fully buffered. fflush(stdout) before fork avoids it."},
+{q:"A pipeline hangs: the reader never finishes. What's the usual cause?", o:["The pipe is full","Some process still holds the pipe's write end open, so the reader never sees end-of-file","dup2 was called twice","SIGPIPE was ignored"], a:1, w:"EOF only arrives when every write end is closed, including copies inherited by fork. Close every end you don't use."},
+{q:"Which is safe to call inside a signal handler?", o:["printf","malloc","write","fopen"], a:2, w:"write is async-signal-safe. printf and malloc can deadlock or corrupt state if the signal interrupted them mid-call. Usually a handler just sets a volatile sig_atomic_t flag."},
+{q:"Why must cd be built into the shell instead of being a separate program?", o:["It's faster","A child process can't change its parent's working directory; only the shell itself can change its own","cd needs root","exec can't run cd"], a:1, w:"Each process has its own current directory. A cd program would change its own and then exit, leaving the shell where it was."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Capture a command's output
+
+Write `int run_capture(char *const argv[], char *out, size_t size)` that runs a command, captures everything it writes to standard output into `out` (always terminated, truncated if needed), and returns its exit status: a simple version of the standard `popen`. Test it by running this program itself in two modes, one that prints a few lines and one that prints and fails.
+
+<details>
+<summary>Show a solution</summary>
+
+The child's standard output is the write end of a pipe; the parent reads the other end until end-of-file, then waits for the child.
+
+<Run title="run_capture with a pipe">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int run_capture(char *const argv[], char *out, size_t size) {
+    int fd[2];
+    if (pipe(fd) < 0) return -1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) { close(fd[0]); close(fd[1]); return -1; }
+    if (pid == 0) {
+        dup2(fd[1], 1);
+        close(fd[0]); close(fd[1]);
+        execv("/proc/self/exe", argv);
+        _exit(127);
+    }
+    close(fd[1]);
+    size_t used = 0;
+    char scratch[256];
+    ssize_t n;
+    while ((n = read(fd[0], scratch, sizeof scratch)) > 0) {    // keep reading to EOF even if out is full
+        size_t room = size - 1 - used, take = (size_t)n < room ? (size_t)n : room;
+        memcpy(out + used, scratch, take);
+        used += take;
+    }
+    out[used] = '\0';
+    close(fd[0]);
+    int status;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "table") == 0) {
+        for (int i = 1; i <= 4; i++) printf("%d squared is %d\n", i, i * i);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "broken") == 0) { printf("partial output\n"); return 5; }
+
+    char buf[128];
+    int s = run_capture((char *[]){ "prog", "table", NULL }, buf, sizeof buf);
+    printf("status %d, captured %zu bytes:\n%s", s, strlen(buf), buf);
+    s = run_capture((char *[]){ "prog", "broken", NULL }, buf, sizeof buf);
+    printf("status %d, captured: %s", s, buf);
+    char tiny[12];
+    s = run_capture((char *[]){ "prog", "table", NULL }, tiny, sizeof tiny);
+    printf("status %d, truncated to \"%s\"\n", s, tiny);
+    return 0;
+}
+```
+
+```text
+status 0, captured 61 bytes:
+1 squared is 1
+2 squared is 4
+3 squared is 9
+4 squared is 16
+status 5, captured: partial output
+status 0, truncated to "1 squared i"
+```
+
+</Run>
+
+The parent keeps reading after its buffer is full and throws the rest away. If it stopped reading, a child with a lot of output would fill the pipe's buffer and block forever, and the parent's `waitpid` would wait forever too: a deadlock.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Run with a time limit
+
+Write `int run_with_timeout(char *const argv[], int ms)` that starts a command and, if it hasn't finished after `ms` milliseconds, sends it `SIGTERM`, waits 100 ms more, then sends `SIGKILL`. Return the exit status, or `-SIG` if it was killed by signal `SIG`. Test it with a command that finishes quickly, one that hangs but obeys `SIGTERM`, and one that ignores `SIGTERM`.
+
+<details>
+<summary>Show a solution</summary>
+
+`waitpid` with `WNOHANG` checks whether the child has finished without blocking, so the parent can poll every few milliseconds and keep track of the deadline.
+
+<Run title="run_with_timeout">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+static void sleep_ms(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
+
+// Waits up to ms for pid to finish. Returns 1 and sets *status if it did.
+static int wait_for(pid_t pid, int ms, int *status) {
+    for (int waited = 0; waited <= ms; waited += 5) {
+        if (waitpid(pid, status, WNOHANG) == pid) return 1;
+        sleep_ms(5);
+    }
+    return 0;
+}
+
+int run_with_timeout(char *const argv[], int ms) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) { execv("/proc/self/exe", argv); _exit(127); }
+    int status;
+    if (!wait_for(pid, ms, &status)) {
+        kill(pid, SIGTERM);
+        if (!wait_for(pid, 100, &status)) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "quick") == 0) return 4;
+    if (argc > 1 && strcmp(argv[1], "hang") == 0) for (;;) pause();
+    if (argc > 1 && strcmp(argv[1], "stubborn") == 0) { signal(SIGTERM, SIG_IGN); for (;;) pause(); }
+
+    const char *modes[] = { "quick", "hang", "stubborn" };
+    for (int i = 0; i < 3; i++) {
+        int r = run_with_timeout((char *[]){ "prog", (char *)modes[i], NULL }, 200);
+        if (r >= 0) printf("%-8s exited with status %d\n", modes[i], r);
+        else printf("%-8s timed out and was killed by %s\n", modes[i], strsignal(-r));
+    }
+    return 0;
+}
+```
+
+```text
+quick    exited with status 4
+hang     timed out and was killed by Terminated
+stubborn timed out and was killed by Killed
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Count words with mmap
+
+Write a file of text, then count its lines, words and the most common letter by mapping it with `mmap` and scanning the memory directly, with no `read` calls. Map it read-only with `PROT_READ` and `MAP_PRIVATE`, and handle an empty file, which `mmap` refuses to map.
+
+<details>
+<summary>Show a solution</summary>
+
+Once mapped, the file is just an array of `st.st_size` bytes. A zero-length mapping is an error (`EINVAL`), so an empty file needs its own case.
+
+<Run title="word count over a mapped file">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <ctype.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+static int count_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { perror(path); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) < 0) { perror("fstat"); close(fd); return -1; }
+    if (st.st_size == 0) { printf("%s: empty\n", path); close(fd); return 0; }
+    const char *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) { perror("mmap"); return -1; }
+
+    long lines = 0, words = 0, letters[26] = { 0 };
+    int in_word = 0;
+    for (off_t i = 0; i < st.st_size; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\n') lines++;
+        if (isspace(c)) in_word = 0; else if (!in_word) { in_word = 1; words++; }
+        if (isalpha(c)) letters[tolower(c) - 'a']++;
+    }
+    int best = 0;
+    for (int i = 1; i < 26; i++) if (letters[i] > letters[best]) best = i;
+    printf("%s: %ld lines, %ld words, %lld bytes, most common letter '%c' (%ld times)\n",
+           path, lines, words, (long long)st.st_size, 'a' + best, letters[best]);
+    munmap((void *)p, (size_t)st.st_size);
+    return 0;
+}
+
+int main(void) {
+    FILE *f = fopen("poem.txt", "w");
+    fputs("The fork returns twice,\nonce to the parent and once to the child,\n"
+          "and the pipe between them carries everything else.\n", f);
+    fclose(f);
+    fclose(fopen("empty.txt", "w"));
+    count_file("poem.txt");
+    count_file("empty.txt");
+    count_file("missing.txt");
+    unlink("poem.txt"); unlink("empty.txt");
+    return 0;
+}
+```
+
+```text
+poem.txt: 3 lines, 21 words, 117 bytes, most common letter 'e' (19 times)
+empty.txt: empty
+missing.txt: No such file or directory
+```
+
+</Run>
+
+For a large file, mapping avoids copying the data from the kernel into a buffer of your own, and the kernel reads pages in only as they're touched.
+
+</details>
+</div>

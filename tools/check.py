@@ -14,7 +14,7 @@ FILL = '--fill' in sys.argv
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LES = ROOT / 'src/pages/lessons'
 FIGS = ROOT / 'src/figs'
-RUN = re.compile(r'<Run\b([^>]*)>(.*?)</Run>', re.S)
+RUN = re.compile(r'<Run\b((?:[^>"]|"[^"]*")*)>(.*?)</Run>', re.S)
 PROP = re.compile(r'(\w+)="([^"]*)"')
 FENCE = re.compile(r'```(\w+)[^\n]*\n(.*?)\n```', re.S)
 

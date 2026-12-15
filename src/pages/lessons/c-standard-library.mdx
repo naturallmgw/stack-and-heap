@@ -1,0 +1,817 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Tour of the C standard library"
+track: c
+num: 9
+module: c9
+meta: C · Intermediate · about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "The C standard library is small enough to learn whole, and knowing what's in it saves you writing your own buggy versions. This lesson tours the headers you'll use most: formatted input and output, conversions and sorting, maths, dates and times, character classes, fixed-width integers, and the unusual setjmp and longjmp. The project is a to-do list app built from nothing but the standard library."
+next:
+  href: lessons/posix-systems-programming/
+  label: "Next: systems programming with POSIX"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A map of the headers
+
+<Fig name="c9-stdlib" wide caption="The headers you'll reach for most, grouped by colour: input, output, memory and strings; numbers, time and text; types and error reporting; and the more specialised control-flow, threading and limits headers. You've met several already. This lesson fills in the rest and the details that trip people up." />
+
+Three ideas carry this lesson:
+
+1. **Know what's there before you write it.** Sorting, searching, parsing numbers, formatting dates, classifying characters and safe string formatting are all in the library already, tested and fast. Reaching for `qsort`, `strtol` or `strftime` is almost always better than writing your own.
+2. **Every function has a contract.** The details matter: which functions need a size, which return a special value on failure, which take an `unsigned char` value, which keep hidden state. Most library bugs come from skipping that small print.
+3. **Portable means standard.** Code that uses only the standard library compiles on any hosted C system, from a laptop to a mainframe. Anything outside it, such as POSIX, Windows APIs or compiler extensions, is a choice to give some portability up.
+
+## <span class="sec-tag">The theory</span>What each header gives you
+
+### stdio.h beyond the basics
+
+- `printf` widths and precision can come from arguments: `%*d` takes the width from the next `int`, and `%.*s` prints at most that many characters of a string.
+- `snprintf(NULL, 0, fmt, ...)` returns the length the result *would* have, so you can allocate exactly enough.
+- `scanf`-family functions return the number of items they converted. Always check it. `%n` stores how many characters were consumed so far, which lets `sscanf` walk through a string.
+- `stdout` is usually line-buffered when it's a terminal and fully buffered when it's a file or pipe; `fflush` forces the buffer out.
+
+### stdlib.h
+
+Memory (`malloc`, `calloc`, `realloc`, `free`), conversions (`strtol`, `strtoul`, `strtod`), sorting and searching (`qsort`, `bsearch`), `abs` and `div`, the environment (`getenv`, `system`), and program control (`exit`, `atexit`, `EXIT_SUCCESS`, `EXIT_FAILURE`). `rand` gives pseudo-random numbers from a seed set with `srand`: fine for games and tests, never for passwords or keys. The same seed always gives the same sequence on the same C library, which is useful for reproducible tests.
+
+### math.h
+
+Functions work on `double`; add `f` or `l` for `float` or `long double` (`sqrtf`, `sqrtl`), or use `tgmath.h` to pick automatically. On Linux you link with `-lm`. Rounding comes in four flavours: `floor` (down), `ceil` (up), `trunc` (towards zero) and `round` (to nearest, halves away from zero). Floating-point results are usually not exact, so compare with a tolerance, and check for `NAN` and `INFINITY` with `isnan` and `isinf`.
+
+### time.h
+
+`time(NULL)` returns the current calendar time as a `time_t`, usually seconds since 1 January 1970 UTC. `gmtime` and `localtime` break it into a `struct tm` (year since 1900, month from 0), `mktime` goes back the other way using local time, and `strftime` formats a `struct tm` with codes such as `%Y-%m-%d`. `clock()` measures processor time used by the program, which is not the same as elapsed wall-clock time. `gmtime` and `localtime` return a pointer to shared static storage, so copy the result before calling either again.
+
+### ctype.h, stdint.h and inttypes.h
+
+The `ctype.h` functions take an `int` that must be either `EOF` or a value of `unsigned char`. Passing a plain `char` holding a negative byte (any non-ASCII byte on most systems) is undefined behaviour, so always cast: `isalpha((unsigned char)c)`. `stdint.h` gives exact-width types such as `int32_t` and `uint64_t`, plus their limits, and `inttypes.h` gives the matching `printf` formats as macros: `printf("%" PRId64 "\n", x)`.
+
+### setjmp and longjmp
+
+`setjmp(env)` saves the current point in the program and returns 0. A later `longjmp(env, value)` from deeper in the call stack jumps straight back there, making `setjmp` appear to return a second time, now with `value`. It's C's only non-local exit: a parser can bail out of ten levels of recursion at once. It skips all the frames in between without any cleanup, so it's only safe when those frames own no resources, and local variables changed after `setjmp` must be `volatile` to have reliable values after the jump.
+
+<Callout kind="core">
+<code>setjmp</code> works by saving the few CPU registers that describe "where we are": the stack pointer, the return address and the callee-saved registers. <code>longjmp</code> loads them back, which instantly makes the CPU believe it's returning from <code>setjmp</code> again, with the stack pointer back where it was. Nothing runs for the frames being discarded, which is exactly why resources in them leak, and why C++ exceptions, which run destructors while unwinding, need much more machinery (Core 9). Core 4 explains callee-saved registers and stack frames.
+</Callout>
+
+## <span class="sec-tag">The code</span>The library at work
+
+<Run title="1. printf and sscanf in more depth">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    // widths and precisions from arguments
+    const char *names[] = { "Ada", "Grace", "Barbara" };
+    int width = 9;
+    for (int i = 0; i < 3; i++) printf("[%*s] [%-*s] [%.*s]\n", width, names[i], width, names[i], 3, names[i]);
+
+    // number formats
+    double x = 12345.6789;
+    printf("%%f %f   %%.2f %.2f   %%e %e   %%g %g\n", x, x, x, x);
+    printf("%%08.3f %08.3f   %%+d %+d   %%x %x   %%#o %#o\n", 3.14159, 42, 255, 8);
+
+    // measure first, then allocate exactly
+    int need = snprintf(NULL, 0, "%s scored %d of %d", names[2], 47, 50);
+    char *msg = malloc((size_t)need + 1);
+    if (!msg) return 1;
+    snprintf(msg, (size_t)need + 1, "%s scored %d of %d", names[2], 47, 50);
+    printf("%d characters: %s\n", need, msg);
+    free(msg);
+
+    // sscanf returns how many it converted; %n reports how far it got
+    const char *line = "12 7 33 x 9";
+    int value, used, pos = 0, total = 0;
+    while (sscanf(line + pos, "%d%n", &value, &used) == 1) {
+        total += value;
+        pos += used;
+    }
+    printf("summed up to position %d: %d, stopped at \"%s\"\n", pos, total, line + pos);
+
+    int y, m, d;
+    int got = sscanf("2026-12-15", "%d-%d-%d", &y, &m, &d);
+    printf("date fields read: %d -> %02d/%02d/%d\n", got, d, m, y);
+    got = sscanf("2026/12/15", "%d-%d-%d", &y, &m, &d);
+    printf("with the wrong separator: %d field(s) read\n", got);
+    return 0;
+}
+```
+
+```text
+[      Ada] [Ada      ] [Ada]
+[    Grace] [Grace    ] [Gra]
+[  Barbara] [Barbara  ] [Bar]
+%f 12345.678900   %.2f 12345.68   %e 1.234568e+04   %g 12345.7
+%08.3f 0003.142   %+d +42   %x ff   %#o 010
+23 characters: Barbara scored 47 of 50
+summed up to position 7: 52, stopped at " x 9"
+date fields read: 3 -> 15/12/2026
+with the wrong separator: 1 field(s) read
+```
+
+</Run>
+
+<Run title="2. stdlib: conversions, random numbers and exit handlers">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+static void goodbye(void) { printf("atexit handler: cleaning up\n"); }
+
+int main(void) {
+    atexit(goodbye);                      // runs when main returns or exit() is called
+
+    // strtol with any base, and where it stopped
+    const char *nums[] = { "ff", "0x1F", "777", "101101", "z9" };
+    int bases[] = { 16, 0, 8, 2, 36 };
+    for (int i = 0; i < 5; i++) {
+        char *end;
+        long v = strtol(nums[i], &end, bases[i]);
+        printf("strtol(\"%s\", base %d) = %ld\n", nums[i], bases[i], v);
+    }
+
+    // div gives quotient and remainder together; note how C rounds negatives
+    div_t a = div(17, 5), b = div(-17, 5);
+    printf("17 / 5 = %d r %d,  -17 / 5 = %d r %d\n", a.quot, a.rem, b.quot, b.rem);
+
+    // the same seed gives the same sequence: reproducible "random" tests
+    srand(2026);
+    printf("dice:");
+    for (int i = 0; i < 10; i++) printf(" %d", rand() % 6 + 1);
+    printf("\n");
+
+    // unbiased integer in [0, n): reject the uneven tail of rand's range
+    int n = 6, counts[6] = { 0 };
+    int limit = RAND_MAX - (RAND_MAX % n);
+    for (int i = 0; i < 60000; i++) {
+        int r;
+        do r = rand(); while (r >= limit);
+        counts[r % n]++;
+    }
+    printf("60000 rolls:");
+    for (int i = 0; i < n; i++) printf(" %d", counts[i]);
+    printf("\n");
+
+    const char *home = getenv("NO_SUCH_VARIABLE_HERE");
+    printf("getenv of an unset variable: %s\n", home ? home : "NULL");
+    return EXIT_SUCCESS;
+}
+```
+
+```text
+strtol("ff", base 16) = 255
+strtol("0x1F", base 0) = 31
+strtol("777", base 8) = 511
+strtol("101101", base 2) = 45
+strtol("z9", base 36) = 1269
+17 / 5 = 3 r 2,  -17 / 5 = -3 r -2
+dice: 2 1 2 4 5 6 6 3 5 4
+60000 rolls: 9945 10012 10114 10066 10057 9806
+getenv of an unset variable: NULL
+atexit handler: cleaning up
+```
+
+</Run>
+
+Integer division in C truncates towards zero, so `-17 / 5` is `-3` with remainder `-2`, not `-4` remainder `3` as in Python. `rand() % 6` is very slightly biased because `RAND_MAX + 1` isn't a multiple of 6; the rejection loop throws away the uneven top end so every result is equally likely. The dice numbers depend on the C library's generator, so they're the same on every run here but may differ on another system.
+
+<Run title="3. math.h: rounding, comparison and special values">
+
+```c
+#include <stdio.h>
+#include <math.h>
+#include <float.h>
+
+static int nearly_equal(double a, double b) {
+    return fabs(a - b) <= 1e-9 * fmax(1.0, fmax(fabs(a), fabs(b)));
+}
+
+int main(void) {
+    double vals[] = { 2.5, -2.5, 2.4, -2.6 };
+    printf("%6s %6s %6s %6s %6s\n", "x", "floor", "ceil", "trunc", "round");
+    for (int i = 0; i < 4; i++)
+        printf("%6.1f %6.1f %6.1f %6.1f %6.1f\n", vals[i], floor(vals[i]), ceil(vals[i]), trunc(vals[i]), round(vals[i]));
+
+    const double pi = acos(-1.0);
+    printf("pi = %.15f, sin(pi/6) = %.15f\n", pi, sin(pi / 6));
+    printf("hypot(3, 4) = %g, pow(2, 0.5) = %.6f, fmod(10, 3) = %g, cbrt(27) = %g\n", hypot(3, 4), pow(2, 0.5), fmod(10, 3), cbrt(27));
+
+    double sum = 0.1 + 0.2;
+    printf("0.1 + 0.2 == 0.3? %s, nearly equal? %s, actual %.17f\n", sum == 0.3 ? "yes" : "no", nearly_equal(sum, 0.3) ? "yes" : "no", sum);
+    printf("DBL_EPSILON = %g (the gap between 1.0 and the next double)\n", DBL_EPSILON);
+
+    double inf = INFINITY, nan = NAN;
+    printf("isinf: %d, isnan: %d, nan == nan: %d\n", isinf(inf) != 0, isnan(nan) != 0, nan == nan);
+    printf("log(0) = %g, exp(1000) = %g, 1e308 * 10 = %g\n", log(0.0), exp(1000.0), 1e308 * 10);
+    return 0;
+}
+```
+
+```text
+     x  floor   ceil  trunc  round
+   2.5    2.0    3.0    2.0    3.0
+  -2.5   -3.0   -2.0   -2.0   -3.0
+   2.4    2.0    3.0    2.0    2.0
+  -2.6   -3.0   -2.0   -2.0   -3.0
+pi = 3.141592653589793, sin(pi/6) = 0.500000000000000
+hypot(3, 4) = 5, pow(2, 0.5) = 1.414214, fmod(10, 3) = 1, cbrt(27) = 3
+0.1 + 0.2 == 0.3? no, nearly equal? yes, actual 0.30000000000000004
+DBL_EPSILON = 2.22045e-16 (the gap between 1.0 and the next double)
+isinf: 1, isnan: 1, nan == nan: 0
+log(0) = -inf, exp(1000) = inf, 1e308 * 10 = inf
+```
+
+</Run>
+
+`round` sends halves away from zero, so `2.5` becomes `3` and `-2.5` becomes `-3`. `NAN` is the only value not equal to itself, which is exactly what `isnan` relies on. Overflowing results become infinity rather than wrapping like integers.
+
+<Run title="4. time.h with a fixed timestamp">
+
+```c
+#include <stdio.h>
+#include <time.h>
+
+int main(void) {
+    time_t t = 1797336000;                    // a fixed moment, so the output never changes
+    struct tm utc = *gmtime(&t);              // copy: gmtime returns shared storage
+
+    char buf[64];
+    strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S UTC", &utc);
+    printf("timestamp %lld is %s\n", (long long)t, buf);
+    strftime(buf, sizeof buf, "%A %d %B %Y, day %j of the year", &utc);
+    printf("%s\n", buf);
+    printf("struct tm: tm_year %d (since 1900), tm_mon %d (from 0), tm_mday %d, tm_wday %d\n",
+           utc.tm_year, utc.tm_mon, utc.tm_mday, utc.tm_wday);
+
+    // date arithmetic: add 100 days by changing tm_mday and letting mktime normalise
+    struct tm later = utc;
+    later.tm_mday += 100;
+    later.tm_isdst = -1;
+    struct tm base = utc;
+    base.tm_isdst = -1;
+    time_t t0 = mktime(&base), t1 = mktime(&later);  // mktime also fixes the other fields
+    strftime(buf, sizeof buf, "%Y-%m-%d (%a)", &later);
+    printf("100 days later: %s, %.0f days apart\n", buf, difftime(t1, t0) / 86400);
+
+    // clock() measures CPU time, useful for rough timing
+    clock_t start = clock();
+    volatile double acc = 0;
+    for (int i = 0; i < 2000000; i++) acc += i * 0.5;
+    double secs = (double)(clock() - start) / CLOCKS_PER_SEC;
+    printf("loop took a measurable amount of CPU time: %s\n", secs >= 0 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+timestamp 1797336000 is 2026-12-15 12:00:00 UTC
+Tuesday 15 December 2026, day 349 of the year
+struct tm: tm_year 126 (since 1900), tm_mon 11 (from 0), tm_mday 15, tm_wday 2
+100 days later: 2027-03-25 (Thu), 100 days apart
+loop took a measurable amount of CPU time: yes
+```
+
+</Run>
+
+`mktime` treats its input as local time and *normalises* it: day 115 of December becomes the right day of March, with the weekday filled in, which makes it a handy calendar calculator. Real programs print `time(NULL)` instead of a fixed number; it's fixed here only so the output stays the same.
+
+<Run title="5. ctype, fixed-width integers and their formats">
+
+```c
+#include <stdio.h>
+#include <ctype.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <stdbool.h>
+
+static bool valid_identifier(const char *s) {
+    if (!(isalpha((unsigned char)*s) || *s == '_')) return false;
+    for (s++; *s; s++)
+        if (!(isalnum((unsigned char)*s) || *s == '_')) return false;
+    return true;
+}
+
+int main(void) {
+    const char *words[] = { "count", "_tmp2", "2fast", "my-var", "x" };
+    for (int i = 0; i < 5; i++) printf("%-7s %s\n", words[i], valid_identifier(words[i]) ? "valid identifier" : "not valid");
+
+    const char *text = "Hello, World 2026!";
+    int letters = 0, digits = 0, spaces = 0, other = 0;
+    for (const char *p = text; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (isalpha(c)) letters++;
+        else if (isdigit(c)) digits++;
+        else if (isspace(c)) spaces++;
+        else other++;
+    }
+    printf("\"%s\": %d letters, %d digits, %d spaces, %d other\n", text, letters, digits, spaces, other);
+
+    uint8_t small = 250;
+    small += 10;                                  // unsigned arithmetic wraps, by definition
+    int64_t big = INT64_MAX;
+    uint32_t mask = UINT32_C(0xF0F0F0F0);
+    printf("uint8_t 250 + 10 = %" PRIu8 "\n", small);
+    printf("INT64_MAX = %" PRId64 ", in hex %" PRIx64 "\n", big, (uint64_t)big);
+    printf("mask = 0x%08" PRIX32 ", sizes: int8 %zu, int16 %zu, int32 %zu, int64 %zu, intptr %zu\n",
+           mask, sizeof(int8_t), sizeof(int16_t), sizeof(int32_t), sizeof(int64_t), sizeof(intptr_t));
+    return 0;
+}
+```
+
+```text
+count   valid identifier
+_tmp2   valid identifier
+2fast   not valid
+my-var  not valid
+x       valid identifier
+"Hello, World 2026!": 10 letters, 4 digits, 2 spaces, 2 other
+uint8_t 250 + 10 = 4
+INT64_MAX = 9223372036854775807, in hex 7fffffffffffffff
+mask = 0xF0F0F0F0, sizes: int8 1, int16 2, int32 4, int64 8, intptr 8
+```
+
+</Run>
+
+The `PRI` macros expand to the right format letters for each type on each platform (`"ld"` here, `"lld"` on some others), and C string literals next to each other join into one, so `"%" PRId64 "\n"` becomes a single format string.
+
+<Run title="6. setjmp and longjmp: escaping from deep recursion">
+
+```c
+#include <stdio.h>
+#include <setjmp.h>
+#include <ctype.h>
+
+// A tiny recursive parser for expressions like 2*(3+4). Any error jumps
+// straight back to parse(), however deep the recursion is at that point.
+static jmp_buf on_error;
+static const char *p;
+static const char *error_msg;
+
+static void fail(const char *msg) { error_msg = msg; longjmp(on_error, 1); }
+
+static long expr(void);
+static long factor(void) {
+    while (*p == ' ') p++;
+    if (*p == '(') {
+        p++;
+        long v = expr();
+        while (*p == ' ') p++;
+        if (*p != ')') fail("expected )");
+        p++;
+        return v;
+    }
+    if (!isdigit((unsigned char)*p)) fail("expected a number");
+    long v = 0;
+    while (isdigit((unsigned char)*p)) v = v * 10 + (*p++ - '0');
+    return v;
+}
+static long term(void) {
+    long v = factor();
+    for (;;) {
+        while (*p == ' ') p++;
+        if (*p == '*') { p++; v *= factor(); }
+        else if (*p == '/') { p++; long d = factor(); if (d == 0) fail("division by zero"); v /= d; }
+        else return v;
+    }
+}
+static long expr(void) {
+    long v = term();
+    for (;;) {
+        while (*p == ' ') p++;
+        if (*p == '+') { p++; v += term(); }
+        else if (*p == '-') { p++; v -= term(); }
+        else return v;
+    }
+}
+
+int parse(const char *text, long *result) {
+    p = text;
+    if (setjmp(on_error) != 0) return -1;     // we land here after any fail()
+    long v = expr();
+    if (*p != '\0') fail("unexpected text at the end");
+    *result = v;
+    return 0;
+}
+
+int main(void) {
+    const char *tests[] = { "2*(3+4)", "100 / (5 - 3) - 7", "((((1+2))))*3", "4 / (2 - 2)", "(1 + 2", "3 + x", "6 6" };
+    for (int i = 0; i < 7; i++) {
+        long v;
+        if (parse(tests[i], &v) == 0) printf("%-18s = %ld\n", tests[i], v);
+        else printf("%-18s error: %s at position %d\n", tests[i], error_msg, (int)(p - tests[i]));
+    }
+    return 0;
+}
+```
+
+```text
+2*(3+4)            = 14
+100 / (5 - 3) - 7  = 43
+((((1+2))))*3      = 9
+4 / (2 - 2)        error: division by zero at position 11
+(1 + 2             error: expected ) at position 6
+3 + x              error: expected a number at position 4
+6 6                error: unexpected text at the end at position 2
+```
+
+</Run>
+
+Without `longjmp`, every one of `expr`, `term` and `factor` would need to return an error code and every caller would need to check it. This is exactly the problem exceptions solve in other languages. The parser allocates nothing, so skipping the intermediate frames is safe; if they held memory or open files, the jump would leak them.
+
+## <span class="sec-tag">Build it</span>A to-do list from the standard library alone
+
+The project reads commands, one per line: `add`, `done`, `list`, `sort` and `stats`. It stores tasks in a growable array, parses dates with `sscanf`, works out days left with `mktime` and `difftime`, sorts with `qsort`, and formats with `strftime`. "Today" is fixed so the output is reproducible; a real version would use `time(NULL)`.
+
+<Run title="7. Project: a to-do list app" flags="-g -fsanitize=address" check="asan" stdin="add 2 2026-12-20 Book train tickets
+add 1 2026-12-16 Finish C lesson 9
+add 3 2027-01-05 Renew library card
+add 2 2026-12-18 Send gift to Sam
+add 9 2026-13-40 Broken entry
+done 2
+list
+sort
+list
+stats
+frobnicate">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <stdbool.h>
+
+typedef struct { int id, priority; struct tm due; char title[48]; bool done; } Task;
+typedef struct { Task *items; size_t n, cap; int next_id; } TodoList;
+
+static struct tm today_tm(void) {               // fixed "today": 15 December 2026
+    struct tm t = { .tm_year = 2026 - 1900, .tm_mon = 11, .tm_mday = 15, .tm_hour = 12, .tm_isdst = -1 };
+    mktime(&t);
+    return t;
+}
+
+static bool parse_date(const char *s, struct tm *out) {
+    int y, m, d;
+    char extra;
+    if (sscanf(s, "%4d-%2d-%2d%c", &y, &m, &d, &extra) != 3) return false;
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    struct tm t = { .tm_year = y - 1900, .tm_mon = m - 1, .tm_mday = d, .tm_hour = 12, .tm_isdst = -1 };
+    if (mktime(&t) == (time_t)-1 || t.tm_mday != d) return false;   // e.g. 31 June rolls over: reject
+    *out = t;
+    return true;
+}
+
+static int days_left(const struct tm *due) {
+    struct tm a = today_tm(), b = *due;
+    return (int)(difftime(mktime(&b), mktime(&a)) / 86400.0 + (difftime(mktime(&b), mktime(&a)) >= 0 ? 0.5 : -0.5));
+}
+
+static bool todo_add(TodoList *l, int priority, struct tm due, const char *title) {
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 4;
+        Task *p = realloc(l->items, cap * sizeof *p);
+        if (!p) return false;
+        l->items = p; l->cap = cap;
+    }
+    Task *t = &l->items[l->n++];
+    *t = (Task){ .id = ++l->next_id, .priority = priority, .due = due };
+    snprintf(t->title, sizeof t->title, "%s", title);
+    return true;
+}
+
+static int by_priority_then_date(const void *a, const void *b) {
+    const Task *x = a, *y = b;
+    if (x->done != y->done) return x->done - y->done;                 // open tasks first
+    if (x->priority != y->priority) return x->priority - y->priority;
+    struct tm dx = x->due, dy = y->due;
+    double diff = difftime(mktime(&dx), mktime(&dy));
+    return (diff > 0) - (diff < 0);
+}
+
+static void todo_list(const TodoList *l) {
+    for (size_t i = 0; i < l->n; i++) {
+        const Task *t = &l->items[i];
+        char date[32];
+        strftime(date, sizeof date, "%a %d %b", &t->due);
+        int left = days_left(&t->due);
+        printf("  #%d [%c] p%d  %s  %s", t->id, t->done ? 'x' : ' ', t->priority, date, t->title);
+        if (!t->done) {
+            if (left < 0) printf(" (overdue)");
+            else if (left == 0) printf(" (due today)");
+            else printf(" (in %d day%s)", left, left == 1 ? "" : "s");
+        }
+        printf("\n");
+    }
+}
+
+int main(void) {
+    TodoList list = { 0 };
+    char line[128];
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\n")] = '\0';
+        char cmd[16];
+        int used = 0;
+        if (sscanf(line, "%15s%n", cmd, &used) != 1) continue;
+        const char *rest = line + used;
+
+        if (strcmp(cmd, "add") == 0) {
+            int prio, n = 0;
+            char date[16];
+            struct tm due;
+            if (sscanf(rest, "%d %15s %n", &prio, date, &n) != 2 || n == 0 || !rest[n]) { printf("usage: add PRIORITY YYYY-MM-DD TITLE\n"); continue; }
+            if (!parse_date(date, &due)) { printf("add: '%s' is not a real date\n", date); continue; }
+            if (!todo_add(&list, prio, due, rest + n)) { printf("add: out of memory\n"); break; }
+            printf("added #%d\n", list.next_id);
+        } else if (strcmp(cmd, "done") == 0) {
+            int id;
+            bool found = false;
+            if (sscanf(rest, "%d", &id) == 1)
+                for (size_t i = 0; i < list.n; i++)
+                    if (list.items[i].id == id) { list.items[i].done = true; found = true; }
+            printf(found ? "marked #%d done\n" : "done: no task #%d\n", id);
+        } else if (strcmp(cmd, "list") == 0) {
+            printf("%zu task(s):\n", list.n);
+            todo_list(&list);
+        } else if (strcmp(cmd, "sort") == 0) {
+            qsort(list.items, list.n, sizeof *list.items, by_priority_then_date);
+            printf("sorted by done, priority, then due date\n");
+        } else if (strcmp(cmd, "stats") == 0) {
+            int open = 0, soon = 0;
+            for (size_t i = 0; i < list.n; i++)
+                if (!list.items[i].done) { open++; if (days_left(&list.items[i].due) <= 3) soon++; }
+            printf("%d open, %zu done, %d due within 3 days\n", open, list.n - (size_t)open, soon);
+        } else {
+            printf("unknown command '%s' (try add, done, list, sort, stats)\n", cmd);
+        }
+    }
+    free(list.items);
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+added #1
+added #2
+added #3
+added #4
+add: '2026-13-40' is not a real date
+marked #2 done
+4 task(s):
+  #1 [ ] p2  Sun 20 Dec  Book train tickets (in 5 days)
+  #2 [x] p1  Wed 16 Dec  Finish C lesson 9
+  #3 [ ] p3  Tue 05 Jan  Renew library card (in 21 days)
+  #4 [ ] p2  Fri 18 Dec  Send gift to Sam (in 3 days)
+sorted by done, priority, then due date
+4 task(s):
+  #4 [ ] p2  Fri 18 Dec  Send gift to Sam (in 3 days)
+  #1 [ ] p2  Sun 20 Dec  Book train tickets (in 5 days)
+  #3 [ ] p3  Tue 05 Jan  Renew library card (in 21 days)
+  #2 [x] p1  Wed 16 Dec  Finish C lesson 9
+3 open, 1 done, 1 due within 3 days
+unknown command 'frobnicate' (try add, done, list, sort, stats)
+```
+
+</Run>
+
+Every piece comes from the standard library: `sscanf` with `%n` splits each command into a word and the rest, `mktime` both validates dates (31 June would roll over into July, so the day changes and the date is rejected) and turns them into comparable times, `qsort` orders the tasks, and `strftime` prints the weekday and month names.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What does snprintf(NULL, 0, fmt, ...) return?", o:["0","-1","The number of characters the full result would need, not counting the '\\0'","A pointer to a new string"], a:2, w:"With size 0 nothing is written, so it's the standard way to measure before allocating exactly enough."},
+{q:"Why write isalpha((unsigned char)c) instead of isalpha(c) for a char c?", o:["It's faster","A plain char may hold a negative value for non-ASCII bytes, and passing that to ctype functions is undefined behaviour","isalpha only accepts unsigned types","It changes the result for letters"], a:1, w:"The ctype functions take EOF or an unsigned char value. A negative char that isn't EOF is outside their contract."},
+{q:"What does round(-2.5) return?", o:["-2.0","-3.0","-2.5","0"], a:1, w:"round sends halves away from zero. Use rint or nearbyint for the current rounding mode, usually round-half-to-even."},
+{q:"Why copy the struct tm that gmtime returns?", o:["It's read-only","It points at shared static storage that the next gmtime or localtime call overwrites","It's on the stack and disappears","It's in UTC"], a:1, w:"Many older library functions keep their result in static storage. POSIX adds gmtime_r and localtime_r, which fill your own struct."},
+{q:"What's the main danger of longjmp?", o:["It's slow","It can only jump forwards","It skips the frames in between without cleanup, so anything they allocated or opened leaks","It doesn't work with recursion"], a:2, w:"No code runs for the discarded frames. That's why it's only safe when they own nothing, and why C++ exceptions unwind properly instead."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Shuffle a deck fairly
+
+Build a 52-card deck as strings like `"Q♠"`, shuffle it with the Fisher–Yates algorithm using `rand` with a fixed seed, and deal four hands of five cards. Then show that a naive shuffle (swapping each card with any random position) is biased by shuffling the three-item array `{0, 1, 2}` 600,000 times with each method and counting how often each of the 6 orders appears.
+
+<details>
+<summary>Show a solution</summary>
+
+Fisher–Yates swaps each position `i`, from the end down, with a random position from `0` to `i`, which makes every order exactly equally likely. The naive version has 3 × 3 × 3 = 27 equally likely paths onto 6 orders, and 27 doesn't divide by 6, so some orders must come up more often.
+
+<Run title="Fisher–Yates against a naive shuffle">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int rand_below(int n) {                   // unbiased value in [0, n)
+    int limit = RAND_MAX - (RAND_MAX % n), r;
+    do r = rand(); while (r >= limit);
+    return r % n;
+}
+
+static void shuffle(int *a, int n) {             // Fisher–Yates
+    for (int i = n - 1; i > 0; i--) {
+        int j = rand_below(i + 1);
+        int t = a[i]; a[i] = a[j]; a[j] = t;
+    }
+}
+
+static void naive_shuffle(int *a, int n) {        // biased: j ranges over everything
+    for (int i = 0; i < n; i++) {
+        int j = rand_below(n);
+        int t = a[i]; a[i] = a[j]; a[j] = t;
+    }
+}
+
+int main(void) {
+    srand(7);
+    const char *ranks = "A23456789TJQK";
+    const char *suits[] = { "♠", "♥", "♦", "♣" };
+    int deck[52];
+    for (int i = 0; i < 52; i++) deck[i] = i;
+    shuffle(deck, 52);
+    for (int h = 0; h < 4; h++) {
+        printf("hand %d:", h + 1);
+        for (int c = 0; c < 5; c++) { int card = deck[h * 5 + c]; printf(" %c%s", ranks[card % 13], suits[card / 13]); }
+        printf("\n");
+    }
+
+    const char *orders[] = { "012", "021", "102", "120", "201", "210" };
+    for (int method = 0; method < 2; method++) {
+        int count[6] = { 0 };
+        for (int k = 0; k < 600000; k++) {
+            int a[3] = { 0, 1, 2 };
+            if (method == 0) shuffle(a, 3); else naive_shuffle(a, 3);
+            char key[4] = { (char)('0' + a[0]), (char)('0' + a[1]), (char)('0' + a[2]), 0 };
+            for (int o = 0; o < 6; o++) if (strcmp(key, orders[o]) == 0) count[o]++;
+        }
+        printf("%-13s", method == 0 ? "Fisher-Yates:" : "naive:");
+        for (int o = 0; o < 6; o++) printf(" %s=%6d", orders[o], count[o]);
+        printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+hand 1: K♠ 3♥ 2♦ 2♣ 6♦
+hand 2: 9♠ K♣ 3♠ 7♦ 8♥
+hand 3: 8♣ 6♣ 9♣ 2♥ 5♦
+hand 4: 4♠ K♦ 7♠ 7♥ T♦
+Fisher-Yates: 012= 99896 021= 99836 102= 99717 120=100070 201=100203 210=100278
+naive:        012= 88441 021=111093 102=111484 120=111158 201= 88967 210= 88857
+```
+
+</Run>
+
+Fisher–Yates gives about 100,000 of each order. The naive shuffle gives three orders noticeably more often (5 in 27 paths, about 18.5%, against 4 in 27, about 14.8%), a bias that real card games and lotteries have shipped by mistake.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A human-friendly duration
+
+Write `void format_duration(long long seconds, char *out, size_t size)` that turns a number of seconds into text like `3 days, 4 hours, 5 minutes` (omit zero parts, use singular for 1, say `0 seconds` for zero, and handle negative values with an `ago` suffix). Then use `gmtime` and `strftime` to print the date and time 1,000,000,000 seconds after the start of 1970 and how long ago that was from a fixed "now" of 1797336000 (15 December 2026).
+
+<details>
+<summary>Show a solution</summary>
+
+The function peels off the largest unit first with `/` and `%`, and appends each non-zero part with `snprintf` at the current end of the buffer, keeping track of how much room is left.
+
+<Run title="format_duration">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+void format_duration(long long seconds, char *out, size_t size) {
+    static const struct { const char *name; long long secs; } units[] = {
+        { "year", 31536000 }, { "day", 86400 }, { "hour", 3600 }, { "minute", 60 }, { "second", 1 } };
+    int ago = seconds < 0;
+    unsigned long long s = ago ? 0ULL - (unsigned long long)seconds : (unsigned long long)seconds;
+    size_t len = 0;
+    out[0] = '\0';
+    for (int i = 0; i < 5 && len < size; i++) {
+        unsigned long long n = s / (unsigned long long)units[i].secs;
+        s %= (unsigned long long)units[i].secs;
+        if (n == 0) continue;
+        len += (size_t)snprintf(out + len, size - len, "%s%llu %s%s", len ? ", " : "", n, units[i].name, n == 1 ? "" : "s");
+    }
+    if (len == 0) snprintf(out, size, "0 seconds");
+    else if (ago && len < size) snprintf(out + len, size - len, " ago");
+}
+
+int main(void) {
+    long long tests[] = { 0, 1, 61, 3600, 273900, 90061, -3725, 31536000LL * 2 + 86400 };
+    char buf[96];
+    for (int i = 0; i < 8; i++) {
+        format_duration(tests[i], buf, sizeof buf);
+        printf("%12lld s -> %s\n", tests[i], buf);
+    }
+    time_t billion = 1000000000, now = 1797336000;
+    struct tm t = *gmtime(&billion);
+    char when[64];
+    strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S UTC", &t);
+    format_duration((long long)difftime(billion, now), buf, sizeof buf);
+    printf("one billion seconds: %s, which was %s\n", when, buf);
+    return 0;
+}
+```
+
+```text
+           0 s -> 0 seconds
+           1 s -> 1 second
+          61 s -> 1 minute, 1 second
+        3600 s -> 1 hour
+      273900 s -> 3 days, 4 hours, 5 minutes
+       90061 s -> 1 day, 1 hour, 1 minute, 1 second
+       -3725 s -> 1 hour, 2 minutes, 5 seconds ago
+    63158400 s -> 2 years, 1 day
+one billion seconds: 2001-09-09 01:46:40 UTC, which was 25 years, 103 days, 10 hours, 13 minutes, 20 seconds ago
+```
+
+</Run>
+
+Converting a negative `long long` to its size uses `0ULL - (unsigned long long)seconds`, which works even for the most negative value, where `-seconds` would overflow. Years here are 365 days, which is fine for a rough description but not for calendar maths; use `mktime` for that.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Parse 64-bit values portably
+
+Write `bool parse_i64(const char *s, int64_t *out)` using `strtoimax` from `inttypes.h`, which rejects empty input, trailing junk and values that don't fit in `int64_t`. Test it on the largest and smallest `int64_t` values, one past each, and some bad input, and print the results with the `PRId64` macro.
+
+<details>
+<summary>Show a solution</summary>
+
+`strtoimax` returns an `intmax_t`, which is at least 64 bits. Checking both `errno` and the range against `INT64_MIN` and `INT64_MAX` keeps the function correct even on a system where `intmax_t` is wider.
+
+<Run title="parse_i64 with strtoimax">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <ctype.h>
+
+bool parse_i64(const char *s, int64_t *out) {
+    while (isspace((unsigned char)*s)) s++;
+    if (*s == '\0') return false;
+    char *end;
+    errno = 0;
+    intmax_t v = strtoimax(s, &end, 10);
+    if (end == s || *end != '\0') return false;
+    if (errno == ERANGE || v < INT64_MIN || v > INT64_MAX) return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+int main(void) {
+    const char *tests[] = { "9223372036854775807", "9223372036854775808", "-9223372036854775808",
+                            "-9223372036854775809", "  42", "42 ", "0x10", "", "-0" };
+    for (int i = 0; i < 9; i++) {
+        int64_t v;
+        if (parse_i64(tests[i], &v)) printf("%-24s ok  %" PRId64 "\n", tests[i], v);
+        else printf("%-24s rejected\n", tests[i]);
+    }
+    printf("INT64_MAX = %" PRId64 ", UINT64_MAX = %" PRIu64 "\n", INT64_MAX, UINT64_MAX);
+    return 0;
+}
+```
+
+```text
+9223372036854775807      ok  9223372036854775807
+9223372036854775808      rejected
+-9223372036854775808     ok  -9223372036854775808
+-9223372036854775809     rejected
+  42                     ok  42
+42                       rejected
+0x10                     rejected
+                         rejected
+-0                       ok  0
+INT64_MAX = 9223372036854775807, UINT64_MAX = 18446744073709551615
+```
+
+</Run>
+
+`"42 "` is rejected because of the trailing space; whether that's right depends on your input format, and the function makes the choice explicit. `"0x10"` is rejected because base 10 was requested, so parsing stops at the `x`.
+
+</details>
+</div>
