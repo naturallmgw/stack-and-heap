@@ -1,0 +1,534 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Operators and expressions"
+track: f
+num: 3
+module: f3
+meta: Foundations · Beginner · about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Operators turn values into new values: arithmetic, comparisons, logic and the bitwise operators that systems code lives on. This lesson covers what each one does, which ones run first, which ones stop early, and the few expressions whose result C and C++ refuse to define."
+next:
+  href: lessons/cpp-refs/
+  label: "Next: from C to C++"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Bits and precedence
+
+<Fig name="f3-bits" wide caption="<b>Left:</b> the bitwise operators applied to two bytes. AND keeps bits that are 1 in both, OR keeps bits that are 1 in either, XOR keeps bits that differ, NOT flips every bit, and the shifts slide the bits along. <b>Right:</b> the precedence table, from the operators that bind tightest at the top to the loosest at the bottom. Note that <code>&amp;</code>, <code>^</code> and <code>|</code> sit below <code>==</code>, a leftover from early C that still causes bugs." />
+
+Three ideas carry this lesson:
+
+1. **An expression has a value and a type.** `7 / 2` is the `int` 3; `7 / 2.0` is the `double` 3.5; `x > 0` is the `int` 1 or 0 in C (a `bool` in C++). The types of the operands decide which operation runs.
+2. **Precedence decides grouping, not timing.** `a + b * c` groups as `a + (b * c)`. But in `f() + g()`, the language does not say whether `f` or `g` runs first. Only `&&`, `||`, `?:` and the comma operator promise an order.
+3. **Bitwise operators let one integer hold many yes-or-no flags.** Setting, clearing, toggling and testing bits with `|`, `&`, `^` and `~` is how file permissions, hardware registers and network protocols are written.
+
+## <span class="sec-tag">The theory</span>Every operator you'll use
+
+### Arithmetic
+
+`+ - * /` work as you expect, with two traps. On integers, `/` drops the fraction (truncating towards zero), and `%` gives the remainder with the **sign of the left operand**: `-7 % 3` is -1, not 2. Dividing an integer by zero, or computing `INT_MIN / -1`, is undefined behaviour.
+
+`++` and `--` add or subtract one. Prefix `++i` changes `i` and gives the new value; postfix `i++` changes `i` and gives the old value. On their own as a statement there is no difference. Inside a larger expression the difference matters, and changing the same variable twice in one expression is undefined.
+
+### Assignment
+
+`=` stores a value and is itself an expression whose value is what was stored, which is why `a = b = 0` works and why `if (x = 5)` compiles (and is always true). Compound assignments `+= -= *= /= %= &= |= ^= <<= >>=` combine an operation with the store.
+
+### Comparisons and logic
+
+`== != < <= > >=` give 1 or 0. `!` turns any non-zero value into 0 and 0 into 1, so `!!x` normalises a value to 0 or 1.
+
+`&&` and `||` **short-circuit**: the right side runs only if it can still change the answer. That makes guards like `p != NULL && p->count > 0` safe, because `p->count` is never evaluated when `p` is null.
+
+### Bitwise
+
+| Operation | Expression | Example on `flags` |
+|---|---|---|
+| Set bit n | `x \| (1u << n)` | `flags \|= READ;` |
+| Clear bit n | `x & ~(1u << n)` | `flags &= ~WRITE;` |
+| Toggle bit n | `x ^ (1u << n)` | `flags ^= EXEC;` |
+| Test bit n | `(x >> n) & 1u` or `x & (1u << n)` | `if (flags & READ)` |
+
+Do bit work on **unsigned** types. Shifting a negative number left is undefined in C (C++20 defined it), shifting a negative number right is implementation-defined, and shifting any value by its width or more (`1u << 32` for a 32-bit `unsigned`) is undefined everywhere.
+
+### The other operators
+
+`?:` picks one of two values: `max = a > b ? a : b;`. Only the chosen side is evaluated. The comma operator evaluates the left side, throws it away, and gives the right side; you'll mostly see it in `for (i = 0, j = n - 1; i < j; i++, j--)`. `sizeof` gives a size in bytes and does not evaluate its operand: `sizeof(i++)` does not increment `i`.
+
+### Precedence and associativity
+
+The figure lists the levels. A few rules cover nearly every case: unary operators bind tighter than binary ones; `* / %` before `+ -`; shifts before comparisons; comparisons before the bitwise operators (the trap); `&&` before `||`; assignment last. Operators of the same level group left to right, except unary operators, `?:` and assignments, which group right to left, so `a = b = c` means `a = (b = c)`.
+
+When in doubt, add brackets. They cost nothing, and the next reader won't need the table.
+
+### Order of evaluation
+
+Precedence says how an expression is grouped, not when each part runs. In `f() + g() * h()`, the multiplication happens before the addition, but the three calls can run in any order. Two consequences:
+
+- Don't rely on the order of side effects inside one expression. `printf("%d %d", i++, i++)` and `i = i++ + 1` are undefined behaviour in C (C++17 fixed some cases, but not all).
+- The sequenced operators are `&&`, `||`, `?:` and the comma operator: their left side is completely finished before the right side starts. A full statement ending in `;` is also fully finished before the next one.
+
+<Callout kind="core">
+"Unspecified" means the compiler may pick any of the allowed orders and need not tell you. "Undefined" means the program has no meaning at all and the compiler may assume it never happens. Core 6 explains how optimisers exploit the difference.
+</Callout>
+
+## <span class="sec-tag">The code</span>Operators in practice
+
+<Run title="1. Division, remainder and the sign rule">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    printf(" 7 / 3 = %d,  7 %% 3 = %d\n",  7 / 3,  7 % 3);
+    printf("-7 / 3 = %d, -7 %% 3 = %d\n", -7 / 3, -7 % 3);
+    printf(" 7 / -3 = %d, 7 %% -3 = %d\n", 7 / -3, 7 % -3);
+
+    // a remainder that is always 0..n-1, for clock or array arithmetic
+    int n = 5;
+    for (int i = -3; i <= 3; i += 3)
+        printf("wrap(%2d) = %d\n", i, ((i % n) + n) % n);
+
+    int seconds = 3725;
+    printf("%d s = %d h %d min %d s\n", seconds, seconds / 3600, seconds / 60 % 60, seconds % 60);
+    return 0;
+}
+```
+
+```text
+ 7 / 3 = 2,  7 % 3 = 1
+-7 / 3 = -2, -7 % 3 = -1
+ 7 / -3 = -2, 7 % -3 = 1
+wrap(-3) = 2
+wrap( 0) = 0
+wrap( 3) = 3
+3725 s = 1 h 2 min 5 s
+```
+
+</Run>
+
+The rule that ties them together is `(a / b) * b + a % b == a`, always. Since `/` truncates towards zero, `%` must take the sign of `a`. When you need a result from 0 to n − 1, as in the wrap example, add `n` and take the remainder again.
+
+<Run title="2. Prefix, postfix and compound assignment">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int i = 5;
+    int a = i++;     // a gets 5, then i becomes 6
+    int b = ++i;     // i becomes 7, then b gets 7
+    printf("a = %d, b = %d, i = %d\n", a, b, i);
+
+    int x = 10;
+    x += 5;  printf("x += 5  -> %d\n", x);
+    x *= 2;  printf("x *= 2  -> %d\n", x);
+    x %= 7;  printf("x %%= 7  -> %d\n", x);
+    x <<= 3; printf("x <<= 3 -> %d\n", x);
+
+    int p, q;
+    p = q = 42;      // assignment is right-associative and has a value
+    printf("p = %d, q = %d\n", p, q);
+    return 0;
+}
+```
+
+```text
+a = 5, b = 7, i = 7
+x += 5  -> 15
+x *= 2  -> 30
+x %= 7  -> 2
+x <<= 3 -> 16
+p = 42, q = 42
+```
+
+</Run>
+
+<Run title="3. Short-circuiting keeps guards safe">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+
+int loud(const char *name, int value) {
+    printf("  evaluated %s\n", name);
+    return value;
+}
+
+int main(void) {
+    printf("0 && b:\n");
+    if (loud("a", 0) && loud("b", 1)) printf("  true\n"); else printf("  false\n");
+    printf("1 || b:\n");
+    if (loud("a", 1) || loud("b", 0)) printf("  true\n"); else printf("  false\n");
+
+    int values[] = {4, 8, 15};
+    int *p = NULL;
+    // p->... would crash, but && never gets there
+    if (p != NULL && p[0] > 0) printf("positive\n"); else printf("p is null, skipped safely\n");
+    p = values;
+    if (p != NULL && p[0] > 0) printf("p[0] = %d is positive\n", p[0]);
+
+    int x = 7;
+    printf("!x = %d, !!x = %d, x > 3 = %d\n", !x, !!x, x > 3);
+    return 0;
+}
+```
+
+```text
+0 && b:
+  evaluated a
+  false
+1 || b:
+  evaluated a
+  true
+p is null, skipped safely
+p[0] = 4 is positive
+!x = 0, !!x = 1, x > 3 = 1
+```
+
+</Run>
+
+<Run title="4. Flags: set, clear, toggle and test">
+
+```c
+#include <stdio.h>
+
+enum { BOLD = 1u << 0, ITALIC = 1u << 1, UNDERLINE = 1u << 2, STRIKE = 1u << 3 };
+
+void show(unsigned style) {
+    printf("0x%X:", style);
+    if (style & BOLD)      printf(" bold");
+    if (style & ITALIC)    printf(" italic");
+    if (style & UNDERLINE) printf(" underline");
+    if (style & STRIKE)    printf(" strike");
+    printf("\n");
+}
+
+int main(void) {
+    unsigned style = 0;
+    style |= BOLD | UNDERLINE;   show(style);   // set two bits
+    style &= ~UNDERLINE;         show(style);   // clear one
+    style ^= ITALIC;             show(style);   // toggle on
+    style ^= ITALIC;             show(style);   // toggle off
+
+    unsigned x = 0xCA;           // 11001010
+    printf("x >> 4 = 0x%X, x & 0xF = 0x%X\n", x >> 4, x & 0xFu);
+    printf("x << 4 = 0x%X, ~x & 0xFF = 0x%X\n", x << 4, ~x & 0xFFu);
+    return 0;
+}
+```
+
+```text
+0x5: bold underline
+0x1: bold
+0x3: bold italic
+0x1: bold
+x >> 4 = 0xC, x & 0xF = 0xA
+x << 4 = 0xCA0, ~x & 0xFF = 0x35
+```
+
+</Run>
+
+`x >> 4` and `x & 0xF` split a byte into its high and low halves (nibbles): this is how hex digits, colour channels and packed fields are pulled apart. `~x` flips all 32 bits, so we mask with `0xFF` to keep only the byte we care about.
+
+<Run title="5. The precedence trap" check="nowarn">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    unsigned flags = 0x4;
+    unsigned mask = 0x4;
+
+    if (flags & mask == 0)      // means flags & (mask == 0)  ->  flags & 0
+        printf("looks clear (wrong)\n");
+    else
+        printf("first test: not clear\n");
+
+    if ((flags & mask) == 0)    // what was meant
+        printf("clear\n");
+    else
+        printf("second test: bit is set\n");
+
+    int a = 1, b = 2, c = 3;
+    printf("a + b << c   = %d\n", a + b << c);     // (a + b) << c = 24
+    printf("a + (b << c) = %d\n", a + (b << c));   // 17
+    printf("a < b < c with c = 0: %d\n", a < b < 0);  // (1 < 2) < 0 -> 1 < 0 -> 0
+    return 0;
+}
+```
+
+```text
+first test: not clear
+second test: bit is set
+a + b << c   = 24
+a + (b << c) = 17
+a < b < c with c = 0: 0
+```
+
+</Run>
+
+The first `if` happened to give the right answer for these values, which is what makes the bug dangerous: it only shows up for some inputs. GCC warns `suggest parentheses around comparison in operand of '&'` with `-Wall`, and the live run shows the message. `a < b < c` is not a range check in C or C++; write `a < b && b < c`.
+
+<Run title="6. Order of evaluation is not left to right">
+
+```c
+#include <stdio.h>
+
+int f(void) { printf("f "); return 1; }
+int g(void) { printf("g "); return 2; }
+int h(void) { printf("h "); return 3; }
+
+int main(void) {
+    int r = f() + g() * h();     // multiply before add, but calls in any order
+    printf("-> %d\n", r);
+
+    int t = (f(), g(), h());     // comma operator: strictly left to right
+    printf("-> %d\n", t);
+
+    int x = 0;
+    int y = x > 0 ? f() : g();   // only the chosen side runs
+    printf("-> %d\n", y);
+    return 0;
+}
+```
+
+```text
+f g h -> 7
+f g h -> 3
+g -> 2
+```
+
+</Run>
+
+GCC happened to call `f`, `g`, `h` in order here. Another compiler, or the same one with other flags, may not. Code that only works for one order is a portability bug waiting to happen.
+
+<Callout kind="warn" title="Expressions that mean nothing">
+`i = i++;`, `a[i] = i++;` and `printf("%d %d", i, i++);` change and read the same variable without a sequence point between them. In C that is undefined behaviour. GCC flags most of them with `-Wsequence-point` (part of `-Wall`). Split them into separate statements.
+</Callout>
+
+## <span class="sec-tag">Build it</span>A file-permission tool
+
+Unix stores a file's permissions in nine bits: read, write and execute for the owner, the group and everyone else. `chmod 750` sets them from octal digits; `ls -l` shows them as `rwxr-x---`. This tool converts both ways with bit masks.
+
+<Run title="7. Project: rwx to octal and back">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+// one bit per permission, owner bits highest: rwx rwx rwx
+unsigned from_text(const char *s) {          // "rwxr-x---" -> 0750
+    unsigned mode = 0;
+    for (int i = 0; i < 9; i++) {
+        mode <<= 1;                          // make room for the next bit
+        if (s[i] != '-') mode |= 1u;
+    }
+    return mode;
+}
+
+void to_text(unsigned mode, char out[10]) {  // 0750 -> "rwxr-x---"
+    const char *letters = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++) {
+        unsigned bit = 1u << (8 - i);
+        out[i] = (mode & bit) ? letters[i] : '-';
+    }
+    out[9] = '\0';
+}
+
+int can(unsigned mode, int who, char what) {  // who: 0 owner, 1 group, 2 other
+    int shift = (2 - who) * 3 + (what == 'r' ? 2 : what == 'w' ? 1 : 0);
+    return (mode >> shift) & 1u;
+}
+
+int main(void) {
+    const char *tests[] = {"rwxr-x---", "rw-r--r--", "rwxrwxrwx"};
+    for (int i = 0; i < 3; i++)
+        printf("%s -> %03o\n", tests[i], from_text(tests[i]));
+
+    unsigned mode = 0640;
+    char text[10];
+    to_text(mode, text);
+    printf("%03o -> %s\n", mode, text);
+
+    mode |= 0100;                 // chmod u+x
+    mode &= ~0040u;               // chmod g-r
+    to_text(mode, text);
+    printf("after u+x, g-r: %03o %s\n", mode, text);
+    printf("group can read? %s, owner can execute? %s\n",
+           can(mode, 1, 'r') ? "yes" : "no", can(mode, 0, 'x') ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+rwxr-x--- -> 750
+rw-r--r-- -> 644
+rwxrwxrwx -> 777
+640 -> rw-r-----
+after u+x, g-r: 700 rwx------
+group can read? no, owner can execute? yes
+```
+
+</Run>
+
+Each octal digit is exactly three bits, which is why permissions are written in octal: `7` is `rwx`, `5` is `r-x`, `0` is `---`. A leading `0` makes a C literal octal, so `0640` is the same number `chmod 640` sets.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What is -7 % 3 in C and C++?", o:["2","-1","1","-2"], a:1, w:"Integer division truncates towards zero (-7 / 3 is -2), and the remainder takes the sign of the left operand: -7 - (-2 × 3) = -1."},
+{q:"int i = 3; int j = i++ * 2; What are i and j?", o:["i = 4, j = 8","i = 4, j = 6","i = 3, j = 6","Undefined behaviour"], a:1, w:"Postfix ++ gives the old value, 3, to the multiplication, then i becomes 4."},
+{q:"How does flags & MASK == 0 group?", o:["(flags & MASK) == 0","flags & (MASK == 0)","It is a syntax error","It depends on the compiler"], a:1, w:"== has higher precedence than &, so the comparison happens first. Always bracket bit tests."},
+{q:"if (p && p->n > 0) is safe when p is NULL because…", o:["NULL pointers read as 0","&& skips the right side when the left side is false","The compiler adds a check","It is not safe"], a:1, w:"&& short-circuits. When p is null the left side is false, so p->n is never evaluated."},
+{q:"Which line is undefined behaviour?", o:["x = y++;","x = x + 1;","x = x++;","x += y;"], a:2, w:"x = x++ modifies x twice with no sequence point in between. The others change x once."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Powers of two
+
+Write `is_power_of_two(unsigned x)` without a loop. Hint: look at the bits of `x` and `x - 1`.
+
+<details>
+<summary>Show a solution</summary>
+
+A power of two has exactly one 1 bit. Subtracting 1 turns that bit off and every bit below it on, so `x & (x - 1)` is 0 exactly when `x` has a single 1 bit. Zero needs its own check.
+
+<Run title="Power of two">
+
+```c
+#include <stdio.h>
+#include <stdbool.h>
+
+bool is_power_of_two(unsigned x) {
+    return x != 0 && (x & (x - 1)) == 0;
+}
+
+int main(void) {
+    unsigned tests[] = {0, 1, 2, 3, 64, 96, 1024, 4294967295u};
+    for (int i = 0; i < 8; i++)
+        printf("%u: %s\n", tests[i], is_power_of_two(tests[i]) ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+0: no
+1: yes
+2: yes
+3: no
+64: yes
+96: no
+1024: yes
+4294967295: no
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Count the 1 bits
+
+Write `popcount(unsigned x)` that counts the bits set to 1. Try two ways: shifting through all bits, and the trick of clearing the lowest 1 bit each time.
+
+<details>
+<summary>Show a solution</summary>
+
+`x &= x - 1` clears the lowest set bit, so the second loop runs once per 1 bit rather than once per bit. GCC and Clang also offer `__builtin_popcount`, which compiles to a single instruction on modern CPUs, and C23 adds `stdc_count_ones` in `<stdbit.h>`.
+
+<Run title="Popcount three ways">
+
+```c
+#include <stdio.h>
+
+int popcount_shift(unsigned x) {
+    int n = 0;
+    while (x) { n += x & 1u; x >>= 1; }
+    return n;
+}
+
+int popcount_clear(unsigned x) {
+    int n = 0;
+    while (x) { x &= x - 1; n++; }
+    return n;
+}
+
+int main(void) {
+    unsigned tests[] = {0, 1, 0xFF, 0xCA, 0x80000001u, 0xFFFFFFFFu};
+    for (int i = 0; i < 6; i++)
+        printf("0x%08X: %2d %2d %2d\n", tests[i], popcount_shift(tests[i]),
+               popcount_clear(tests[i]), __builtin_popcount(tests[i]));
+    return 0;
+}
+```
+
+```text
+0x00000000:  0  0  0
+0x00000001:  1  1  1
+0x000000FF:  8  8  8
+0x000000CA:  4  4  4
+0x80000001:  2  2  2
+0xFFFFFFFF: 32 32 32
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Pack a colour
+
+A 24-bit colour is stored as `0xRRGGBB`. Write `pack(r, g, b)` and the three functions that pull each channel back out, then make a colour 50% brighter, capping each channel at 255.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Packed colours">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+
+uint32_t pack(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint32_t)r << 16 | (uint32_t)g << 8 | b;
+}
+uint8_t red(uint32_t c)   { return (c >> 16) & 0xFF; }
+uint8_t green(uint32_t c) { return (c >> 8) & 0xFF; }
+uint8_t blue(uint32_t c)  { return c & 0xFF; }
+
+uint8_t brighten(uint8_t v) {
+    unsigned x = v * 3u / 2u;          // work in unsigned int, then cap
+    return x > 255 ? 255 : (uint8_t)x;
+}
+
+int main(void) {
+    uint32_t teal = pack(0x20, 0xB2, 0xAA);
+    printf("teal = #%06X (r %d, g %d, b %d)\n", teal, red(teal), green(teal), blue(teal));
+    uint32_t light = pack(brighten(red(teal)), brighten(green(teal)), brighten(blue(teal)));
+    printf("50%% brighter = #%06X\n", light);
+    return 0;
+}
+```
+
+```text
+teal = #20B2AA (r 32, g 178, b 170)
+50% brighter = #30FFFF
+```
+
+</Run>
+
+The casts to `uint32_t` before shifting matter: a `uint8_t` is promoted to `int`, and shifting a large value into the sign bit of an `int` is undefined. `|` binds more loosely than `<<`, so no extra brackets are needed in `pack`, though adding them does no harm.
+
+</details>
+</div>

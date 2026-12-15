@@ -324,7 +324,7 @@ summary{cursor:pointer;font:700 13px var(--mono);letter-spacing:.06em;text-trans
 .cb.out::before{content:"Output";display:flex;align-items:center;height:30px;padding-left:16px;font:700 11px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:#8b93b0;background:none}
 .cb.out[data-live]::before{content:"Output from Compiler Explorer"}
 .cb.out pre,.cb.out .astro-code{padding-top:8px}
-.cb.out .astro-code span{color:#d6dcf0!important}
+.cb.out .astro-code span,.cb.out code{color:#d6dcf0!important}
 .cb.out.err .astro-code span,.cb.out.err code{color:#ff8fa3!important}
 .ex{margin:22px 0;padding:6px 20px 18px;border:1px solid var(--line);border-radius:16px;background:var(--panel)}
 .ex h4 span{display:inline-block;margin-right:10px;font:700 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--on);background:var(--tc);border-radius:6px;padding:3px 8px;vertical-align:2px}
