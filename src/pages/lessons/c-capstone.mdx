@@ -654,54 +654,54 @@ On this test the arena is several times faster, mostly because it makes 800 call
 
 Here is the whole language in one file: the lexer from Step 1, the full parser, and the evaluator. Read it in the order of the picture. Every `+`, `-` and `*` goes through `__builtin_add_overflow` and friends (GCC and Clang; C23 adds the same thing as `ckd_add` in `stdckdint.h`), because overflowing a signed integer is undefined behaviour in C, and an interpreter must never let its user's program trigger UB. A step counter stops endless loops.
 
-The program below runs four small Tally programs from standard input. The last one computes factorials until 64-bit integers run out, so the interpreter stops it with an error instead of printing a wrong number.
+The program below runs four small Tally programs from standard input. Tally ignores indentation, so the input here is written without it; in your own files, indent blocks as you would in C. The last one computes factorials until 64-bit integers run out, so the interpreter stops it with an error instead of printing a wrong number.
 
 <Run title="5. Project: the Tally interpreter" stdin='# Tally: count primes below 100 by trial division
 let n = 2
 let count = 0
 while n < 100
-  let d = 2
-  let prime = 1
-  while d * d <= n
-    if n % d == 0
-      prime = 0
-    end
-    d = d + 1
-  end
-  count = count + prime
-  n = n + 1
+let d = 2
+let prime = 1
+while d * d <= n
+if n % d == 0
+prime = 0
+end
+d = d + 1
+end
+count = count + prime
+n = n + 1
 end
 print "primes below 100:", count
 # greatest common divisor, by Euclid
 let a = 1071
 let b = 462
 while b != 0
-  let t = a % b
-  a = b
-  b = t
+let t = a % b
+a = b
+b = t
 end
 print "gcd(1071, 462) =", a
 # Collatz steps from 27
 let x = 27
 let s = 0
 while x != 1
-  if x % 2 == 0
-    x = x / 2
-  else
-    x = 3 * x + 1
-  end
-  s = s + 1
+if x % 2 == 0
+x = x / 2
+else
+x = 3 * x + 1
+end
+s = s + 1
 end
 print "27 reaches 1 after", s, "steps"
 # factorials until 64-bit integers run out
 let i = 1
 let f = 1
 while i <= 25
-  f = f * i
-  if i % 5 == 0
-    print "factorial", i, "=", f
-  end
-  i = i + 1
+f = f * i
+if i % 5 == 0
+print "factorial", i, "=", f
+end
+i = i + 1
 end
 print "never printed"'>
 
@@ -1090,7 +1090,7 @@ int main(void) {
 ```
 
 ```text
-[218 tokens, 121 nodes, 34160 bytes of arena]
+[218 tokens, 121 nodes, 32112 bytes of arena]
 primes below 100: 25
 gcd(1071, 462) = 21
 27 reaches 1 after 111 steps
