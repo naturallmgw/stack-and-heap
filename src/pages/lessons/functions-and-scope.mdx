@@ -1,0 +1,609 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Functions and scope"
+track: f
+num: 5
+module: f5
+meta: Foundations · Beginner · about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Functions let you name a piece of work and use it again. This lesson covers declarations and definitions, how arguments are copied in, how values come back, where variables live and for how long, recursion, and how header files let one program span many source files."
+next:
+  href: lessons/arrays-and-strings/
+  label: "Next: arrays and C strings"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Frames, scope and lifetime
+
+<Fig name="f5-frames" wide caption="<b>Left:</b> every call gets a fresh <b>stack frame</b> holding its own parameters and locals, so the three calls of <code>fact</code> each have their own <code>n</code>. Frames are removed in the reverse order they were made. <b>Right:</b> where each kind of variable lives and how long it exists. <i>Scope</i> is where a name can be used; <i>lifetime</i> is how long the memory behind it stays valid." />
+
+Three ideas carry this lesson:
+
+1. **C passes everything by value.** A function receives copies of its arguments. Changing a parameter changes the copy, never the caller's variable. To let a function change something of yours, you pass its address (Foundations 7), or in C++ a reference (C++ 1).
+2. **Scope and lifetime are different questions.** A `static` local is visible only inside its function but lives for the whole program. A local in `main` lives a long time but is invisible to every other function. Mixing the two ideas up causes the worst bug in this lesson: returning a pointer to a local.
+3. **A declaration promises; a definition delivers.** `int square(int x);` tells the compiler a function exists. The body is its definition. Headers hold declarations so that many `.c` files can call code defined once, somewhere else.
+
+## <span class="sec-tag">The theory</span>How functions work
+
+### Declaring and defining
+
+```c
+double average(const int *values, int count);   // declaration (prototype)
+
+double average(const int *values, int count) {   // definition
+    long sum = 0;
+    for (int i = 0; i < count; i++) sum += values[i];
+    return count > 0 ? (double)sum / count : 0.0;
+}
+```
+
+The compiler reads a file once, top to bottom, so a function must be declared before it is called. Either define it above its first use or put a prototype near the top. A function that takes nothing is written `int f(void)` in C; an empty list `int f()` meant "unknown arguments" before C23, so always write `void`. In C++, `f()` and `f(void)` mean the same thing.
+
+### Arguments and return values
+
+Arguments are evaluated (in an unspecified order), converted to the parameter types, and copied into the new frame. `return expr;` converts `expr` to the return type and hands it back. A function returning `void` returns nothing; falling off the end of a non-void function and then using the result is undefined behaviour, and `-Wall` warns about it. `main` is the exception: reaching its end returns 0.
+
+To return several values, return a `struct` (C 2) or pass pointers to where the results should go (Foundations 7).
+
+### Scope
+
+| Scope | Where the name is visible |
+|---|---|
+| Block | from its declaration to the closing `}` of its block |
+| Function parameter | the whole function body |
+| File | from its declaration to the end of the source file |
+
+An inner name **shadows** an outer one with the same name. That's legal and almost always a mistake, so compile with `-Wshadow` while learning.
+
+### Storage duration and linkage
+
+- **Automatic**: ordinary locals and parameters. Created when the block is entered, destroyed when it ends. Not initialised unless you do it.
+- **Static**: globals and `static` locals. Created before `main` starts, destroyed when the program ends, and set to zero if you don't initialise them.
+- **Allocated**: memory from `malloc`, which lives until you `free` it (C 1).
+
+`static` on a **global** does something different: it gives the name **internal linkage**, so it's invisible to other source files. Use it for helpers that are private to one file. `extern int total;` declares a global defined in another file.
+
+### Recursion
+
+A recursive function calls itself on a smaller problem until it reaches a **base case** that needs no further call. Each call adds a frame, so very deep recursion exhausts the stack (typically 8 MB on Linux), and the program crashes with a stack overflow. When the depth can grow with the input, prefer a loop.
+
+### Header files
+
+```c
+// mathx.h: the interface
+#ifndef MATHX_H
+#define MATHX_H
+int gcd(int a, int b);
+#endif
+```
+
+A header holds declarations, type definitions and macros: everything a caller needs to know, and nothing that creates storage or code. The **include guard** (`#ifndef … #define … #endif`, or `#pragma once`) stops the contents being seen twice when one header is included from two places. The `.c` file with the same name holds the definitions and includes its own header, so the compiler checks that the two agree.
+
+<Callout kind="core">
+When a function is called on x86-64 Linux, the first six integer or pointer arguments go in registers (<code>rdi</code>, <code>rsi</code>, <code>rdx</code>, <code>rcx</code>, <code>r8</code>, <code>r9</code>), the return value comes back in <code>rax</code>, and the <code>call</code> instruction pushes the return address onto the stack. The frame in the picture is the space the function reserves below that address. This agreement is the <b>calling convention</b>, and it's what lets code from different compilers call each other. Core 4 takes it apart.
+</Callout>
+
+## <span class="sec-tag">The code</span>Functions in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer.
+
+<Run title="1. Prototypes, definitions and return values">
+
+```c
+#include <stdio.h>
+
+// Prototypes: main can call these before their bodies appear.
+int square(int x);
+double average(const int *values, int count);
+void line(char c, int n);
+
+int main(void) {
+    int data[] = {3, 9, 4, 8};
+    printf("square(7) = %d\n", square(7));
+    printf("average = %.2f\n", average(data, 4));
+    line('=', 20);
+    printf("average of nothing = %.2f\n", average(data, 0));
+    return 0;
+}
+
+int square(int x) { return x * x; }
+
+double average(const int *values, int count) {
+    if (count <= 0) return 0.0;          // guard first
+    long sum = 0;
+    for (int i = 0; i < count; i++) sum += values[i];
+    return (double)sum / count;
+}
+
+void line(char c, int n) {              // void: nothing to return
+    for (int i = 0; i < n; i++) putchar(c);
+    putchar('\n');
+}
+```
+
+```text
+square(7) = 49
+average = 6.00
+====================
+average of nothing = 0.00
+```
+
+</Run>
+
+<Run title="2. Pass by value: the caller's variable doesn't change">
+
+```c
+#include <stdio.h>
+
+void try_to_double(int n) {
+    n = n * 2;                       // changes the copy only
+    printf("  inside: n = %d\n", n);
+}
+
+void really_double(int *p) {          // receives an address instead
+    *p = *p * 2;                     // changes what p points at
+}
+
+int main(void) {
+    int x = 21;
+    try_to_double(x);
+    printf("after try_to_double: x = %d\n", x);
+    really_double(&x);
+    printf("after really_double: x = %d\n", x);
+    return 0;
+}
+```
+
+```text
+  inside: n = 42
+after try_to_double: x = 21
+after really_double: x = 42
+```
+
+</Run>
+
+`really_double` previews Foundations 7: passing `&x` gives the function the address of `x`, and `*p` reaches back into the caller's frame. Arrays look like an exception, because a function can change the caller's array elements. It isn't one: what gets copied is a pointer to the first element.
+
+<Run title="3. Scope, shadowing and static locals" flags="-Wshadow" check="nowarn">
+
+```c
+#include <stdio.h>
+
+int count = 100;                     // file scope
+
+int next_id(void) {
+    static int id = 0;               // created once, keeps its value between calls
+    return ++id;
+}
+
+int main(void) {
+    printf("count = %d\n", count);
+    {
+        int count = 5;               // shadows the global inside this block
+        printf("  inner count = %d\n", count);
+    }
+    printf("count = %d again\n", count);
+
+    for (int i = 0; i < 3; i++)
+        printf("id %d\n", next_id());
+
+    int i = 42;                      // a different i: the loop's i ended with the loop
+    printf("i = %d\n", i);
+    return 0;
+}
+```
+
+```text
+count = 100
+  inner count = 5
+count = 100 again
+id 1
+id 2
+id 3
+i = 42
+```
+
+</Run>
+
+Compiled with `-Wshadow`, GCC warns that the inner `count` shadows the global, which is exactly what you want to hear about. A `static` local is how a function remembers something between calls, but it also makes the function harder to test and unsafe to call from two threads at once.
+
+<Run title="4. Recursion and the stack">
+
+```c
+#include <stdio.h>
+
+unsigned long long fact(int n) {
+    if (n <= 1) return 1;            // base case
+    return n * fact(n - 1);          // smaller problem
+}
+
+int depth = 0;
+long fib_calls = 0;
+long fib(int n) {                    // a bad recursion: it repeats work
+    fib_calls++;
+    return n < 2 ? n : fib(n - 1) + fib(n - 2);
+}
+
+void show(int n) {                   // print on the way down and on the way back up
+    printf("%*senter %d\n", depth * 2, "", n);
+    depth++;
+    if (n > 0) show(n - 1);
+    depth--;
+    printf("%*sleave %d\n", depth * 2, "", n);
+}
+
+int main(void) {
+    for (int n = 0; n <= 20; n += 5)
+        printf("%2d! = %llu\n", n, fact(n));
+    show(2);
+    long f25 = fib(25);              // call first: argument order is unspecified
+    printf("fib(25) = %ld took %ld calls\n", f25, fib_calls);
+    return 0;
+}
+```
+
+```text
+ 0! = 1
+ 5! = 120
+10! = 3628800
+15! = 1307674368000
+20! = 2432902008176640000
+enter 2
+  enter 1
+    enter 0
+    leave 0
+  leave 1
+leave 2
+fib(25) = 75025 took 242785 calls
+```
+
+</Run>
+
+Why the separate `f25` line? Written as `printf(..., fib(25), fib_calls)`, GCC reads `fib_calls` before calling `fib` and prints 0 calls, because the order arguments are evaluated in is unspecified. `show` makes the frames visible: each call enters before the one below it and leaves after it. `fib` is the warning. Each call makes two more, so the number of calls grows like the answer itself; a loop that keeps the last two values does the same job in 25 steps.
+
+<Run title="5. The dangling pointer: never return the address of a local" check="nowarn">
+
+```c
+#include <stdio.h>
+
+int *bad(void) {
+    int local = 42;
+    return &local;                   // local dies when bad() returns
+}
+
+int *good_static(void) {
+    static int kept = 42;            // static storage: lives for the whole program
+    return &kept;
+}
+
+void fill(int *out) {                // or let the caller own the memory
+    *out = 42;
+}
+
+int main(void) {
+    int *p = good_static();
+    printf("static: %d\n", *p);
+
+    int mine;
+    fill(&mine);
+    printf("caller-owned: %d\n", mine);
+
+    int *q = bad();
+    printf("dangling pointer is %s\n", q == NULL ? "NULL (GCC replaced it)" : "not NULL");
+    return 0;
+}
+```
+
+```text
+static: 42
+caller-owned: 42
+dangling pointer is NULL (GCC replaced it)
+```
+
+</Run>
+
+GCC warns `function returns address of local variable` and, at `-O2`, actually returns `NULL` from `bad`, so any use crashes instead of quietly reading garbage. Other compilers or settings return the real, dead address. Either way, using it is undefined behaviour.
+
+<Run title="6. Many files in one: a header, its source and a user">
+
+```c
+/* ---------- temp.h ---------- */
+#ifndef TEMP_H
+#define TEMP_H
+double c_to_f(double c);
+double f_to_c(double f);
+int conversions_done(void);
+#endif
+
+/* ---------- temp.c ---------- */
+/* #include "temp.h" */
+static int done = 0;                 // private to temp.c: internal linkage
+
+double c_to_f(double c) { done++; return c * 9.0 / 5.0 + 32.0; }
+double f_to_c(double f) { done++; return (f - 32.0) * 5.0 / 9.0; }
+int conversions_done(void) { return done; }
+
+/* ---------- main.c ---------- */
+#include <stdio.h>
+/* #include "temp.h" */
+
+int main(void) {
+    printf("100 C = %.1f F\n", c_to_f(100));
+    printf("-40 F = %.1f C\n", f_to_c(-40));
+    printf("98.6 F = %.1f C\n", f_to_c(98.6));
+    printf("%d conversions\n", conversions_done());
+    return 0;
+}
+```
+
+```text
+100 C = 212.0 F
+-40 F = -40.0 C
+98.6 F = 37.0 C
+3 conversions
+```
+
+</Run>
+
+Compiler Explorer takes one file, so the three files are joined here with banners. On your own machine you'd save them separately and build with `gcc main.c temp.c -o temp`. Each `.c` file is compiled on its own into an object file, then the linker joins them (C 5 and Core 2 go deeper). `main.c` never sees `done`: because it's `static`, the only way in is through `conversions_done`.
+
+## <span class="sec-tag">Build it</span>A small math library
+
+The module project is a library with a header, an implementation file with private helpers, and a test program that checks every function. Writing the checks first is a habit worth starting now.
+
+<Run title="7. Project: mathlib.h, mathlib.c and its tests">
+
+```c
+/* ---------- mathlib.h ---------- */
+#ifndef MATHLIB_H
+#define MATHLIB_H
+#include <stdbool.h>
+long ml_gcd(long a, long b);
+long ml_lcm(long a, long b);
+long ml_ipow(long base, unsigned exp);
+bool ml_is_prime(long n);
+double ml_sqrt(double x);            // Newton's method, no <math.h>
+#endif
+
+/* ---------- mathlib.c ---------- */
+/* #include "mathlib.h" */
+static long labs_(long v) { return v < 0 ? -v : v; }   // private helper
+
+long ml_gcd(long a, long b) {        // Euclid: gcd(a, b) = gcd(b, a mod b)
+    a = labs_(a); b = labs_(b);
+    while (b != 0) { long t = a % b; a = b; b = t; }
+    return a;
+}
+long ml_lcm(long a, long b) {
+    if (a == 0 || b == 0) return 0;
+    return labs_(a / ml_gcd(a, b) * b);    // divide first to avoid overflow
+}
+long ml_ipow(long base, unsigned exp) {     // fast power: square and halve
+    long result = 1;
+    while (exp > 0) {
+        if (exp & 1u) result *= base;
+        base *= base;
+        exp >>= 1;
+    }
+    return result;
+}
+bool ml_is_prime(long n) {
+    if (n < 2) return false;
+    if (n % 2 == 0) return n == 2;
+    for (long d = 3; d * d <= n; d += 2)
+        if (n % d == 0) return false;
+    return true;
+}
+double ml_sqrt(double x) {
+    if (x <= 0) return 0;
+    double g = x > 1 ? x / 2 : 1;
+    for (int i = 0; i < 40; i++) g = (g + x / g) / 2;   // halves the error each step, and more
+    return g;
+}
+
+/* ---------- test.c ---------- */
+#include <stdio.h>
+/* #include "mathlib.h" */
+static int passed = 0, failed = 0;
+static void check(bool ok, const char *what) {
+    if (ok) passed++; else { failed++; printf("FAIL: %s\n", what); }
+}
+static bool near(double a, double b) { return a - b < 1e-12 && b - a < 1e-12; }
+
+int main(void) {
+    check(ml_gcd(48, 18) == 6, "gcd(48, 18)");
+    check(ml_gcd(-12, 8) == 4, "gcd with a negative");
+    check(ml_gcd(7, 0) == 7, "gcd(7, 0)");
+    check(ml_lcm(4, 6) == 12, "lcm(4, 6)");
+    check(ml_ipow(2, 10) == 1024, "2^10");
+    check(ml_ipow(3, 0) == 1, "3^0");
+    check(ml_ipow(-2, 3) == -8, "(-2)^3");
+    check(ml_is_prime(2) && ml_is_prime(97) && !ml_is_prime(1) && !ml_is_prime(91), "primes");
+    check(near(ml_sqrt(2) * ml_sqrt(2), 2.0), "sqrt(2) squared");
+    check(near(ml_sqrt(144), 12.0), "sqrt(144)");
+
+    printf("primes below 30:");
+    for (long n = 0; n < 30; n++) if (ml_is_prime(n)) printf(" %ld", n);
+    printf("\nsqrt(2) = %.15f\n", ml_sqrt(2));
+    printf("%d passed, %d failed\n", passed, failed);
+    return failed != 0;              // non-zero exit tells a build script something broke
+}
+```
+
+```text
+primes below 30: 2 3 5 7 11 13 17 19 23 29
+sqrt(2) = 1.414213562373095
+10 passed, 0 failed
+```
+
+</Run>
+
+Every public name starts with `ml_`. C has one global namespace for functions, so a prefix is how libraries avoid clashing with each other. The helper `labs_` is `static`, so it can't clash with anything outside `mathlib.c`, including the standard `labs`. Returning `failed != 0` from `main` makes the program usable in a build script: exit code 0 means all tests passed.
+
+## Check yourself
+
+<Quiz q={[
+{q:"void inc(int n) { n++; } … int x = 5; inc(x); What is x afterwards?", o:["5","6","Undefined","It does not compile"], a:0, w:"C passes by value. inc changes its own copy of n, and x is untouched."},
+{q:"How many times is a static local variable initialised?", o:["Every time the function is called","Once, before its first use, and it keeps its value between calls","Never: it holds garbage","Once per thread"], a:1, w:"A static local has static storage duration: it is created once and keeps its value for the life of the program."},
+{q:"What does static do to a function defined at file scope?", o:["Makes it run faster","Makes it callable only from the same source file","Makes it keep its locals between calls","Nothing"], a:1, w:"On a file-scope name, static means internal linkage: other source files can't see it."},
+{q:"Why is returning &local from a function a bug?", o:["Addresses can't be returned","The local is destroyed when the function returns, so the pointer dangles","It returns a copy, not the address","It is fine if the variable is an int"], a:1, w:"Automatic variables end with their block. Using the returned pointer is undefined behaviour."},
+{q:"What does an include guard prevent?", o:["The header being found","Recursion","The header's contents being processed twice in one source file","Linking errors between files"], a:2, w:"#ifndef / #define / #endif makes the second inclusion of the same header expand to nothing."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Swap that works
+
+Write `swap(int *a, int *b)` that exchanges two ints, and show that the caller's variables really change. Then explain in one sentence why `swap(int a, int b)` can't work.
+
+<details>
+<summary>Show a solution</summary>
+
+The function needs the addresses of the caller's variables so it can write into them. A version taking plain ints would swap its own copies and leave the caller's alone.
+
+<Run title="Swap">
+
+```c
+#include <stdio.h>
+
+void swap(int *a, int *b) {
+    int t = *a;
+    *a = *b;
+    *b = t;
+}
+
+int main(void) {
+    int x = 1, y = 2;
+    swap(&x, &y);
+    printf("x = %d, y = %d\n", x, y);
+    int v[] = {5, 4, 3, 2, 1};
+    for (int i = 0, j = 4; i < j; i++, j--) swap(&v[i], &v[j]);
+    for (int i = 0; i < 5; i++) printf("%d ", v[i]);
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+x = 2, y = 1
+1 2 3 4 5
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Recursive and iterative
+
+Write `sum_digits(unsigned n)` twice, once recursively and once with a loop, and `reverse_print(unsigned n)` that prints the digits backwards using recursion only.
+
+<details>
+<summary>Show a solution</summary>
+
+The base case for digits is `n < 10`. To print digits forwards recursively, recurse first and print after; to print them backwards, print first.
+
+<Run title="Digits, two ways">
+
+```c
+#include <stdio.h>
+
+unsigned sum_rec(unsigned n) {
+    return n < 10 ? n : n % 10 + sum_rec(n / 10);
+}
+
+unsigned sum_loop(unsigned n) {
+    unsigned s = 0;
+    for (; n > 0; n /= 10) s += n % 10;
+    return s;
+}
+
+void forwards(unsigned n) {
+    if (n >= 10) forwards(n / 10);
+    putchar('0' + n % 10);
+}
+
+void backwards(unsigned n) {
+    putchar('0' + n % 10);
+    if (n >= 10) backwards(n / 10);
+}
+
+int main(void) {
+    unsigned tests[] = {0, 7, 1234, 90210};
+    for (int i = 0; i < 4; i++) {
+        unsigned n = tests[i];
+        printf("%u: sums %u and %u, forwards ", n, sum_rec(n), sum_loop(n));
+        forwards(n);
+        printf(", backwards ");
+        backwards(n);
+        printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+0: sums 0 and 0, forwards 0, backwards 0
+7: sums 7 and 7, forwards 7, backwards 7
+1234: sums 10 and 10, forwards 1234, backwards 4321
+90210: sums 12 and 12, forwards 90210, backwards 01209
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A counter module
+
+Write a tiny module with `counter_add(int)`, `counter_total(void)` and `counter_reset(void)`. The running total must be impossible to change from outside the module except through those functions.
+
+<details>
+<summary>Show a solution</summary>
+
+Make the total a `static` global in the module's `.c` file. Other files see only the three functions declared in the header. This is how C does encapsulation, long before classes.
+
+<Run title="Counter module">
+
+```c
+/* ---------- counter.h ---------- */
+void counter_add(int n);
+int counter_total(void);
+void counter_reset(void);
+
+/* ---------- counter.c ---------- */
+static int total = 0;      // no other file can name this
+static int adds = 0;
+void counter_add(int n) { total += n; adds++; }
+int counter_total(void) { return total; }
+void counter_reset(void) { total = 0; adds = 0; }
+
+/* ---------- main.c ---------- */
+#include <stdio.h>
+int main(void) {
+    for (int i = 1; i <= 10; i++) counter_add(i);
+    printf("total %d\n", counter_total());
+    counter_reset();
+    counter_add(-3);
+    printf("after reset and add(-3): %d\n", counter_total());
+    return 0;
+}
+```
+
+```text
+total 55
+after reset and add(-3): -3
+```
+
+</Run>
+
+</details>
+</div>

@@ -1,0 +1,653 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Control flow"
+track: f
+num: 4
+module: f4
+meta: Foundations · Beginner · about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A program runs top to bottom until something changes the path: a choice, a loop, a jump. This lesson covers if and else, switch and its fall-through, the three loops, break and continue, nested loops and the one place goto still earns its keep."
+next:
+  href: lessons/functions-and-scope/
+  label: "Next: functions and scope"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Four shapes of control
+
+<Fig name="f4-flow" wide caption="The four shapes every program is built from. <b>if/else</b> picks one of two paths. <b>while</b> tests first, so its body can run zero times. <b>do…while</b> tests last, so its body always runs once. <b>for</b> is a while loop with its start, test and step written on one line." />
+
+Three ideas carry this lesson:
+
+1. **A condition is any scalar value.** Zero (or a null pointer) is false and everything else is true. `if (count)` means `if (count != 0)`, and `while (*p)` means "until the byte at `p` is zero".
+2. **Every loop is a test plus a jump back.** `while`, `do…while` and `for` differ only in where the test sits and where the start and step are written. Pick the one whose shape matches the problem.
+3. **Keep each path obvious.** Braces on every branch, one exit condition you can say in words, and no clever tricks with fall-through. Most control-flow bugs are a missing brace, an off-by-one bound or a `switch` case that falls into the next one.
+
+## <span class="sec-tag">The theory</span>Choices, loops and jumps
+
+### if and else
+
+```c
+if (score >= 90) {
+    grade = 'A';
+} else if (score >= 80) {
+    grade = 'B';
+} else {
+    grade = 'C';
+}
+```
+
+The conditions are tested in order and the first true one wins, so put the narrowest test first. `else if` is not a keyword; it is an `else` whose single statement happens to be another `if`.
+
+Without braces, `if` controls exactly one statement. That is the source of two classic bugs: adding a second line that looks controlled but isn't, and the **dangling else**, where an `else` binds to the nearest `if` regardless of indentation. Always write the braces.
+
+### switch
+
+```c
+switch (cmd) {
+case 'q':
+    running = 0;
+    break;
+case 'h':
+case '?':               // two labels, one action
+    show_help();
+    break;
+default:
+    printf("unknown command\n");
+}
+```
+
+`switch` compares an **integer** value (including `char` and enum values) against constant labels and jumps to the match. Execution then runs on through the following cases until a `break`: this is **fall-through**. It's useful when several labels share code, and a bug everywhere else. GCC's `-Wimplicit-fallthrough` (in `-Wextra`) warns about it, and C23 and C++17 let you write `[[fallthrough]];` to say it is deliberate. You can't `switch` on strings or floating-point numbers; use an `if` chain.
+
+### The three loops
+
+| Loop | Test | Use it when |
+|---|---|---|
+| `while (cond) body` | before each pass | you don't know how many passes, and zero is possible |
+| `do body while (cond);` | after each pass | the body must run at least once, such as asking for input |
+| `for (init; cond; step) body` | before each pass | you are counting or walking through something |
+
+A `for` loop is exactly `init; while (cond) { body; step; }`, except that `continue` still runs `step`. Any of the three parts may be empty: `for (;;)` loops forever. Since C99, a variable declared in `init` (`for (int i = 0; ...)`) exists only inside the loop.
+
+### break, continue and nested loops
+
+`break` leaves the innermost loop or `switch`. `continue` skips the rest of the body and goes to the next test (in a `for`, to the step first). Neither reaches past the innermost loop, so leaving two nested loops at once needs a flag, a function you can `return` from, or `goto`.
+
+### goto
+
+`goto label;` jumps to `label:` in the same function. Unstructured jumps make code hard to follow, which is why it's rarely used. The accepted exception in C is **cleanup on error**: when a function opens several resources, each failure jumps forward to a label that releases what has been opened so far. You'll see this pattern all over the Linux kernel. C++ has destructors for that job, so `goto` is almost never needed there.
+
+<Callout kind="core">
+To the processor there are no loops, only compare instructions and jumps. A `while` loop compiles to a test, a conditional jump past the body, the body, and an unconditional jump back. Optimisers often rotate it into the `do…while` shape (test at the bottom), which saves one jump per pass. A dense `switch` often becomes a <b>jump table</b>: an array of addresses indexed by the case value, so picking a case costs the same whether there are 3 or 300. Core 7 shows both in real assembly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Control flow in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer. Programs that read input come with sample input already filled in.
+
+<Run title="1. if, else if and the order of tests">
+
+```c
+#include <stdio.h>
+
+char grade(int score) {
+    if (score < 0 || score > 100) {
+        return '?';              // reject bad input first
+    } else if (score >= 90) {
+        return 'A';
+    } else if (score >= 80) {
+        return 'B';
+    } else if (score >= 70) {
+        return 'C';
+    } else {
+        return 'F';
+    }
+}
+
+int main(void) {
+    int scores[] = {95, 90, 89, 72, 40, 101, -3};
+    for (int i = 0; i < 7; i++)
+        printf("%4d -> %c\n", scores[i], grade(scores[i]));
+    return 0;
+}
+```
+
+```text
+  95 -> A
+  90 -> A
+  89 -> B
+  72 -> C
+  40 -> F
+ 101 -> ?
+  -3 -> ?
+```
+
+</Run>
+
+Each `return` ends the function, so this could be written without the `else`s. Many people prefer that style, called **early return**: handle the odd cases first and leave the main path unindented.
+
+<Run title="2. switch, fall-through and default">
+
+```c
+#include <stdio.h>
+
+const char *kind(char c) {
+    switch (c) {
+    case 'a': case 'e': case 'i': case 'o': case 'u':
+        return "vowel";
+    case ' ':
+    case '\t':
+        return "space";
+    default:
+        if (c >= '0' && c <= '9') return "digit";
+        return "other";
+    }
+}
+
+int main(void) {
+    const char *s = "C is 52";
+    for (int i = 0; s[i] != '\0'; i++)
+        printf("'%c' %s\n", s[i], kind(s[i]));
+
+    int day = 3, spoken = 0;
+    switch (day) {          // deliberate fall-through: count down the days left
+    case 1: spoken++;
+    /* fall through */
+    case 2: spoken++;
+    /* fall through */
+    case 3: spoken++;
+    /* fall through */
+    case 4: spoken++;
+    }
+    printf("from day %d, %d days to go\n", day, spoken);
+    return 0;
+}
+```
+
+```text
+'C' other
+' ' space
+'i' vowel
+'s' other
+' ' space
+'5' digit
+'2' digit
+from day 3, 2 days to go
+```
+
+</Run>
+
+The comment `/* fall through */` is one of the spellings GCC accepts to silence `-Wimplicit-fallthrough`. In new code, `[[fallthrough]];` says the same thing in a way every compiler understands.
+
+<Run title="3. while, do-while and for side by side">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int n = 0;
+    while (n < 3) {               // test first
+        printf("while %d\n", n);
+        n++;
+    }
+
+    n = 10;
+    do {                          // body first: runs once even though n >= 3
+        printf("do-while %d\n", n);
+    } while (n < 3);
+
+    for (int i = 0; i < 3; i++)   // start; test; step on one line
+        printf("for %d\n", i);
+
+    int digits = 0;
+    for (unsigned v = 90210; v != 0; v /= 10)   // the step can be anything
+        digits++;
+    printf("90210 has %d digits\n", digits);
+    return 0;
+}
+```
+
+```text
+while 0
+while 1
+while 2
+do-while 10
+for 0
+for 1
+for 2
+90210 has 5 digits
+```
+
+</Run>
+
+<Run title="4. break and continue">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int data[] = {4, -1, 7, 0, 9, -5, 3, 42, 8};
+    int n = sizeof data / sizeof data[0];
+
+    int sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (data[i] < 0) continue;     // skip negatives, keep going
+        if (data[i] == 42) {
+            printf("found the stop value at index %d\n", i);
+            break;                     // leave the loop now
+        }
+        sum += data[i];
+    }
+    printf("sum before the stop value, ignoring negatives: %d\n", sum);
+
+    // Is 97 prime? Stop at the first divisor.
+    int p = 97, prime = 1;
+    for (int d = 2; d * d <= p; d++) {
+        if (p % d == 0) { prime = 0; break; }
+    }
+    printf("%d is %s\n", p, prime ? "prime" : "not prime");
+    return 0;
+}
+```
+
+```text
+found the stop value at index 7
+sum before the stop value, ignoring negatives: 23
+97 is prime
+```
+
+</Run>
+
+The prime test stops at `d * d <= p` because any divisor bigger than the square root pairs with one smaller than it. For 97 that's 8 tests instead of 95.
+
+<Run title="5. Nested loops and leaving both at once">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    // A multiplication table: the inner loop runs fully for each outer pass.
+    for (int r = 1; r <= 4; r++) {
+        for (int c = 1; c <= 6; c++)
+            printf("%4d", r * c);
+        printf("\n");
+    }
+
+    // Find two numbers in the list that add up to a target.
+    int v[] = {8, 3, 11, 5, 14, 2};
+    int n = 6, target = 16, found = 0;
+    for (int i = 0; i < n && !found; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (v[i] + v[j] == target) {
+                printf("%d + %d = %d (indexes %d and %d)\n", v[i], v[j], target, i, j);
+                found = 1;
+                break;          // leaves the inner loop; the flag stops the outer one
+            }
+        }
+    }
+    if (!found) printf("no pair adds to %d\n", target);
+    return 0;
+}
+```
+
+```text
+   1   2   3   4   5   6
+   2   4   6   8  10  12
+   3   6   9  12  15  18
+   4   8  12  16  20  24
+11 + 5 = 16 (indexes 2 and 3)
+```
+
+</Run>
+
+The inner loop starts at `j = i + 1`, so each pair is checked once and no number is paired with itself. `break` only leaves the inner loop; the `!found` in the outer test is what stops the outer one. Program 6 shows the other way out of deep nesting.
+
+<Run title="6. goto for cleanup in C">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+// Opens three resources; any failure releases exactly what was opened.
+int process(int fail_at) {
+    int result = -1;
+    char *a = NULL, *b = NULL, *c = NULL;
+
+    a = malloc(100);
+    if (!a || fail_at == 1) goto out;
+    printf("  got a\n");
+
+    b = malloc(200);
+    if (!b || fail_at == 2) goto out;
+    printf("  got b\n");
+
+    c = malloc(300);
+    if (!c || fail_at == 3) goto out;
+    printf("  got c, doing the work\n");
+    result = 0;
+
+out:                       // one exit: free(NULL) is allowed and does nothing
+    free(c);
+    free(b);
+    free(a);
+    return result;
+}
+
+int main(void) {
+    for (int f = 0; f <= 3; f++) {
+        printf("fail at step %d:\n", f);
+        printf("  result %d\n", process(f));
+    }
+    return 0;
+}
+```
+
+```text
+fail at step 0:
+  got a
+  got b
+  got c, doing the work
+  result 0
+fail at step 1:
+  result -1
+fail at step 2:
+  got a
+  result -1
+fail at step 3:
+  got a
+  got b
+  result -1
+```
+
+</Run>
+
+`fail_at` stands in for a real failure such as a file that won't open. The point is the shape: one label at the end, every pointer starts as `NULL`, and `free(NULL)` is defined to do nothing, so the cleanup code doesn't need to know how far the function got.
+
+<Callout kind="warn" title="Classic control-flow bugs">
+<b>Semicolon after the test:</b> <code>while (i &lt; n);</code> loops forever on an empty body. <b>Assignment instead of comparison:</b> <code>if (x = 0)</code> sets x and is always false; <code>-Wall</code> warns. <b>Off by one:</b> <code>for (i = 0; i &lt;= n; i++)</code> touches one element too many. <b>Missing break</b> in a <code>switch</code>. <b>Unsigned countdown:</b> <code>for (unsigned i = n - 1; i &gt;= 0; i--)</code> never ends, because an unsigned value is always &gt;= 0.
+</Callout>
+
+## <span class="sec-tag">Build it</span>A number-guessing game
+
+The module project puts everything together: a `do…while` for each guess (you always guess at least once), an `if` chain for the hints, and an outer loop that asks whether to play again. Real games seed the random numbers from the clock with `srand(time(NULL))`. Here we use a small generator with a fixed seed, so the run is repeatable. The sample input plays two rounds by halving the range each time, the strategy that finds any number from 1 to 100 in at most 7 guesses.
+
+<Run title="7. Project: guess the number, with play-again" stdin="50
+25
+37
+31
+34
+32
+33
+y
+50
+25
+37
+31
+28
+29
+n
+">
+
+```c
+#include <stdio.h>
+
+static unsigned long state = 2024;           // fixed seed: same game every run
+int random_between(int lo, int hi) {         // a tiny linear congruential generator
+    state = state * 1103515245u + 12345u;
+    return lo + (int)((state / 65536) % (unsigned long)(hi - lo + 1));
+}
+
+int read_int(int *out) {                     // returns 0 at end of input
+    return scanf("%d", out) == 1;
+}
+
+int main(void) {
+    char again = 'y';
+    int round = 0;
+    while (again == 'y' || again == 'Y') {
+        int secret = random_between(1, 100), guess, tries = 0;
+        printf("Round %d: I'm thinking of a number from 1 to 100.\n", ++round);
+        do {
+            printf("Your guess: ");
+            if (!read_int(&guess)) { printf("\nno more input, bye\n"); return 0; }
+            printf("%d\n", guess);
+            tries++;
+            if (guess < secret)      printf("  higher\n");
+            else if (guess > secret) printf("  lower\n");
+        } while (guess != secret);
+        printf("  got it in %d %s!\n", tries, tries == 1 ? "try" : "tries");
+
+        printf("Play again? (y/n) ");
+        if (scanf(" %c", &again) != 1) again = 'n';   // the space skips the newline
+        printf("%c\n", again);
+    }
+    printf("Thanks for playing %d %s.\n", round, round == 1 ? "round" : "rounds");
+    return 0;
+}
+```
+
+```text
+Round 1: I'm thinking of a number from 1 to 100.
+Your guess: 50
+  lower
+Your guess: 25
+  higher
+Your guess: 37
+  lower
+Your guess: 31
+  higher
+Your guess: 34
+  lower
+Your guess: 32
+  higher
+Your guess: 33
+  got it in 7 tries!
+Play again? (y/n) y
+Round 2: I'm thinking of a number from 1 to 100.
+Your guess: 50
+  lower
+Your guess: 25
+  higher
+Your guess: 37
+  lower
+Your guess: 31
+  lower
+Your guess: 28
+  higher
+Your guess: 29
+  got it in 6 tries!
+Play again? (y/n) n
+Thanks for playing 2 rounds.
+```
+
+</Run>
+
+Two details are worth stealing. `read_int` checks the return value of `scanf`, so the game stops cleanly when input runs out instead of looping forever on the last value. And `" %c"` has a space before `%c`, which tells `scanf` to skip the newline left over from the previous number; without it, `again` would read `'\n'` and the game would end at once. Change the seed or edit the input to play your own game.
+
+## Check yourself
+
+<Quiz q={[
+{q:"How many times does the body of do { ... } while (0); run?", o:["0","1","It loops forever","It does not compile"], a:1, w:"do…while tests after the body, so the body always runs once, even when the condition is false from the start."},
+{q:"In a switch, what happens after a matching case runs if there is no break?", o:["The switch ends","Execution continues into the next case's code","The default case runs","The compiler reports an error"], a:1, w:"That is fall-through. Code keeps running through the following labels until a break or the end of the switch."},
+{q:"Which loop never ends?", o:["for (int i = 0; i < 10; i++)","for (unsigned i = 9; i >= 0; i--)","while (n > 0) n /= 2;","for (int i = 10; i > 0; i -= 3)"], a:1, w:"An unsigned value is never negative, so i >= 0 is always true. After 0, i-- wraps to 4294967295."},
+{q:"In a for loop, where does continue go next?", o:["Back to the init part","To the step, then the test","Out of the loop","To the next statement after continue"], a:1, w:"continue skips the rest of the body. In a for loop, the step still runs before the next test."},
+{q:"Which is a common, accepted use of goto in C?", o:["Replacing all loops","Jumping into the middle of another function","Jumping to one cleanup label at the end of a function on error","Breaking out of a switch"], a:2, w:"A single forward jump to a cleanup label keeps error handling in one place. goto can't leave its function, and break already handles switch."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>FizzBuzz without repeated tests
+
+Print the numbers 1 to 15, but print `Fizz` for multiples of 3, `Buzz` for multiples of 5 and `FizzBuzz` for multiples of both. Test each divisibility only once per number.
+
+<details>
+<summary>Show a solution</summary>
+
+Store the two tests in variables, then let the `if` chain read them. The "both" case must come first, or the "multiple of 3" branch would catch 15.
+
+<Run title="FizzBuzz">
+
+```c
+#include <stdio.h>
+#include <stdbool.h>
+
+int main(void) {
+    for (int i = 1; i <= 15; i++) {
+        bool by3 = i % 3 == 0, by5 = i % 5 == 0;
+        if (by3 && by5)  printf("FizzBuzz\n");
+        else if (by3)    printf("Fizz\n");
+        else if (by5)    printf("Buzz\n");
+        else             printf("%d\n", i);
+    }
+    return 0;
+}
+```
+
+```text
+1
+2
+Fizz
+4
+Buzz
+Fizz
+7
+8
+Fizz
+Buzz
+11
+Fizz
+13
+14
+FizzBuzz
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Collatz steps
+
+Starting from n, repeat: if n is even, halve it; if odd, make it 3n + 1. Stop at 1. For each n from 1 to 10, print how many steps it takes, and report which n needs the most.
+
+<details>
+<summary>Show a solution</summary>
+
+A `while` loop fits, because you don't know in advance how many steps there will be (and for n = 1 there are none). Use `unsigned long` for the running value: the numbers climb much higher than the starting point.
+
+<Run title="Collatz steps">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int best = 1, best_steps = 0;
+    for (int start = 1; start <= 10; start++) {
+        unsigned long n = start;
+        int steps = 0;
+        while (n != 1) {
+            n = (n % 2 == 0) ? n / 2 : 3 * n + 1;
+            steps++;
+        }
+        printf("%2d: %2d steps\n", start, steps);
+        if (steps > best_steps) { best_steps = steps; best = start; }
+    }
+    printf("most steps: %d (%d steps)\n", best, best_steps);
+    return 0;
+}
+```
+
+```text
+ 1:  0 steps
+ 2:  1 steps
+ 3:  7 steps
+ 4:  2 steps
+ 5:  5 steps
+ 6:  8 steps
+ 7: 16 steps
+ 8:  3 steps
+ 9: 19 steps
+10:  6 steps
+most steps: 9 (19 steps)
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A menu loop
+
+Write a calculator that reads commands like `+ 5`, `* 3`, `- 2` and applies each to a running total that starts at 0. `c` clears the total, `q` quits, anything else prints an error. Use `switch`.
+
+<details>
+<summary>Show a solution</summary>
+
+The outer loop is `for (;;)`, left with `break` when the user quits or input ends. Unknown commands are rejected before reading a number, so a stray letter doesn't swallow the next command. The `switch` then applies one operation per pass. Note `" %c"` again, to skip spaces and newlines before each command.
+
+<Run title="Menu calculator" stdin="+ 5
+* 3
+- 2
+x
+/ 0
+/ 4
+c
++ 7
+q
+">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    double total = 0, v;
+    char op;
+    for (;;) {
+        if (scanf(" %c", &op) != 1) break;      // end of input
+        if (op == 'q') break;
+        if (op == 'c') { total = 0; printf("cleared\n"); continue; }
+        if (op != '+' && op != '-' && op != '*' && op != '/') {
+            printf("unknown command '%c'\n", op);
+            continue;
+        }
+        if (scanf("%lf", &v) != 1) { printf("expected a number\n"); break; }
+        switch (op) {
+        case '+': total += v; break;
+        case '-': total -= v; break;
+        case '*': total *= v; break;
+        case '/':
+            if (v == 0) { printf("can't divide by zero\n"); continue; }
+            total /= v;
+            break;
+        }
+        printf("%c %g -> %g\n", op, v, total);
+    }
+    printf("final total %g\n", total);
+    return 0;
+}
+```
+
+```text
++ 5 -> 5
+* 3 -> 15
+- 2 -> 13
+unknown command 'x'
+can't divide by zero
+/ 4 -> 3.25
+cleared
++ 7 -> 7
+final total 7
+```
+
+</Run>
+
+</details>
+</div>

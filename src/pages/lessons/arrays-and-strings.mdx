@@ -1,0 +1,579 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Arrays and C strings"
+track: f
+num: 6
+module: f6
+meta: Foundations · Beginner · about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "An array is a row of same-typed values side by side in memory, and a C string is just an array of characters that ends in a zero byte. This lesson covers indexing and bounds, multidimensional arrays, the string functions, and the difference between a char array and a string literal."
+next:
+  href: lessons/pointers/
+  label: "Next: pointers"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Rows of bytes
+
+<Fig name="f6-arrays" wide caption="<b>Top:</b> an array's elements sit next to each other, so <code>a[i]</code> is found by adding <code>i × sizeof(int)</code> to the start address. Nothing stops you from reading <code>a[5]</code>; it's simply undefined. <b>Bottom left:</b> a <code>char</code> array holding a string has one extra byte, the terminating <code>'\0'</code>. <b>Bottom right:</b> a pointer to a string literal points into read-only memory." />
+
+Three ideas carry this lesson:
+
+1. **An array is a fixed number of elements in one block.** Its size is part of its type (`int[5]`) and can't change. Indexes run from 0 to size − 1, and **C never checks them**. Going past the end is undefined behaviour, the cause of most security holes in C programs.
+2. **A C string is a `char` array ending in `'\0'`.** Every string function finds the end by walking to that zero byte. Forget it, or overwrite it, and functions read on into whatever memory follows.
+3. **Arrays turn into pointers when you pass them.** A function receives the address of the first element, not a copy of the array, and it can't tell how long the array is. So you always pass the length alongside.
+
+## <span class="sec-tag">The theory</span>Arrays, then strings
+
+### Declaring and initialising
+
+```c
+int scores[5];                     // 5 ints, values unknown (if local)
+int primes[5] = {2, 3, 5, 7, 11};  // all five set
+int zeros[100] = {0};              // first set to 0, the rest are zero-filled too
+int days[] = {31, 28, 31};         // size counted from the list: 3
+int sparse[10] = {[2] = 7, [9] = 1}; // designated initialisers (C99): others are 0
+```
+
+The number of elements is `sizeof arr / sizeof arr[0]`, but only where the array itself is in scope. Arrays can't be assigned with `=` or compared with `==`; copy them with a loop or `memcpy`, compare with a loop or `memcmp`.
+
+### Bounds
+
+`arr[i]` means "start at `arr`, move forward `i` elements". If `i` is negative or ≥ the size, you're reading or writing someone else's memory. Sometimes it crashes; more often it silently changes another variable or the return address, which is how buffer-overflow attacks work. Compile with `-fsanitize=address` while you learn and every out-of-bounds access is reported (Foundations 9).
+
+### Multidimensional arrays
+
+```c
+int grid[3][4];        // 3 rows of 4 ints, stored row after row (row-major)
+grid[1][2] = 5;        // row 1, column 2
+```
+
+A 2-D array is an array of arrays. The rows are stored one after another, so walking the last index in the inner loop visits memory in order, which is much faster for large arrays (C++ 15 shows why). When you pass one to a function, every size except the first must be known: `void show(int g[][4], int rows)`.
+
+### Strings
+
+| Function (`<string.h>`) | What it does | Watch out for |
+|---|---|---|
+| `strlen(s)` | counts characters before `'\0'` | walks the whole string each call |
+| `strcpy(dst, src)` | copies including `'\0'` | no size check at all |
+| `strncpy(dst, src, n)` | copies at most n bytes | may leave dst without `'\0'` |
+| `strcat(dst, src)` | appends | no size check |
+| `strcmp(a, b)` | negative, 0 or positive, by dictionary order | `==` compares addresses, not text |
+| `strchr(s, c)`, `strstr(s, t)` | find a character or substring | return NULL when not found |
+| `snprintf(dst, n, fmt, ...)` | formatted write, always terminated | the safe way to build strings |
+
+C 3 is a whole module on doing strings safely; for now, use `snprintf` to build strings and always know how big your buffer is.
+
+### Char arrays versus string literals
+
+`char s[] = "hello";` creates a 6-byte array and copies the text into it: you own it and may change it. `const char *p = "hello";` makes `p` point at the literal itself, which lives in read-only memory and must not be changed. C lets you leave out the `const`, for historical reasons; C++ doesn't. Always write it.
+
+<Callout kind="core">
+Arrays and pointers are different types, but in almost every expression an array's name <b>decays</b> to a pointer to its first element. That's why <code>a[i]</code> is defined as <code>*(a + i)</code>, and why the odd-looking <code>i[a]</code> also works. The three exceptions are <code>sizeof a</code>, <code>&amp;a</code>, and a string literal used to initialise a <code>char</code> array. Foundations 7 builds on this, and Core 3 shows where each kind of array actually lives in memory.
+</Callout>
+
+## <span class="sec-tag">The code</span>Arrays and strings in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer.
+
+<Run title="1. Declaring, counting and walking an array">
+
+```c
+#include <stdio.h>
+
+#define COUNT(a) (sizeof (a) / sizeof (a)[0])
+
+int main(void) {
+    int primes[] = {2, 3, 5, 7, 11, 13};
+    int zeros[8] = {0};
+    int sparse[6] = {[1] = 10, [4] = 40};
+
+    printf("primes has %zu elements, %zu bytes\n", COUNT(primes), sizeof primes);
+
+    int sum = 0, max = primes[0];
+    for (size_t i = 0; i < COUNT(primes); i++) {
+        sum += primes[i];
+        if (primes[i] > max) max = primes[i];
+    }
+    printf("sum %d, max %d\n", sum, max);
+
+    printf("zeros:");
+    for (size_t i = 0; i < COUNT(zeros); i++) printf(" %d", zeros[i]);
+    printf("\nsparse:");
+    for (size_t i = 0; i < COUNT(sparse); i++) printf(" %d", sparse[i]);
+    printf("\n");
+
+    for (size_t i = 0, j = COUNT(primes) - 1; i < j; i++, j--) {   // reverse in place
+        int t = primes[i]; primes[i] = primes[j]; primes[j] = t;
+    }
+    printf("reversed:");
+    for (size_t i = 0; i < COUNT(primes); i++) printf(" %d", primes[i]);
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+primes has 6 elements, 24 bytes
+sum 41, max 13
+zeros: 0 0 0 0 0 0 0 0
+sparse: 0 10 0 0 40 0
+reversed: 13 11 7 5 3 2
+```
+
+</Run>
+
+The `COUNT` macro is common in C code. It only works on a real array: on a pointer it silently gives the wrong answer, which the next program shows.
+
+<Run title="2. Arrays lose their size when passed" check="nowarn">
+
+```c
+#include <stdio.h>
+
+void wrong(int arr[10]) {            // the 10 is ignored: arr is really int *
+    printf("  inside wrong: sizeof arr = %zu\n", sizeof arr);
+}
+
+double mean(const int *arr, size_t n) {   // the honest signature: pointer plus length
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) sum += arr[i];
+    return n ? (double)sum / n : 0;
+}
+
+void add_one(int *arr, size_t n) {   // the function can change the caller's elements
+    for (size_t i = 0; i < n; i++) arr[i]++;
+}
+
+int main(void) {
+    int data[10] = {4, 8, 15, 16, 23, 42};
+    printf("in main: sizeof data = %zu\n", sizeof data);
+    wrong(data);
+    printf("mean of first 6 = %.2f\n", mean(data, 6));
+    add_one(data, 6);
+    printf("after add_one: %d %d %d ...\n", data[0], data[1], data[2]);
+    return 0;
+}
+```
+
+```text
+in main: sizeof data = 40
+  inside wrong: sizeof arr = 8
+mean of first 6 = 18.00
+after add_one: 5 9 16 ...
+```
+
+</Run>
+
+GCC even warns here: `sizeof on array function parameter will return size of 'int *'`. Writing `const int *arr` instead of `int arr[]` says what's really going on, and `const` promises the function won't change the elements.
+
+<Run title="3. A 2-D grid">
+
+```c
+#include <stdio.h>
+
+#define ROWS 4
+#define COLS 5
+
+void print_grid(int g[][COLS], int rows) {    // all but the first size are needed
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < COLS; c++) printf("%4d", g[r][c]);
+        printf("\n");
+    }
+}
+
+int main(void) {
+    int g[ROWS][COLS];
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++)
+            g[r][c] = (r + 1) * (c + 1);
+    print_grid(g, ROWS);
+
+    int row_sum[ROWS] = {0}, col_sum[COLS] = {0};
+    for (int r = 0; r < ROWS; r++)
+        for (int c = 0; c < COLS; c++) { row_sum[r] += g[r][c]; col_sum[c] += g[r][c]; }
+    printf("row sums:");
+    for (int r = 0; r < ROWS; r++) printf(" %d", row_sum[r]);
+    printf("\ncol sums:");
+    for (int c = 0; c < COLS; c++) printf(" %d", col_sum[c]);
+
+    int *flat = &g[0][0];                     // rows are stored back to back
+    printf("\ng[2][3] = %d, flat[2*COLS+3] = %d\n", g[2][3], flat[2 * COLS + 3]);
+    return 0;
+}
+```
+
+```text
+   1   2   3   4   5
+   2   4   6   8  10
+   3   6   9  12  15
+   4   8  12  16  20
+row sums: 15 30 45 60
+col sums: 10 20 30 40 50
+g[2][3] = 12, flat[2*COLS+3] = 12
+```
+
+</Run>
+
+<Run title="4. Strings are arrays with a zero at the end">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char word[] = "hello";
+    printf("\"%s\": strlen %zu, sizeof %zu\n", word, strlen(word), sizeof word);
+
+    for (size_t i = 0; i <= strlen(word); i++)
+        printf("word[%zu] = %3d '%c'\n", i, word[i], word[i] ? word[i] : '0');
+
+    word[0] = 'j';                    // our own copy: fine to change
+    printf("changed: %s\n", word);
+
+    word[2] = '\0';                   // cut the string short
+    printf("cut: %s (strlen %zu, the array is still %zu bytes)\n", word, strlen(word), sizeof word);
+
+    const char *lit = "read-only";    // points at a literal: never write through it
+    printf("literal: %s, sizeof lit = %zu (a pointer)\n", lit, sizeof lit);
+    return 0;
+}
+```
+
+```text
+"hello": strlen 5, sizeof 6
+word[0] = 104 'h'
+word[1] = 101 'e'
+word[2] = 108 'l'
+word[3] = 108 'l'
+word[4] = 111 'o'
+word[5] =   0 '0'
+changed: jello
+cut: je (strlen 2, the array is still 6 bytes)
+literal: read-only, sizeof lit = 8 (a pointer)
+```
+
+</Run>
+
+<Run title="5. The string.h toolkit">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+
+int main(void) {
+    char buf[32];
+    snprintf(buf, sizeof buf, "%s-%d", "item", 42);   // safe build: never overflows
+    printf("built: %s\n", buf);
+
+    char path[64] = "/usr";
+    strncat(path, "/local/bin", sizeof path - strlen(path) - 1);
+    printf("joined: %s\n", path);
+
+    const char *a = "apple", *b = "apricot";
+    printf("strcmp(apple, apricot) = %s\n", strcmp(a, b) < 0 ? "negative: apple first" : "positive");
+    printf("strncmp first 2 chars = %d\n", strncmp(a, b, 2));
+
+    const char *text = "the cat sat on the mat";
+    const char *hit = strstr(text, "sat");
+    printf("\"sat\" found at offset %td\n", hit - text);
+    printf("first 'm' at offset %td\n", strchr(text, 'm') - text);
+    printf("strchr for 'z' gives %s\n", strchr(text, 'z') ? "a pointer" : "NULL");
+
+    char shout[32];
+    size_t i = 0;
+    for (; text[i] && i < sizeof shout - 1; i++) shout[i] = (char)toupper((unsigned char)text[i]);
+    shout[i] = '\0';
+    printf("%s\n", shout);
+    return 0;
+}
+```
+
+```text
+built: item-42
+joined: /usr/local/bin
+strcmp(apple, apricot) = negative: apple first
+strncmp first 2 chars = 0
+"sat" found at offset 8
+first 'm' at offset 19
+strchr for 'z' gives NULL
+THE CAT SAT ON THE MAT
+```
+
+</Run>
+
+`%td` prints a `ptrdiff_t`, the type you get when you subtract two pointers. The cast `(unsigned char)` before `toupper` matters: the `<ctype.h>` functions are undefined for negative values, and plain `char` is signed on x86, so a byte like é (in Latin-1, 233) would arrive as a negative number.
+
+<Run title="6. Comparing strings: == is not what you want" check="nowarn">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char a[] = "cat";
+    char b[] = "cat";
+    printf("a == b? %s (compares addresses)\n", a == b ? "yes" : "no");
+    printf("strcmp(a, b) == 0? %s (compares text)\n", strcmp(a, b) == 0 ? "yes" : "no");
+
+    const char *words[] = {"pear", "Apple", "banana", "apple"};
+    for (int i = 0; i < 4; i++)
+        for (int j = i + 1; j < 4; j++)
+            if (strcmp(words[i], words[j]) > 0) { const char *t = words[i]; words[i] = words[j]; words[j] = t; }
+    printf("sorted:");
+    for (int i = 0; i < 4; i++) printf(" %s", words[i]);
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+a == b? no (compares addresses)
+strcmp(a, b) == 0? yes (compares text)
+sorted: Apple apple banana pear
+```
+
+</Run>
+
+`strcmp` compares byte values, and in ASCII every capital letter comes before every small one, so `Apple` sorts first. Sorting the way a dictionary does is a locale question; for plain ASCII you can compare lowercased copies.
+
+## <span class="sec-tag">Build it</span>A word and line counter
+
+The module project rebuilds the heart of the Unix `wc` tool. It reads characters one at a time with `getchar`, and a single flag, `in_word`, tracks whether the previous character was part of a word. That's the whole trick: a word starts wherever a non-space follows a space. It also keeps the longest line and a count of each letter, so you get to use arrays as counters indexed by a character.
+
+<Run title="7. Project: wc, plus the longest line and letter counts" stdin="It was the best of times,
+it was the worst of times,
+it was the age of wisdom,
+it was the age of foolishness...
+">
+
+```c
+#include <stdio.h>
+#include <ctype.h>
+#include <string.h>
+
+#define MAXLINE 256
+
+int main(void) {
+    long lines = 0, words = 0, chars = 0;
+    int in_word = 0, c;
+    int letters[26] = {0};
+    char line[MAXLINE], longest[MAXLINE] = "";
+    size_t len = 0;
+
+    while ((c = getchar()) != EOF) {          // c is an int so it can hold EOF
+        chars++;
+        if (c == '\n') {
+            lines++;
+            line[len] = '\0';
+            if (len > strlen(longest)) strcpy(longest, line);   // fits: both are MAXLINE
+            len = 0;
+        } else if (len < MAXLINE - 1) {
+            line[len++] = (char)c;
+        }
+        if (isspace(c)) {
+            in_word = 0;
+        } else if (!in_word) {
+            in_word = 1;
+            words++;
+        }
+        if (isalpha(c)) letters[tolower(c) - 'a']++;
+    }
+
+    printf("%7ld %7ld %7ld\n", lines, words, chars);
+    printf("longest line: \"%s\"\n", longest);
+    printf("most common letters:");
+    for (int shown = 0; shown < 5; shown++) {       // pick the top 5 by repeated scan
+        int best = 0;
+        for (int i = 1; i < 26; i++) if (letters[i] > letters[best]) best = i;
+        printf(" %c=%d", 'a' + best, letters[best]);
+        letters[best] = -1;
+    }
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+      4      24     112
+longest line: "it was the age of foolishness..."
+most common letters: s=12 t=12 e=10 i=8 o=8
+```
+
+</Run>
+
+The first line of output matches what `wc` prints for the same input. Two details matter. `c` is an `int`, not a `char`, because `getchar` returns either a byte value (0 to 255) or `EOF` (-1), and a `char` can't tell those apart. And `line` is filled only while there's room, so a very long line is cut instead of overflowing the buffer. Try editing the input in the box.
+
+## Check yourself
+
+<Quiz q={[
+{q:"int a[5]; What happens when you read a[5]?", o:["You get 0","The program always crashes","Undefined behaviour: it reads past the end","The compiler stops you"], a:2, w:"Valid indexes are 0 to 4. C does no bounds checking, so a[5] reads whatever is next in memory, which is undefined."},
+{q:"char s[] = \"cat\"; What is sizeof s?", o:["3","4","8","It depends on the compiler"], a:1, w:"Three letters plus the terminating '\\0' byte."},
+{q:"Inside void f(int arr[]), what is sizeof arr on a 64-bit machine?", o:["The size of the caller's array","8, the size of a pointer","0","4"], a:1, w:"An array parameter is really a pointer, so sizeof gives the pointer's size. Pass the length separately."},
+{q:"How should you check whether two C strings hold the same text?", o:["a == b","strcmp(a, b) == 0","strlen(a) == strlen(b)","sizeof a == sizeof b"], a:1, w:"== compares addresses. strcmp compares the characters and returns 0 when they match."},
+{q:"Why is getchar's result stored in an int, not a char?", o:["int is faster","So EOF (-1) can be told apart from every byte value","char can't hold letters","getchar returns a pointer"], a:1, w:"getchar returns 0 to 255 for a byte, or EOF. Storing that in a char would make one byte value look like EOF, or EOF unreachable."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Write your own strlen and strcpy
+
+Write `my_strlen` and `my_strcpy` using only array indexing, then check them against the library versions.
+
+<details>
+<summary>Show a solution</summary>
+
+Both walk until the zero byte. `my_strcpy` must copy the zero byte too, which is why its loop tests after copying.
+
+<Run title="my_strlen and my_strcpy">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+size_t my_strlen(const char s[]) {
+    size_t n = 0;
+    while (s[n] != '\0') n++;
+    return n;
+}
+
+char *my_strcpy(char dst[], const char src[]) {
+    size_t i = 0;
+    do {
+        dst[i] = src[i];
+    } while (src[i++] != '\0');     // copies the terminator, then stops
+    return dst;
+}
+
+int main(void) {
+    const char *tests[] = {"", "a", "hello, world"};
+    char buf[32];
+    for (int i = 0; i < 3; i++) {
+        my_strcpy(buf, tests[i]);
+        printf("\"%s\": my_strlen %zu, strlen %zu, copy %s\n",
+               tests[i], my_strlen(tests[i]), strlen(tests[i]),
+               strcmp(buf, tests[i]) == 0 ? "matches" : "differs");
+    }
+    return 0;
+}
+```
+
+```text
+"": my_strlen 0, strlen 0, copy matches
+"a": my_strlen 1, strlen 1, copy matches
+"hello, world": my_strlen 12, strlen 12, copy matches
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Palindromes
+
+Write `is_palindrome(const char *s)` that ignores case, spaces and punctuation, so "A man, a plan, a canal: Panama" counts.
+
+<details>
+<summary>Show a solution</summary>
+
+Use two indexes moving towards each other, each skipping characters that aren't letters or digits.
+
+<Run title="Palindromes">
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdbool.h>
+
+bool is_palindrome(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0) return true;
+    size_t i = 0, j = n - 1;
+    while (i < j) {
+        if (!isalnum((unsigned char)s[i])) { i++; continue; }
+        if (!isalnum((unsigned char)s[j])) { j--; continue; }
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)s[j])) return false;
+        i++; j--;
+    }
+    return true;
+}
+
+int main(void) {
+    const char *t[] = {"racecar", "A man, a plan, a canal: Panama", "hello", "", "No 'x' in Nixon"};
+    for (int i = 0; i < 5; i++)
+        printf("%-32s %s\n", t[i], is_palindrome(t[i]) ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+racecar                          yes
+A man, a plan, a canal: Panama   yes
+hello                            no
+                                 yes
+No 'x' in Nixon                  yes
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Transpose a matrix
+
+Write a function that transposes a 3 × 4 matrix into a 4 × 3 one, and print both.
+
+<details>
+<summary>Show a solution</summary>
+
+Element `[r][c]` of the original becomes `[c][r]` of the result. The sizes are fixed with `#define` so both parameter types are complete.
+
+<Run title="Transpose">
+
+```c
+#include <stdio.h>
+
+#define R 3
+#define C 4
+
+void transpose(int in[R][C], int out[C][R]) {
+    for (int r = 0; r < R; r++)
+        for (int c = 0; c < C; c++)
+            out[c][r] = in[r][c];
+}
+
+int main(void) {
+    int m[R][C] = {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}};
+    int t[C][R];
+    transpose(m, t);
+    for (int r = 0; r < R; r++) { for (int c = 0; c < C; c++) printf("%3d", m[r][c]); printf("\n"); }
+    printf("transposed:\n");
+    for (int r = 0; r < C; r++) { for (int c = 0; c < R; c++) printf("%3d", t[r][c]); printf("\n"); }
+    return 0;
+}
+```
+
+```text
+  1  2  3  4
+  5  6  7  8
+  9 10 11 12
+transposed:
+  1  5  9
+  2  6 10
+  3  7 11
+  4  8 12
+```
+
+</Run>
+
+</details>
+</div>

@@ -46,7 +46,12 @@ def check_file(path):
                 p = subprocess.run([exe], input=props.get('stdin', '').replace('\\n', '\n'), capture_output=True, text=True, timeout=20, cwd=d)
             except subprocess.TimeoutExpired:
                 errs.append(f'{title}: timed out'); continue
-            got = (p.stdout + p.stderr).rstrip()
+            got = (p.stdout + p.stderr).rstrip().replace(f, 'example.c' if not cpp else 'example.cpp').replace(exe, './a.out')
+            if 'asan' in props.get('check', ''):   # sanitizer reports: hide run-to-run noise
+                got = re.sub(r'==\d+==', '==1==', got)
+                got = re.sub(r'0x[0-9a-f]{8,}', '0x...', got)
+                got = got.split('Shadow bytes')[0].rstrip()
+                got = '\n'.join(l for l in got.split('\n') if not re.match(r'\s+#\d+ 0x\.\.\. in (__libc|_start)', l))
             if FILL and want.strip() == 'FILL':
                 fills.append((m.group(0), m.group(0).replace('```text\nFILL\n```', '```text\n' + got + '\n```', 1)))
                 print(f'--- {title} (exit {p.returncode})\n{got}')

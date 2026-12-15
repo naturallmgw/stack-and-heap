@@ -1,0 +1,579 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Debugging and tooling"
+track: f
+num: 9
+module: f9
+meta: Foundations · Beginner · about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Every C and C++ programmer writes bugs; the good ones find them fast. This lesson covers reading compiler errors, the warnings that catch bugs before the program runs, AddressSanitizer and UBSan, Valgrind, and driving gdb or lldb with breakpoints and watchpoints. It ends with a program carrying five planted bugs for you to hunt down."
+next:
+  href: lessons/cpp-refs/
+  label: "Next: from C to C++"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A toolbox, in order
+
+<Fig name="f9-tools" wide caption="Four layers of defence, cheapest first. <b>Errors</b> and <b>warnings</b> catch mistakes before the program ever runs. <b>Sanitizers</b> and Valgrind watch the program while it runs and stop at the exact line where memory or arithmetic goes wrong. A <b>debugger</b> lets you pause the program and look inside when you still don't know why." />
+
+Three ideas carry this lesson:
+
+1. **Let the tools find bugs for you.** A warning costs nothing and points at the line. A sanitizer report costs one rebuild and names the bad access, the line that did it and the line that allocated the memory. Reach for the debugger after these, not before.
+2. **Undefined behaviour hides.** A buffer overflow or an uninitialised variable can print the right answer on your machine today and the wrong one tomorrow. You can't test your way out of undefined behaviour; you need tools that check every access.
+3. **Debug with a hypothesis.** Reproduce the bug, shrink the input until it's small, guess what's wrong, then check the guess by looking at one variable at one moment. Changing code at random until the symptom goes away usually just moves the bug.
+
+## <span class="sec-tag">The theory</span>The tools, one by one
+
+### Reading compiler errors
+
+```c
+int square(int x) {
+    return x * x
+}
+```
+
+```text
+broken.c: In function 'square':
+broken.c:4:17: error: expected ';' before '}' token
+    4 |     return x * x
+      |                 ^
+      |                 ;
+broken.c: In function 'main':
+broken.c:10:18: warning: implicit declaration of function 'sqare'; did you mean 'square'? [-Wimplicit-function-declaration]
+```
+
+Every message gives the **file, line and column**, a description, and often a suggested fix under the caret. Two habits help most. Fix the **first** error first, because one missing `;` or `}` can produce dozens of confused messages after it. And read the whole message, including `note:` lines, which often say where the other half of the problem is (for example, where a conflicting declaration was).
+
+### Warnings worth turning on
+
+| Flag | What it adds |
+|---|---|
+| `-Wall -Wextra` | the core set: unused variables, `=` in a condition, format mismatches, missing returns, signed/unsigned comparisons, fall-through |
+| `-Werror` | turns every warning into an error, so none slip through (use it in CI) |
+| `-Wshadow` | a local hiding another variable with the same name |
+| `-Wconversion` | silent conversions that can lose a value (`double` to `int`, `long` to `int`) |
+| `-O2` | not a warning flag, but the optimiser's analysis finds more uninitialised variables |
+
+Here are three real warnings from GCC for a 12-line program, each one an actual bug:
+
+```text
+warn.c:11:9: warning: suggest parentheses around assignment used as truth value [-Wparentheses]
+   11 |     if (count = 0)
+warn.c:13:14: warning: format '%d' expects argument of type 'int', but argument 2 has type 'long int' [-Wformat=]
+   13 |     printf("%d %d\n", big, sign(-3));
+warn.c:6:1: warning: control reaches end of non-void function [-Wreturn-type]
+```
+
+### Sanitizers
+
+Sanitizers are extra checks the compiler weaves into your program. You turn them on with a flag, run the program normally, and they stop with a report the moment something goes wrong.
+
+- **AddressSanitizer** (`-fsanitize=address`): reading or writing outside an array (stack, heap or global), using memory after `free`, freeing twice, and memory leaks at exit. It makes the program about twice as slow.
+- **UndefinedBehaviorSanitizer** (`-fsanitize=undefined`): signed overflow, shifts by too much, division by zero, misaligned or null pointer use, out-of-range enum and bool values.
+
+Add `-g` so reports show line numbers. Use them in every test build; leave them out of release builds.
+
+### Valgrind
+
+Valgrind runs an unmodified program on a simulated CPU and checks every memory access, so it needs no rebuild (just `-g`). It's slower than ASan (often 20 to 50 times) and Linux-only, but it also catches reads of **uninitialised** memory, which ASan doesn't. `valgrind --leak-check=full ./prog` gives a report like this, from a program that forgot one `free`:
+
+```text
+==1== HEAP SUMMARY:
+==1==     in use at exit: 10 bytes in 1 blocks
+==1==   total heap usage: 3 allocs, 2 frees, 4,111 bytes allocated
+==1==
+==1== 10 bytes in 1 blocks are definitely lost in loss record 1 of 1
+==1==    at 0x4846828: malloc (in /usr/libexec/valgrind/vgpreload_memcheck-amd64-linux.so)
+==1==    by 0x1091F0: copy (leak.c:5)
+==1==    by 0x10923B: main (leak.c:11)
+```
+
+Read the stack from the top: `malloc` was called by `copy` at line 5, which was called from `main` at line 11. That's where the lost memory came from; the missing `free` belongs wherever that pointer was last used.
+
+### gdb and lldb
+
+A debugger runs your program under its control. Build with `-g -O0` so every variable and line is where the source says it is. GCC pairs with **gdb**; Clang and macOS pair with **lldb**, which has slightly different command names.
+
+| What | gdb | lldb |
+|---|---|---|
+| start | `run` (args after it) | `run` |
+| stop at a function or line | `break average`, `break avg.c:6` | `b average`, `b avg.c:6` |
+| next line, stepping over calls | `next` | `next` |
+| next line, stepping into calls | `step` | `step` |
+| run until the function returns | `finish` | `finish` |
+| show a value | `print sum`, `print v[0]@6` | `p sum`, `parray 6 v` |
+| where am I? | `bt` (backtrace) | `bt` |
+| move between callers | `up`, `down`, `frame 1` | `up`, `down`, `frame select 1` |
+| stop when a value changes | `watch sum` | `watchpoint set variable sum` |
+| carry on | `continue` | `continue` |
+
+Here's a real session on a program that passes a null pointer to `average` and crashes. Without the debugger you'd only see `Segmentation fault`:
+
+```text
+$ gcc -g -O0 avg.c -o avg && gdb -q ./avg
+(gdb) run
+Program received signal SIGSEGV, Segmentation fault.
+0x... in average (v=0x0, n=3) at avg.c:6
+6	        sum += v[i];
+(gdb) bt
+#0  0x... in average (v=0x0, n=3) at avg.c:6
+#1  0x... in main () at avg.c:14
+(gdb) up
+#1  0x... in main () at avg.c:14
+14	    printf("%.2f\n", average(missing, 3));
+(gdb) info locals
+data = {4, 8, 15, 16, 23, 42}
+missing = 0x0
+```
+
+In four commands you know the crash is at line 6, `v` is null, and the null came from `missing` on line 14. Watchpoints answer the opposite question, "who changes this?":
+
+```text
+(gdb) break average
+(gdb) run
+Breakpoint 1, average (v=0x7fffffff7360, n=6) at avg.c:4
+(gdb) watch sum
+Hardware watchpoint 2: sum
+(gdb) continue
+Old value = 4
+New value = 12
+(gdb) continue
+Old value = 12
+New value = 27
+(gdb) finish
+Value returned is $2 = 18
+```
+
+<Callout kind="core">
+<code>-g</code> makes the compiler write <b>DWARF</b> debug information into the executable: tables that map each machine instruction back to a file and line, and each variable to a register or stack slot. A breakpoint is the debugger overwriting one instruction with a trap (<code>int3</code> on x86) and putting it back when you continue. A hardware watchpoint uses the CPU's debug registers, which stop the program whenever an address is written. Core 13 looks at DWARF and the rest of the executable format.
+</Callout>
+
+## <span class="sec-tag">The code</span>Tools in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer, with the same sanitizer flags we used. Sanitizer reports list addresses and a process number that change every run; in the output shown here they're replaced with `0x...` and `==1==`.
+
+<Run title="1. The warning program, fixed">
+
+```c
+#include <stdio.h>
+
+int sign(int x) {
+    if (x > 0) return 1;
+    if (x < 0) return -1;
+    return 0;                        // was missing: control reached the end
+}
+
+int main(void) {
+    int count = 0;
+    long big = 5000000000;
+    if (count == 0)                  // was count = 0: assigned and tested false
+        printf("zero\n");
+    printf("%ld %d\n", big, sign(-3));   // was %d for a long
+    return 0;
+}
+```
+
+```text
+zero
+5000000000 -1
+```
+
+</Run>
+
+<Run title="2. assert and a debug-print macro" check="nowarn">
+
+```c
+#include <stdio.h>
+#include <assert.h>
+
+// Prints where it was called from. Goes to stderr, which is never buffered.
+#define DEBUG(...) (fprintf(stderr, "[%s:%d] ", __FILE__, __LINE__), \
+                    fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
+
+int safe_div(int a, int b) {
+    assert(b != 0 && "safe_div needs a non-zero divisor");
+    return a / b;
+}
+
+int main(void) {
+    int total = 0;
+    for (int i = 1; i <= 4; i++) {
+        total += i * i;
+        DEBUG("i = %d, total = %d", i, total);
+    }
+    printf("10 / 3 = %d\n", safe_div(10, 3));
+    fflush(stdout);                  // make sure normal output appears before the abort
+    printf("10 / 0 = %d\n", safe_div(10, 0));
+    return 0;
+}
+```
+
+```text
+10 / 3 = 3
+[example.c:17] i = 1, total = 1
+[example.c:17] i = 2, total = 5
+[example.c:17] i = 3, total = 14
+[example.c:17] i = 4, total = 30
+a.out: example.c:9: safe_div: Assertion `b != 0 && "safe_div needs a non-zero divisor"' failed.
+```
+
+</Run>
+
+`assert` checks something that must be true if the program is correct, and stops with the file, line and failed condition when it isn't. It's for catching your own mistakes, not for checking user input. Compiling with `-DNDEBUG` removes every `assert`, so never put code with side effects inside one. The `&& "message"` trick works because a string literal is a non-null pointer, so it's always true and only shows up in the report.
+
+<Run title="3. UBSan catches undefined arithmetic" flags="-g -fsanitize=undefined" check="nowarn">
+
+```c
+#include <stdio.h>
+#include <limits.h>
+
+int main(void) {
+    int big = INT_MAX;
+    volatile int one = 1;            // volatile stops GCC folding the maths at compile time
+    int over = big + one;            // signed overflow
+    printf("INT_MAX + 1 = %d\n", over);
+
+    volatile int shift = 33;
+    unsigned u = 1u << shift;        // shift by more than the width
+    printf("1u << 33 = %u\n", u);
+
+    volatile int neg = -1;
+    int left = neg << 1;             // left shift of a negative value (C17)
+    printf("-1 << 1 = %d\n", left);
+    return 0;
+}
+```
+
+```text
+INT_MAX + 1 = -2147483648
+1u << 33 = 2
+-1 << 1 = -2
+example.c:7:9: runtime error: signed integer overflow: 1 + 2147483647 cannot be represented in type 'int'
+example.c:11:21: runtime error: shift exponent 33 is too large for 32-bit type 'unsigned int'
+example.c:15:20: runtime error: left shift of negative value -1
+```
+
+</Run>
+
+UBSan reports each problem on stderr and lets the program continue, so one run shows them all. (The panel shows the program's normal output first and the stderr reports after it; in a terminal they'd be interleaved.) Notice the printed values: `-2147483648` looks like a sensible wraparound, which is exactly why signed overflow is dangerous. Nothing looks wrong until an optimiser relies on it never happening.
+
+<Run title="4. AddressSanitizer: one past the end of the heap" flags="-g -fsanitize=address" check="asan">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int *scores = malloc(5 * sizeof *scores);
+    for (int i = 0; i <= 5; i++)        // bug: <= writes one past the end
+        scores[i] = i * 10;
+    printf("scores[4] = %d\n", scores[4]);
+    free(scores);
+    return 0;
+}
+```
+
+```text
+=================================================================
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x... at pc 0x... bp 0x... sp 0x...
+WRITE of size 4 at 0x... thread T0
+    #0 0x... in main example.c:7
+
+0x... is located 0 bytes after 20-byte region [0x...,0x...)
+allocated by thread T0 here:
+    #0 0x... in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69
+    #1 0x... in main example.c:5
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow example.c:7 in main
+```
+
+</Run>
+
+Read an ASan report from the top. **What**: a heap-buffer-overflow, a 4-byte write. **Where**: `main`, line 7. **Whose memory**: a 20-byte block allocated at line 5, and the bad address is 0 bytes past its end. That's the whole diagnosis: an `int` written just after a 5-element array. Without ASan, this program usually prints `scores[4] = 40` and exits normally, with the heap quietly damaged.
+
+<Run title="5. AddressSanitizer: use after free and leaks" flags="-g -fsanitize=address" check="asan nowarn">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+char *make_label(const char *name) {
+    char *s = malloc(strlen(name) + 8);
+    strcpy(s, "label: ");
+    strcat(s, name);
+    return s;
+}
+
+int main(void) {
+    char *a = make_label("first");
+    char *b = make_label("second");     // never freed: a leak
+    printf("%s / %s\n", a, b);
+    free(a);
+    printf("after free: %c\n", a[0]);   // reads freed memory
+    return 0;
+}
+```
+
+```text
+=================================================================
+==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x... at pc 0x... bp 0x... sp 0x...
+READ of size 1 at 0x... thread T0
+    #0 0x... in main example.c:17
+
+0x... is located 0 bytes inside of 13-byte region [0x...,0x...)
+freed by thread T0 here:
+    #0 0x... in free ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:52
+    #1 0x... in main example.c:16
+
+previously allocated by thread T0 here:
+    #0 0x... in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69
+    #1 0x... in make_label example.c:6
+
+SUMMARY: AddressSanitizer: heap-use-after-free example.c:17 in main
+```
+
+</Run>
+
+GCC spotted this one at compile time too (`pointer 'a' used after 'free'`), but only because the `free` and the read are next to each other; ASan catches it wherever they are. ASan stops at the first memory error, so the leak of `b` isn't reported in this run. Fix the use after free, run again, and LeakSanitizer (part of ASan) reports the leak at exit, with the line that allocated it. Exercise 3 below does exactly that.
+
+## <span class="sec-tag">Build it</span>Five planted bugs
+
+The module project is a hunt. This 20-line program has five bugs, and each one is the kind a particular tool is good at. Run it as it stands, then work through the list below before you open the fixed version.
+
+<Run title="6. Project, part 1: the broken program" flags="-g -fsanitize=address,undefined" check="asan nowarn">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+double average(const int *m, int n) {
+    int sum;
+    for (int i = 0; i <= n; i++)
+        sum += m[i];
+    return sum / n;
+}
+
+int millipoints(int total) {
+    return total * 1000000;
+}
+
+int main(void) {
+    int n = 3;
+    int *marks = malloc(n * sizeof *marks);
+    marks[0] = 90; marks[1] = 85; marks[2] = 78;
+    printf("average %.2f\n", average(marks, n));
+    printf("millipoints %d\n", millipoints(marks[0] + marks[1] + marks[2] + 2000));
+    return 0;
+}
+```
+
+```text
+=================================================================
+==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x... at pc 0x... bp 0x... sp 0x...
+READ of size 4 at 0x... thread T0
+    #0 0x... in average example.c:7
+    #1 0x... in main example.c:19
+
+0x... is located 0 bytes after 12-byte region [0x...,0x...)
+allocated by thread T0 here:
+    #0 0x... in malloc ../../../../src/libsanitizer/asan/asan_malloc_linux.cpp:69
+    #1 0x... in main example.c:17
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow example.c:7 in average
+```
+
+</Run>
+
+Here's how each bug is found, and by what:
+
+1. **`int sum;` is never set to 0.** Compiling with `-Wall -O2` reports `'sum' is used uninitialized`. Valgrind would also report the uninitialised read. Fix: `int sum = 0;`.
+2. **`i <= n` reads `m[3]`, one past the end.** That's the ASan report above: a 4-byte read, 0 bytes after a 12-byte region. Fix: `i < n`.
+3. **`sum / n` is integer division.** No tool flags this, because it's legal code doing the wrong thing. You find it by checking the output against a hand calculation: (90 + 85 + 78) / 3 is 84.33, not 84.00. A debugger's `print sum / n` shows the truncation. Fix: `(double)sum / n`.
+4. **`total * 1000000` overflows `int`** when `total` is 2253. Once bug 2 is fixed, UBSan reports `signed integer overflow: 2253 * 1000000 cannot be represented in type 'int'`. Fix: use `long long`.
+5. **`marks` is never freed.** LeakSanitizer reports `Direct leak of 12 byte(s)` at exit, pointing at the `malloc` line. Fix: `free(marks);`.
+
+<Run title="7. Project, part 2: all five fixed, sanitizers still on" flags="-g -fsanitize=address,undefined">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+double average(const int *m, int n) {
+    int sum = 0;                         // 1. initialised
+    for (int i = 0; i < n; i++)          // 2. < not <=
+        sum += m[i];
+    return (double)sum / n;              // 3. floating-point division
+}
+
+long long millipoints(int total) {
+    return total * 1000000LL;            // 4. done in long long
+}
+
+int main(void) {
+    int n = 3;
+    int *marks = malloc(n * sizeof *marks);
+    if (!marks) return 1;
+    marks[0] = 90; marks[1] = 85; marks[2] = 78;
+    printf("average %.2f\n", average(marks, n));
+    printf("millipoints %lld\n", millipoints(marks[0] + marks[1] + marks[2] + 2000));
+    free(marks);                         // 5. released
+    return 0;
+}
+```
+
+```text
+average 84.33
+millipoints 2253000000
+```
+
+</Run>
+
+A clean run with ASan and UBSan switched on is strong evidence, though not proof, that the program is free of the memory and arithmetic errors they look for. Make it your default build while you work through the rest of this course: `gcc -std=c17 -Wall -Wextra -g -fsanitize=address,undefined`.
+
+## Check yourself
+
+<Quiz q={[
+{q:"The compiler prints 40 errors. Which should you fix first?", o:["The last one","The one with the most text","The first one","Any of them"], a:2, w:"Later errors are often caused by the compiler getting confused after the first. Fix it, rebuild, and many of the rest usually vanish."},
+{q:"Which tool catches reading one element past the end of a malloc'd array, at the exact line?", o:["-Wall","AddressSanitizer","-O2","assert"], a:1, w:"ASan puts poisoned 'red zones' around every allocation and checks each access, so the bad read is reported where it happens."},
+{q:"What does a gdb watchpoint do?", o:["Stops at a given line","Stops whenever a chosen variable's value changes","Prints every line as it runs","Shows the call stack"], a:1, w:"watch sum stops the program each time sum is written, showing the old and new values."},
+{q:"Why is undefined behaviour hard to find by testing?", o:["It always crashes","It can produce correct-looking results until something unrelated changes","Compilers reject it","It only happens in C++"], a:1, w:"The program may happen to work with one compiler, flag or input, then fail with another. Sanitizers check every operation instead."},
+{q:"Which flag removes every assert from a build?", o:["-O0","-g","-DNDEBUG","-Werror"], a:2, w:"assert expands to nothing when NDEBUG is defined, which is why code inside an assert must never have side effects."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Why does this loop never end?
+
+This program should print 5 4 3 2 1 0 but never stops. Find the bug from the warning GCC gives with `-Wall -Wextra`, and fix it.
+
+```c
+for (unsigned i = 5; i >= 0; i--) printf("%u ", i);
+```
+
+<details>
+<summary>Show a solution</summary>
+
+GCC warns `comparison of unsigned expression in '>= 0' is always true`. After 0, `i--` wraps around to 4294967295. Either use a signed counter, or test before decrementing as below, which is the standard way to count down with an unsigned type.
+
+<Run title="Counting down">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    for (int i = 5; i >= 0; i--) printf("%d ", i);       // signed counter
+    printf("\n");
+    for (unsigned i = 6; i-- > 0; ) printf("%u ", i);    // test, then decrement
+    printf("\n");
+    return 0;
+}
+```
+
+```text
+5 4 3 2 1 0 
+5 4 3 2 1 0
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A CHECK macro for tests
+
+Write a `CHECK(cond)` macro that prints `PASS` or `FAIL` with the line number and the condition's text, and counts failures. Use it to test a `clamp(x, lo, hi)` function, including one test you expect to fail.
+
+<details>
+<summary>Show a solution</summary>
+
+`#cond` turns the macro argument into a string, and `__LINE__` gives the line of the call. This is the core of every small C test framework.
+
+<Run title="CHECK macro">
+
+```c
+#include <stdio.h>
+
+static int failures = 0;
+#define CHECK(cond) ((cond) ? printf("PASS line %d: %s\n", __LINE__, #cond) \
+                            : (failures++, printf("FAIL line %d: %s\n", __LINE__, #cond)))
+
+int clamp(int x, int lo, int hi) { return x < lo ? lo : x > hi ? hi : x; }
+
+int main(void) {
+    CHECK(clamp(5, 0, 10) == 5);
+    CHECK(clamp(-3, 0, 10) == 0);
+    CHECK(clamp(99, 0, 10) == 10);
+    CHECK(clamp(10, 0, 10) == 9);      // deliberately wrong expectation
+    printf("%d failure%s\n", failures, failures == 1 ? "" : "s");
+    return failures != 0;
+}
+```
+
+```text
+PASS line 10: clamp(5, 0, 10) == 5
+PASS line 11: clamp(-3, 0, 10) == 0
+PASS line 12: clamp(99, 0, 10) == 10
+FAIL line 13: clamp(10, 0, 10) == 9
+1 failure
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Fix program 5 and find the leak
+
+Fix the use after free in program 5 by moving the `printf` before `free(a)`, run it again with ASan, and read the leak report. Then fix the leak.
+
+<details>
+<summary>Show a solution</summary>
+
+With the use after free gone, LeakSanitizer reports the 14 bytes from `make_label("second")`. Freeing `b` makes the run clean. The version below is fully fixed.
+
+<Run title="No errors, no leaks" flags="-g -fsanitize=address">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+char *make_label(const char *name) {
+    char *s = malloc(strlen(name) + 8);
+    if (!s) return NULL;
+    strcpy(s, "label: ");
+    strcat(s, name);
+    return s;
+}
+
+int main(void) {
+    char *a = make_label("first");
+    char *b = make_label("second");
+    if (!a || !b) { free(a); free(b); return 1; }
+    printf("%s / %s\n", a, b);
+    printf("first character: %c\n", a[0]);   // used before free
+    free(a);
+    free(b);                                  // no more leak
+    return 0;
+}
+```
+
+```text
+label: first / label: second
+first character: l
+```
+
+</Run>
+
+</details>
+</div>

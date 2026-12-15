@@ -1,0 +1,578 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Pointers"
+track: f
+num: 7
+module: f7
+meta: Foundations · Beginner · about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A pointer is a variable that holds the address of another object. With pointers a function can change your variables, walk through arrays, and later build linked structures and manage memory by hand. This lesson covers & and *, pointer arithmetic, how arrays decay, NULL and nullptr, pointers to pointers and const."
+next:
+  href: lessons/input-output-and-files/
+  label: "Next: input, output and files"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Arrows between boxes
+
+<Fig name="f7-pointers" wide caption="<b>Top:</b> <code>p</code> holds the address of <code>x</code>, and <code>pp</code> holds the address of <code>p</code>. Following an arrow is written with <code>*</code>; taking an address is written with <code>&amp;</code>. <b>Top right:</b> where <code>const</code> goes decides what's locked. <b>Bottom:</b> adding 1 to an <code>int *</code> moves it forward one whole <code>int</code>, 4 bytes, so <code>p[1]</code> and <code>*(p + 1)</code> are the same element." />
+
+Three ideas carry this lesson:
+
+1. **`&` takes an address, `*` follows one.** If `p = &x`, then `*p` *is* `x`: reading `*p` reads `x`, and writing `*p = 7` writes `x`. A pointer's type says what it points at, so the compiler knows how many bytes to read.
+2. **Pointer arithmetic counts in elements, not bytes.** `p + 1` points at the next element of whatever type `p` points to. That's why `a[i]` is defined as `*(a + i)`, and why pointers and arrays work together so naturally.
+3. **A pointer is only valid while what it points at exists.** Null pointers, uninitialised pointers, pointers past the end of an array and pointers to objects that have died are the four ways pointer code goes wrong. Know which one you're holding.
+
+## <span class="sec-tag">The theory</span>Addresses, step by step
+
+### Declaring and using
+
+```c
+int x = 42;
+int *p = &x;     // p is "pointer to int", set to the address of x
+*p = 7;          // follow p and store 7: x is now 7
+int y = *p + 1;  // follow p and read: y is 8
+```
+
+In a declaration `*` means "pointer to"; in an expression it means "follow". The `*` binds to the name, not the type: `int *a, b;` declares one pointer `a` and one plain `int b`. Declare one pointer per line to avoid the surprise. Print a pointer with `%p`, cast to `void *`.
+
+### Null pointers
+
+A pointer that points nowhere should be set to the null pointer: `NULL` in C, `nullptr` in C++ (and C23). Following a null pointer is undefined, and on desktop systems it crashes at once, which is the friendliest kind of bug. An uninitialised local pointer is far worse: it holds garbage and may point into real data. Always initialise pointers, to an object or to `NULL`.
+
+### Pointer arithmetic
+
+| Expression | Meaning |
+|---|---|
+| `p + n`, `p - n` | the element n places after or before `p` |
+| `p++`, `p--` | move `p` one element |
+| `q - p` | how many elements apart (a `ptrdiff_t`), only within one array |
+| `p < q` | which comes first, only within one array |
+| `p[n]` | `*(p + n)` |
+
+You may point anywhere inside an array or **one past its end** (that's what makes `end` pointers work), but you may only follow pointers to real elements. Arithmetic that leaves the array is undefined, even if you never follow the result.
+
+### Arrays decay to pointers
+
+In almost every expression, an array's name becomes a pointer to its first element. So `int *p = arr;` works, and a function parameter written `int arr[]` is really `int *arr`. The array itself isn't a pointer, though: `sizeof arr` is the whole array's size, and you can't assign to an array name.
+
+### const with pointers
+
+Read the declaration from the name outwards: `const int *p` is "p is a pointer to an int that's const" (you can't change the int through `p`, but `p` itself can move). `int *const p` is "p is a const pointer to int" (the int can change, `p` can't move). Use `const T *` for every parameter a function only reads; it documents the promise and lets callers pass read-only data.
+
+### Pointers to pointers, and void pointers
+
+`int **pp` points at an `int *`. You need one when a function must change the caller's pointer (for example, to allocate memory and hand it back), and for arrays of strings like `char **argv`. `void *` is a pointer to "something": any object pointer converts to it and back, which is how `malloc`, `memcpy` and `qsort` work with every type. You can't follow a `void *` or do arithmetic on it until you convert it back.
+
+<Callout kind="core">
+On a 64-bit machine every object pointer is an 8-byte number: the virtual address of the first byte of the object. The type isn't stored anywhere at run time; it exists only in the compiler, which uses it to pick the right load size and the right scaling for arithmetic (<code>p + 1</code> compiles to "add 4" for <code>int *</code> and "add 8" for <code>double *</code>). Core 3 shows which addresses belong to the stack, the heap and the program's data, and why a null pointer crash is caught by the operating system.
+</Callout>
+
+## <span class="sec-tag">The code</span>Pointers in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer. Addresses change from run to run, so programs here print differences between addresses rather than the addresses themselves.
+
+<Run title="1. & and *, and how a pointer reaches back into the caller">
+
+```c
+#include <stdio.h>
+
+void min_max(const int *a, int n, int *lo, int *hi) {   // two results via pointers
+    *lo = *hi = a[0];
+    for (int i = 1; i < n; i++) {
+        if (a[i] < *lo) *lo = a[i];
+        if (a[i] > *hi) *hi = a[i];
+    }
+}
+
+int main(void) {
+    int x = 42;
+    int *p = &x;
+    printf("x = %d, *p = %d\n", x, *p);
+    *p = 7;                                   // writes x through p
+    printf("after *p = 7: x = %d\n", x);
+    (*p)++;                                   // brackets matter: *p++ would move p
+    printf("after (*p)++: x = %d\n", x);
+    printf("p == &x? %s, sizeof p = %zu\n", p == &x ? "yes" : "no", sizeof p);
+
+    int data[] = {31, 4, 15, 92, 6, 53};
+    int lo, hi;
+    min_max(data, 6, &lo, &hi);
+    printf("min %d, max %d\n", lo, hi);
+    return 0;
+}
+```
+
+```text
+x = 42, *p = 42
+after *p = 7: x = 7
+after (*p)++: x = 8
+p == &x? yes, sizeof p = 8
+min 4, max 92
+```
+
+</Run>
+
+<Run title="2. Pointer arithmetic counts elements">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int    ai[4] = {10, 20, 30, 40};
+    double ad[4] = {1.5, 2.5, 3.5, 4.5};
+    char   ac[4] = "abc";
+
+    int *pi = ai; double *pd = ad; char *pc = ac;
+    printf("bytes moved by +1: int* %td, double* %td, char* %td\n",
+           (char *)(pi + 1) - (char *)pi,
+           (char *)(pd + 1) - (char *)pd,
+           (pc + 1) - pc);
+
+    printf("*(ai + 2) = %d, ai[2] = %d, 2[ai] = %d\n", *(ai + 2), ai[2], 2[ai]);
+
+    int *end = ai + 4;                        // one past the end: fine to form, not to follow
+    printf("elements between begin and end: %td\n", end - ai);
+    for (int *q = ai; q != end; q++) printf("%d ", *q);
+    printf("\n");
+
+    int *last = end - 1;
+    printf("last = %d, distance from first = %td\n", *last, last - ai);
+    return 0;
+}
+```
+
+```text
+bytes moved by +1: int* 4, double* 8, char* 1
+*(ai + 2) = 30, ai[2] = 30, 2[ai] = 30
+elements between begin and end: 4
+10 20 30 40 
+last = 40, distance from first = 3
+```
+
+</Run>
+
+`2[ai]` really is legal, because `a[b]` is just `*(a + b)` and addition doesn't care about order. Never write it in real code. The casts to `char *` measure bytes, because subtracting two `char` pointers counts single bytes.
+
+<Run title="3. Walking arrays and strings with pointers">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+
+size_t ptr_strlen(const char *s) {
+    const char *p = s;
+    while (*p) p++;               // stop on the '\0' byte
+    return (size_t)(p - s);
+}
+
+long sum(const int *begin, const int *end) {   // a half-open range [begin, end)
+    long total = 0;
+    while (begin != end) total += *begin++;    // *begin++ reads, then moves begin
+    return total;
+}
+
+void to_upper(char *s) {
+    for (; *s; s++)
+        if (*s >= 'a' && *s <= 'z') *s -= 'a' - 'A';
+}
+
+int main(void) {
+    printf("length of \"pointers\" = %zu\n", ptr_strlen("pointers"));
+    int v[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    printf("sum of all = %ld, of v[2..5] = %ld\n", sum(v, v + 10), sum(v + 2, v + 6));
+    char msg[] = "shout this";
+    to_upper(msg);
+    printf("%s\n", msg);
+    return 0;
+}
+```
+
+```text
+length of "pointers" = 8
+sum of all = 55, of v[2..5] = 18
+SHOUT THIS
+```
+
+</Run>
+
+`*begin++` is the most common pointer idiom in C. Postfix `++` binds tighter than `*`, so it means `*(begin++)`: read the current element, then move on. The range `[begin, end)` with `end` one past the last element is the same convention C++ iterators use (C++ 7).
+
+<Run title="4. NULL, and checking before you follow">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+// Returns a pointer to the first negative value, or NULL if there is none.
+const int *find_negative(const int *a, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (a[i] < 0) return &a[i];
+    return NULL;
+}
+
+int main(void) {
+    int a[] = {3, 8, -2, 7, -9};
+    int b[] = {1, 2, 3};
+
+    const int *hit = find_negative(a, 5);
+    if (hit) printf("a: first negative is %d at index %td\n", *hit, hit - a);
+
+    hit = find_negative(b, 3);
+    if (hit == NULL) printf("b: no negative values\n");
+
+    const char *colon = strchr("key=value", ':');    // library functions use NULL too
+    printf("strchr for ':' returned %s\n", colon ? colon : "NULL");
+
+    int *nothing = NULL;
+    printf("nothing is %s; following it would crash\n", nothing ? "set" : "NULL");
+    return 0;
+}
+```
+
+```text
+a: first negative is -2 at index 2
+b: no negative values
+strchr for ':' returned NULL
+nothing is NULL; following it would crash
+```
+
+</Run>
+
+Returning a pointer or `NULL` is how C says "here it is, or there's nothing". Whoever calls the function must check before using the result. C++ has `nullptr` (a proper null pointer constant with its own type) and `std::optional` for the same job (C++ 12).
+
+<Run title="5. Pointers to pointers: changing the caller's pointer">
+
+```c
+#include <stdio.h>
+
+// Moves *cursor past leading spaces. Needs char ** to change the caller's pointer.
+void skip_spaces(const char **cursor) {
+    while (**cursor == ' ') (*cursor)++;
+}
+
+// Splits "a,b,c" in place: writes '\0' over commas and records where each piece starts.
+int split(char *s, char sep, char **parts, int max) {
+    int n = 0;
+    parts[n++] = s;
+    for (; *s && n < max; s++)
+        if (*s == sep) { *s = '\0'; parts[n++] = s + 1; }
+    return n;
+}
+
+int main(void) {
+    const char *text = "    indented";
+    skip_spaces(&text);
+    printf("[%s]\n", text);
+
+    char csv[] = "red,green,blue,cyan";
+    char *parts[8];
+    int n = split(csv, ',', parts, 8);
+    for (int i = 0; i < n; i++) printf("part %d: %s\n", i, parts[i]);
+
+    char **pp = parts;                       // walk the array of pointers with a pointer
+    printf("**pp = '%c', *(pp[2] + 1) = '%c'\n", **pp, *(pp[2] + 1));
+    return 0;
+}
+```
+
+```text
+[indented]
+part 0: red
+part 1: green
+part 2: blue
+part 3: cyan
+**pp = 'r', *(pp[2] + 1) = 'l'
+```
+
+</Run>
+
+<Run title="6. const, void * and qsort">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// qsort hands us void pointers; we convert them back to the real type.
+int by_value(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);          // -1, 0 or 1 without risking overflow
+}
+
+int by_length(const void *a, const void *b) {
+    const char *s = *(const char *const *)a;   // elements are const char *
+    const char *t = *(const char *const *)b;
+    int d = (int)strlen(s) - (int)strlen(t);
+    return d ? d : strcmp(s, t);        // break ties so the order is always the same
+}
+
+int main(void) {
+    int v[] = {42, -7, 19, 0, 3, 88, -1};
+    qsort(v, 7, sizeof v[0], by_value);
+    for (int i = 0; i < 7; i++) printf("%d ", v[i]);
+    printf("\n");
+
+    const char *words[] = {"pointer", "a", "array", "decay", "int"};
+    qsort(words, 5, sizeof words[0], by_length);
+    for (int i = 0; i < 5; i++) printf("%s ", words[i]);
+    printf("\n");
+
+    int x = 1, y = 2;
+    const int *read_only = &x;    // can move, can't write through
+    read_only = &y;
+    int *const fixed = &x;        // can write through, can't move
+    *fixed = 10;
+    printf("*read_only = %d, x = %d\n", *read_only, x);
+    return 0;
+}
+```
+
+```text
+-7 -1 0 3 19 42 88 
+a int array decay pointer 
+*read_only = 2, x = 10
+```
+
+</Run>
+
+`qsort` knows nothing about your element type. It moves bytes around and calls your comparison function with two `void *` arguments, and your function turns them back into what they really are. This is how C writes generic code; C++ 6 shows how templates do the same thing with full type checking.
+
+## <span class="sec-tag">Build it</span>Reverse, rotate and search with pointers only
+
+The module project rewrites three classic array operations without a single `[]`. Each function takes a half-open range `[first, last)` of pointers, the same shape as the C++ standard algorithms. Rotation uses the "three reversals" trick: to rotate left by k, reverse the first k elements, reverse the rest, then reverse the whole range.
+
+<Run title="7. Project: a pointer-only toolkit">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+
+void swap_ints(int *a, int *b) { int t = *a; *a = *b; *b = t; }
+
+void reverse(int *first, int *last) {          // [first, last)
+    while (first < last && first < --last)
+        swap_ints(first++, last);
+}
+
+void rotate_left(int *first, int *last, ptrdiff_t k) {
+    ptrdiff_t n = last - first;
+    if (n == 0) return;
+    k %= n;
+    if (k < 0) k += n;                         // rotate right by turning it into left
+    reverse(first, first + k);
+    reverse(first + k, last);
+    reverse(first, last);
+}
+
+int *linear_find(int *first, int *last, int value) {
+    for (; first != last; first++)
+        if (*first == value) return first;
+    return last;                               // "not found" is last, like C++
+}
+
+int *binary_find(int *first, int *last, int value) {   // range must be sorted
+    int *end = last;
+    while (first < last) {
+        int *mid = first + (last - first) / 2;  // never (first + last) / 2: can't add pointers
+        if (*mid < value) first = mid + 1;
+        else last = mid;
+    }
+    return (first != end && *first == value) ? first : end;
+}
+
+void show(const char *label, const int *first, const int *last) {
+    printf("%-14s", label);
+    while (first != last) printf(" %d", *first++);
+    printf("\n");
+}
+
+int main(void) {
+    int a[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    int *b = a, *e = a + sizeof a / sizeof *a;
+    show("start", b, e);
+    reverse(b, e);        show("reversed", b, e);
+    reverse(b, e);
+    rotate_left(b, e, 3); show("rotate left 3", b, e);
+    rotate_left(b, e, -3); show("rotate back", b, e);
+    rotate_left(b, e, -2); show("rotate right 2", b, e);
+    rotate_left(b, e, 2);
+
+    int *hit = linear_find(b, e, 6);
+    printf("linear_find 6: %s at index %td\n", hit != e ? "found" : "missing", hit - b);
+    hit = linear_find(b, e, 99);
+    printf("linear_find 99: %s\n", hit != e ? "found" : "missing");
+
+    for (int v = 0; v <= 9; v += 3) {
+        hit = binary_find(b, e, v);
+        if (hit != e) printf("binary_find %d: index %td\n", v, hit - b);
+        else          printf("binary_find %d: missing\n", v);
+    }
+    return 0;
+}
+```
+
+```text
+start          1 2 3 4 5 6 7 8
+reversed       8 7 6 5 4 3 2 1
+rotate left 3  4 5 6 7 8 1 2 3
+rotate back    1 2 3 4 5 6 7 8
+rotate right 2 7 8 1 2 3 4 5 6
+linear_find 6: found at index 5
+linear_find 99: missing
+binary_find 0: missing
+binary_find 3: index 2
+binary_find 6: index 5
+binary_find 9: missing
+```
+
+</Run>
+
+`binary_find` computes the middle as `first + (last - first) / 2`. You can't add two pointers (the sum of two addresses means nothing), but you can subtract them to get a count and add a count to a pointer. Returning `last` for "not found" instead of `NULL` means the caller can always compare against the end of the range.
+
+## Check yourself
+
+<Quiz q={[
+{q:"int x = 5; int *p = &x; *p = 9; What is x?", o:["5","9","The address of p","Undefined"], a:1, w:"*p follows the pointer to x, so the store writes x."},
+{q:"int a[4]; int *p = a; How many bytes does p + 1 move forward from p?", o:["1","4 (sizeof(int))","8 (sizeof a pointer)","16"], a:1, w:"Pointer arithmetic counts elements of the pointed-to type. One int is 4 bytes."},
+{q:"What does *p++ do?", o:["Adds 1 to the value p points at","Reads the value at p, then moves p to the next element","Moves p, then reads","It does not compile"], a:1, w:"Postfix ++ binds tighter than *, so it is *(p++): use the current element, then advance p. (*p)++ would add 1 to the value."},
+{q:"Which declaration lets you change the int but not move the pointer?", o:["const int *p","int const *p","int *const p","const int *const p"], a:2, w:"Read from the name outward: p is a const pointer to int. The first two are the same thing: a movable pointer to a read-only int."},
+{q:"Why does a function that allocates and hands back a buffer through a parameter need char **?", o:["char * is too short","To change the caller's pointer, you need the pointer's address","Because malloc returns char **","It doesn't; char * works"], a:1, w:"C passes by value. To change any variable of the caller, including a pointer, the function needs its address."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Count with a pointer
+
+Write `count_char(const char *s, char c)` that counts how many times `c` appears, using only a pointer that moves through the string.
+
+<details>
+<summary>Show a solution</summary>
+
+Loop while the byte under the pointer isn't zero, comparing and moving on each pass.
+
+<Run title="count_char">
+
+```c
+#include <stdio.h>
+
+size_t count_char(const char *s, char c) {
+    size_t n = 0;
+    for (; *s; s++)
+        if (*s == c) n++;
+    return n;
+}
+
+int main(void) {
+    const char *t = "mississippi";
+    for (const char *p = "misp"; *p; p++)
+        printf("'%c' appears %zu times in %s\n", *p, count_char(t, *p), t);
+    return 0;
+}
+```
+
+```text
+'m' appears 1 times in mississippi
+'i' appears 4 times in mississippi
+'s' appears 4 times in mississippi
+'p' appears 2 times in mississippi
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Second largest
+
+Write `const int *second_largest(const int *first, const int *last)` that returns a pointer to the second-largest distinct value, or `last` if there isn't one.
+
+<details>
+<summary>Show a solution</summary>
+
+Track two pointers, one for the largest and one for the runner-up. Starting both at `last` means "nothing yet".
+
+<Run title="Second largest">
+
+```c
+#include <stdio.h>
+
+const int *second_largest(const int *first, const int *last) {
+    const int *big = last, *second = last;
+    for (const int *p = first; p != last; p++) {
+        if (big == last || *p > *big) { second = big; big = p; }
+        else if (*p != *big && (second == last || *p > *second)) second = p;
+    }
+    return second;
+}
+
+void test(const int *a, int n) {
+    const int *r = second_largest(a, a + n);
+    if (r == a + n) printf("no second largest\n");
+    else printf("second largest %d at index %td\n", *r, r - a);
+}
+
+int main(void) {
+    int a[] = {4, 9, 2, 9, 7}, b[] = {5, 5, 5}, c[] = {1, 2};
+    test(a, 5); test(b, 3); test(c, 2);
+    return 0;
+}
+```
+
+```text
+second largest 7 at index 4
+no second largest
+second largest 1 at index 0
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Merge two sorted ranges
+
+Merge two sorted arrays into a third with three moving pointers and no indexing.
+
+<details>
+<summary>Show a solution</summary>
+
+Take the smaller head each time, then copy whatever is left from the range that didn't run out. This is the inner step of merge sort.
+
+<Run title="Merge">
+
+```c
+#include <stdio.h>
+
+int *merge(const int *a, const int *ae, const int *b, const int *be, int *out) {
+    while (a != ae && b != be) *out++ = (*b < *a) ? *b++ : *a++;
+    while (a != ae) *out++ = *a++;
+    while (b != be) *out++ = *b++;
+    return out;                       // one past the last element written
+}
+
+int main(void) {
+    int x[] = {1, 4, 6, 9}, y[] = {2, 3, 7, 10, 11, 12}, out[10];
+    int *end = merge(x, x + 4, y, y + 6, out);
+    for (int *p = out; p != end; p++) printf("%d ", *p);
+    printf("(%td values)\n", end - out);
+    return 0;
+}
+```
+
+```text
+1 2 3 4 6 7 9 10 11 12 (10 values)
+```
+
+</Run>
+
+</details>
+</div>

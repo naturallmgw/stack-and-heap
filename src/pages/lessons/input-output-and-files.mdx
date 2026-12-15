@@ -1,0 +1,635 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Input, output and files"
+track: f
+num: 8
+module: f8
+meta: Foundations · Beginner · about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Programs are only useful when they can take data in and send results out. This lesson covers printf and scanf formats, reading lines safely, opening, reading and writing files, binary data with fread and fwrite, checking every step for errors, and a first look at iostream in C++."
+next:
+  href: lessons/debugging-and-tooling/
+  label: "Next: debugging and tooling"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Everything is a stream
+
+<Fig name="f8-streams" wide caption="A C program never talks to the keyboard, the screen or the disk directly. It reads and writes <code>FILE</code> streams. Three are open before <code>main</code> starts: <b>stdin</b>, <b>stdout</b> and <b>stderr</b>. <code>fopen</code> opens more. Each stream has a buffer, so many small writes turn into a few large ones; <code>fclose</code> or <code>fflush</code> empties it." />
+
+Three ideas carry this lesson:
+
+1. **Input can always fail, so check every read.** `scanf` returns how many values it stored, `fgets` returns `NULL` at the end of input, `fopen` returns `NULL` when the file won't open. Code that ignores these return values works on your test data and breaks on everyone else's.
+2. **Read a line, then pick it apart.** Reading whole lines with `fgets` and then parsing them with `sscanf` or `strtol` is far more robust than calling `scanf` directly, because a bad line can be reported and skipped instead of jamming the input.
+3. **Text and binary are different contracts.** Text files hold characters you can read in an editor and are portable everywhere. Binary files hold raw bytes from memory; they're compact and fast but tied to the sizes, padding and byte order of the machine that wrote them.
+
+## <span class="sec-tag">The theory</span>Formats, streams and files
+
+### printf formats
+
+A conversion is `%[flags][width][.precision][length]type`.
+
+| Piece | Examples | Effect |
+|---|---|---|
+| type | `d i u x X o c s f e g p %` | int, unsigned, hex, octal, char, string, floating point, pointer, a literal % |
+| length | `hh h l ll z t j` and `L` | the argument's size: `%ld` long, `%lld` long long, `%zu` size_t, `%Lf` long double |
+| width | `%8d`, `%-8s`, `%*d` | minimum field width; `-` left-aligns; `*` takes the width from an argument |
+| precision | `%.2f`, `%.3s`, `%.4d` | digits after the point; maximum characters of a string; minimum digits |
+| flags | `+ 0 # space` | always show a sign; pad with zeros; `0x` prefix; a space for positive numbers |
+
+A format that doesn't match its argument's type is undefined behaviour. `-Wall` checks literal format strings for you, which is one more reason to keep warnings on. Never pass user text as the format (`printf(name)`); write `printf("%s", name)`.
+
+### scanf and its traps
+
+`scanf("%d", &n)` skips whitespace, reads an integer and returns 1 if it stored one, 0 if the input wasn't a number, or `EOF` at the end of input. Pass addresses (`&n`), except for strings, which are already arrays. Always give `%s` a width (`%19s` for a 20-byte buffer), or a long word overflows the buffer. And when a conversion fails, the bad characters stay in the input, so a loop that retries without discarding them spins forever.
+
+### Reading lines safely
+
+```c
+char line[256];
+while (fgets(line, sizeof line, stdin)) {   // NULL at end of input or on error
+    line[strcspn(line, "\n")] = '\0';        // remove the newline, if there is one
+    ...
+}
+```
+
+`fgets` never writes past the size you give it, and it keeps the `'\n'` when the whole line fit. Never use `gets`: it can't be told the buffer size and was removed from the language in C11. To turn text into numbers, `strtol` and `strtod` report exactly where parsing stopped, so you can tell `"42"` from `"42abc"` and `""`.
+
+### Opening and closing files
+
+| Mode | Opens for | If the file exists | If it doesn't |
+|---|---|---|---|
+| `"r"` | reading | read from the start | fails |
+| `"w"` | writing | **emptied** | created |
+| `"a"` | appending | writes go at the end | created |
+| `"r+"`, `"w+"`, `"a+"` | reading and writing | as above | as above |
+| add `b`, as in `"rb"` | binary data | (no newline translation on Windows) | |
+
+`fopen` returns `NULL` on failure and sets `errno`; `perror("data.csv")` prints a message such as `data.csv: No such file or directory`. Every successful `fopen` needs one `fclose`, which flushes the buffer and can itself fail (for example, when the disk is full).
+
+### Binary data
+
+`fwrite(ptr, size, count, f)` copies `count` objects of `size` bytes from memory to the file; `fread` copies them back. Both return how many whole objects they transferred. `fseek` and `ftell` move around in a file and report the position. Binary files are fine as a cache or a save file read back by the same program; for anything shared, prefer text or a defined format (C 10 and Core 3 cover byte order and padding).
+
+### iostream in C++
+
+C++ streams (`std::cin`, `std::cout`, `std::ifstream`, `std::ofstream`) are type-safe: `std::cout << x` picks the right formatting from `x`'s type, so there's no format string to get wrong. `std::getline(std::cin, s)` reads a whole line into a `std::string` that grows as needed. C++20 adds `std::format`, which brings back format strings with compile-time checking. A stream turns false when a read fails, so `while (std::cin >> n)` reads until the end or the first bad value.
+
+<Callout kind="core">
+Underneath <code>printf</code> and <code>fwrite</code> are the operating system's <code>write</code> and <code>read</code> calls, which move bytes between your memory and a file descriptor: 0 for stdin, 1 for stdout, 2 for stderr. A system call costs far more than a function call, which is why the C library buffers. stdout is <b>line-buffered</b> when it goes to a terminal and <b>fully buffered</b> when redirected to a file or pipe, so output can appear later than you expect, or be lost if the program crashes before the buffer is flushed. C 10 uses the system calls directly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Input and output in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer. Programs that read input come with sample input; press **Edit** to change it.
+
+<Run title="1. printf formats you'll actually use">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int n = 42, neg = -7;
+    double pi = 3.14159265358979;
+    const char *name = "Ada";
+
+    printf("[%d] [%5d] [%-5d] [%05d] [%+d] [%+d]\n", n, n, n, n, n, neg);
+    printf("[%x] [%X] [%#x] [%o] [%#o]\n", 255, 255, 255, 8, 8);
+    printf("[%f] [%.2f] [%8.3f] [%e] [%g]\n", pi, pi, pi, pi, 0.0001234);
+    printf("[%s] [%8s] [%-8s] [%.2s]\n", name, name, name, name);
+    printf("[%c] [%c] [%%]\n", 'A', 65);
+
+    int width = 10;
+    printf("[%*d] width from an argument\n", width, n);
+    printf("%zu is a size_t, %lld is a long long\n", sizeof(double), 1LL << 40);
+
+    printf("%-10s %8s\n", "item", "price");          // a small aligned table
+    printf("%-10s %8.2f\n", "coffee", 3.5);
+    printf("%-10s %8.2f\n", "sandwich", 7.25);
+    return 0;
+}
+```
+
+```text
+[42] [   42] [42   ] [00042] [+42] [-7]
+[ff] [FF] [0xff] [10] [010]
+[3.141593] [3.14] [   3.142] [3.141593e+00] [0.0001234]
+[Ada] [     Ada] [Ada     ] [Ad]
+[A] [A] [%]
+[        42] width from an argument
+8 is a size_t, 1099511627776 is a long long
+item          price
+coffee         3.50
+sandwich       7.25
+```
+
+</Run>
+
+<Run title="2. scanf: check what it returns" stdin="12 7.5 hello
+x
+99
+">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    int i; double d; char word[16];
+    int got = scanf("%d %lf %15s", &i, &d, word);     // %15s: never more than 15 chars
+    printf("scanf stored %d values: %d, %g, %s\n", got, i, d, word);
+
+    got = scanf("%d", &i);                             // the next input is "x"
+    printf("reading a number from \"x\": scanf returned %d\n", got);
+
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) {}     // throw away the rest of the bad line
+
+    got = scanf("%d", &i);
+    printf("after discarding the line: returned %d, value %d\n", got, i);
+    got = scanf("%d", &i);
+    printf("at the end of input: returned %d (EOF is %d)\n", got, EOF);
+    return 0;
+}
+```
+
+```text
+scanf stored 3 values: 12, 7.5, hello
+reading a number from "x": scanf returned 0
+after discarding the line: returned 1, value 99
+at the end of input: returned -1 (EOF is -1)
+```
+
+</Run>
+
+When `scanf("%d")` meets an `x`, it returns 0 and leaves the `x` where it was. Without the `getchar` loop, every later `scanf("%d")` would fail on the same `x` forever.
+
+<Run title="3. Read lines with fgets, parse with strtol" stdin="42
+  17  
+3x
+-8
+
+99999999999999999999
+">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <stdbool.h>
+
+// Parses a whole line as one integer. Rejects empty lines, junk and overflow.
+bool parse_long(const char *s, long *out) {
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s) return false;                  // no digits at all
+    while (*end == ' ' || *end == '\t') end++;   // allow trailing spaces
+    if (*end != '\0') return false;              // junk after the number
+    if (errno == ERANGE) return false;           // too big for long
+    *out = v;
+    return true;
+}
+
+int main(void) {
+    char line[128];
+    long total = 0;
+    int lineno = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        lineno++;
+        line[strcspn(line, "\n")] = '\0';
+        long v;
+        if (parse_long(line, &v)) {
+            total += v;
+            printf("line %d: %ld\n", lineno, v);
+        } else {
+            printf("line %d: skipped \"%s\"\n", lineno, line);
+        }
+    }
+    printf("total %ld\n", total);
+    return 0;
+}
+```
+
+```text
+line 1: 42
+line 2: 17
+line 3: skipped "3x"
+line 4: -8
+line 5: skipped ""
+line 6: skipped "99999999999999999999"
+total 51
+```
+
+</Run>
+
+This is the pattern to copy for any program that reads numbers: a line at a time, a parser that says yes or no, and a clear message for the lines it rejects. `strtol` skips leading spaces itself, and sets `errno` to `ERANGE` when the number doesn't fit.
+
+<Run title="4. Writing a text file, then reading it back">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    const char *path = "scores.txt";
+
+    FILE *out = fopen(path, "w");
+    if (!out) { perror(path); return 1; }
+    fprintf(out, "ada 91\ngrace 88\nlinus 79\n");
+    if (fclose(out) != 0) { perror("closing"); return 1; }
+
+    FILE *app = fopen(path, "a");            // append keeps what is there
+    if (!app) { perror(path); return 1; }
+    fprintf(app, "ken 95\n");
+    fclose(app);
+
+    FILE *in = fopen(path, "r");
+    if (!in) { perror(path); return 1; }
+    char name[32];
+    int score, count = 0, best = -1;
+    char best_name[32] = "";
+    while (fscanf(in, "%31s %d", name, &score) == 2) {
+        printf("%-6s %3d\n", name, score);
+        count++;
+        if (score > best) { best = score; strcpy(best_name, name); }
+    }
+    fclose(in);
+    printf("%d people, best is %s with %d\n", count, best_name, best);
+
+    FILE *missing = fopen("no-such-file.txt", "r");
+    if (!missing) perror("no-such-file.txt");    // prints to stderr
+    remove(path);                                // tidy up
+    return 0;
+}
+```
+
+```text
+ada     91
+grace   88
+linus   79
+ken     95
+4 people, best is ken with 95
+no-such-file.txt: No such file or directory
+```
+
+</Run>
+
+`perror` writes to **stderr**, so its message stays separate from normal output: `./prog > out.txt` still shows errors on screen. The output panel here shows both streams together.
+
+<Run title="5. Binary files: fwrite, fread, fseek">
+
+```c
+#include <stdio.h>
+
+struct reading { int sensor; double value; };
+
+int main(void) {
+    struct reading data[] = {{1, 20.5}, {2, 19.75}, {3, 22.0}, {4, 21.25}};
+    const char *path = "readings.bin";
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); return 1; }
+    size_t wrote = fwrite(data, sizeof data[0], 4, f);
+    fclose(f);
+    printf("wrote %zu records of %zu bytes\n", wrote, sizeof data[0]);
+
+    f = fopen(path, "rb");
+    if (!f) { perror(path); return 1; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    printf("file size: %ld bytes\n", size);
+
+    fseek(f, 2 * (long)sizeof(struct reading), SEEK_SET);   // jump straight to record 2
+    struct reading r;
+    if (fread(&r, sizeof r, 1, f) == 1)
+        printf("record 2: sensor %d, value %.2f\n", r.sensor, r.value);
+
+    rewind(f);
+    struct reading back[4];
+    size_t got = fread(back, sizeof back[0], 4, f);
+    double sum = 0;
+    for (size_t i = 0; i < got; i++) sum += back[i].value;
+    printf("read %zu records, average %.3f\n", got, sum / got);
+    fclose(f);
+    remove(path);
+    return 0;
+}
+```
+
+```text
+wrote 4 records of 16 bytes
+file size: 64 bytes
+record 2: sensor 3, value 22.00
+read 4 records, average 20.875
+```
+
+</Run>
+
+Each record is 16 bytes, not 12: the compiler adds 4 bytes of **padding** after `sensor` so that `value` starts on an 8-byte boundary. Fixed-size records are what make the `fseek` jump possible: record n always starts at byte `n × 16`. C 2 explains padding properly.
+
+<Run title="6. The same ideas with C++ streams" lang="cpp" stdin="Ada Lovelace
+1815 36
+">
+
+```cpp
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+int main() {
+    std::string full_name;
+    std::getline(std::cin, full_name);              // a whole line, any length
+    int born, age;
+    if (!(std::cin >> born >> age)) {
+        std::cerr << "expected two numbers\n";
+        return 1;
+    }
+    std::cout << full_name << " was born in " << born << " and lived " << age << " years\n";
+
+    std::cout << std::fixed << std::setprecision(2)
+              << "pi = " << 3.14159 << '\n'
+              << std::setw(8) << 42 << "|\n"
+              << std::left << std::setw(8) << 42 << "|\n";
+
+    {
+        std::ofstream out("people.txt");            // closed automatically at the }
+        out << "Ada 1815\nAlan 1912\nGrace 1906\n";
+    }
+    std::ifstream in("people.txt");
+    if (!in) { std::cerr << "can't open people.txt\n"; return 1; }
+    std::string name;
+    int year, earliest = 9999;
+    while (in >> name >> year)
+        if (year < earliest) earliest = year;
+    std::cout << "earliest year: " << earliest << '\n';
+
+    std::istringstream parts("10,20,30");           // parse a string like a stream
+    std::string piece;
+    int sum = 0;
+    while (std::getline(parts, piece, ',')) sum += std::stoi(piece);
+    std::cout << "sum of 10,20,30 = " << sum << '\n';
+    std::remove("people.txt");
+    return 0;
+}
+```
+
+```text
+Ada Lovelace was born in 1815 and lived 36 years
+pi = 3.14
+      42|
+42      |
+earliest year: 1815
+sum of 10,20,30 = 60
+```
+
+</Run>
+
+There's no `fclose` in sight: the file closes when `out` goes out of scope at the `}`. That is **RAII**, the idea C++ 3 is built around. Note too that `std::setw` applies to the next value only, while `std::fixed` and `std::setprecision` stay in effect until you change them.
+
+## <span class="sec-tag">Build it</span>A CSV reader with column averages
+
+The module project reads a CSV file with a header row and prints the average of each numeric column. It reads line by line with `fgets`, splits fields on commas, and treats a blank or non-numeric field as missing rather than as zero. On your own machine you'd open the file named on the command line with `fopen(argv[1], "r")`; here it reads stdin so you can edit the data.
+
+<Run title="7. Project: column averages from a CSV" stdin="city,temp_c,rain_mm,wind_kmh
+Dhaka,31.5,12.0,9
+Lisbon,22.1,,14
+Oslo,8.4,3.5,21
+Lima,19.0,0.0,
+Cairo,35.2,0,11
+">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAXCOLS 16
+#define MAXLINE 512
+
+// Splits line in place on commas. Empty fields stay as "" so columns line up.
+int split_csv(char *line, char *fields[], int max) {
+    int n = 0;
+    char *start = line;
+    for (char *p = line; ; p++) {
+        if (*p == ',' || *p == '\0') {
+            int last = (*p == '\0');
+            *p = '\0';
+            if (n < max) fields[n++] = start;
+            if (last) break;
+            start = p + 1;
+        }
+    }
+    return n;
+}
+
+int main(void) {
+    char line[MAXLINE];
+    char header[MAXLINE];
+    char *names[MAXCOLS];
+    double sum[MAXCOLS] = {0};
+    int count[MAXCOLS] = {0}, missing[MAXCOLS] = {0};
+
+    if (!fgets(header, sizeof header, stdin)) { fprintf(stderr, "empty input\n"); return 1; }
+    header[strcspn(header, "\r\n")] = '\0';
+    int ncols = split_csv(header, names, MAXCOLS);
+
+    int rows = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0] == '\0') continue;               // skip blank lines
+        char *f[MAXCOLS];
+        int n = split_csv(line, f, MAXCOLS);
+        rows++;
+        for (int c = 0; c < ncols; c++) {
+            char *end;
+            double v = (c < n) ? strtod(f[c], &end) : 0;
+            if (c < n && end != f[c] && *end == '\0') { sum[c] += v; count[c]++; }
+            else missing[c]++;
+        }
+    }
+
+    printf("%d rows, %d columns\n", rows, ncols);
+    printf("%-10s %8s %6s %8s\n", "column", "average", "count", "missing");
+    for (int c = 0; c < ncols; c++) {
+        if (count[c] == 0) { printf("%-10s %8s %6d %8d\n", names[c], "-", 0, missing[c]); continue; }
+        printf("%-10s %8.2f %6d %8d\n", names[c], sum[c] / count[c], count[c], missing[c]);
+    }
+    return 0;
+}
+```
+
+```text
+5 rows, 4 columns
+column      average  count  missing
+city              -      0        5
+temp_c        23.24      5        0
+rain_mm        3.88      4        1
+wind_kmh      13.75      4        1
+```
+
+</Run>
+
+The `city` column has no numbers, so it shows `-` and every row counts as missing. That's the honest answer: guessing zero for a missing value would quietly drag the averages down. `strcspn(line, "\r\n")` also strips the carriage return that files saved on Windows put before each newline. Real CSV allows quoted fields containing commas; handling those is Exercise 3 of C 3.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What does scanf(\"%d\", &n) return when the next input is the letter x?", o:["-1","0","1","The character code of x"], a:1, w:"scanf returns the number of values it stored. It stored none, and the x stays in the input."},
+{q:"Which mode empties an existing file when it is opened?", o:["\"r\"","\"a\"","\"w\"","\"r+\""], a:2, w:"\"w\" truncates the file to zero length (or creates it). Use \"a\" to add to the end instead."},
+{q:"Why use fgets instead of gets?", o:["fgets is faster","fgets takes the buffer size and never writes past it; gets can't, and was removed in C11","gets doesn't read spaces","There is no difference"], a:1, w:"gets has no way to know the buffer size, so a long line overflows it."},
+{q:"printf(\"[%-6s]\", \"ab\") prints…", o:["[ab]","[    ab]","[ab    ]","[ab----]"], a:2, w:"Width 6, left-aligned with -, padded with spaces on the right."},
+{q:"A program prints with printf and then crashes. Why might some output never appear?", o:["printf doesn't work before a crash","The text was still in stdout's buffer and was never flushed","stderr swallowed it","The terminal deletes it"], a:1, w:"stdout is buffered, especially when redirected. Unflushed data is lost if the process dies. stderr is unbuffered."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Number the lines
+
+Read text from stdin and print each line with its number, right-aligned in 4 columns, then report how many lines were longer than 20 characters.
+
+<details>
+<summary>Show a solution</summary>
+
+`fgets` plus `strcspn` gives each line without its newline; `%4d` lines the numbers up.
+
+<Run title="Number lines" stdin="first line
+a somewhat longer second line
+third
+and the fourth one is long as well
+">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    char line[256];
+    int n = 0, long_lines = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\n")] = '\0';
+        printf("%4d  %s\n", ++n, line);
+        if (strlen(line) > 20) long_lines++;
+    }
+    printf("%d lines, %d longer than 20 characters\n", n, long_lines);
+    return 0;
+}
+```
+
+```text
+   1  first line
+   2  a somewhat longer second line
+   3  third
+   4  and the fourth one is long as well
+4 lines, 2 longer than 20 characters
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Sum the numbers, skip the words
+
+Read whitespace-separated tokens until the end of input. Add up the ones that are numbers and count the ones that aren't, using `scanf("%63s")` and `strtod`.
+
+<details>
+<summary>Show a solution</summary>
+
+Reading every token as a string means `scanf` never gets stuck; `strtod` then decides whether the whole token was a number.
+
+<Run title="Numbers among words" stdin="3 apples 4.5 and -2 pears 1e2 10kg
+">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    char tok[64];
+    double total = 0;
+    int nums = 0, words = 0;
+    while (scanf("%63s", tok) == 1) {
+        char *end;
+        double v = strtod(tok, &end);
+        if (end != tok && *end == '\0') { total += v; nums++; }
+        else { words++; printf("not a number: %s\n", tok); }
+    }
+    printf("%d numbers adding to %g, %d other tokens\n", nums, total, words);
+    return 0;
+}
+```
+
+```text
+not a number: apples
+not a number: and
+not a number: pears
+not a number: 10kg
+4 numbers adding to 105.5, 4 other tokens
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Copy a file and count its bytes
+
+Write a small file, then copy it to another file in 8-byte chunks with `fread` and `fwrite`, and check the copy is identical.
+
+<details>
+<summary>Show a solution</summary>
+
+`fread` returns how many bytes it got, which is less than the chunk size on the last pass. Write exactly that many.
+
+<Run title="Copy in chunks">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    FILE *f = fopen("a.txt", "wb");
+    if (!f) { perror("a.txt"); return 1; }
+    fputs("The quick brown fox jumps over the lazy dog.\n", f);
+    fclose(f);
+
+    FILE *in = fopen("a.txt", "rb"), *out = fopen("b.txt", "wb");
+    if (!in || !out) { perror("open"); return 1; }
+    char buf[8];
+    size_t n, total = 0, chunks = 0;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+        fwrite(buf, 1, n, out);
+        total += n; chunks++;
+    }
+    fclose(in); fclose(out);
+    printf("copied %zu bytes in %zu chunks\n", total, chunks);
+
+    char x[128] = "", y[128] = "";
+    in = fopen("a.txt", "rb"); x[fread(x, 1, sizeof x - 1, in)] = '\0'; fclose(in);
+    in = fopen("b.txt", "rb"); y[fread(y, 1, sizeof y - 1, in)] = '\0'; fclose(in);
+    printf("identical: %s\n", strcmp(x, y) == 0 ? "yes" : "no");
+    remove("a.txt"); remove("b.txt");
+    return 0;
+}
+```
+
+```text
+copied 45 bytes in 6 chunks
+identical: yes
+```
+
+</Run>
+
+</details>
+</div>
