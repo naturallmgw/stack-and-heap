@@ -1,0 +1,531 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Types and variables"
+track: f
+num: 2
+module: f2
+meta: Foundations · Beginner · about 50 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Every value in C and C++ has a type, and the type decides how many bytes it takes, which values fit and what happens at the edges. This lesson covers the built-in types, signed and unsigned numbers, sizeof and limits.h, literals, and the conversions the compiler makes without asking."
+next:
+  href: lessons/cpp-refs/
+  label: "Next: from C to C++"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A type is a size and a meaning
+
+<Fig name="f2-types" wide caption="<b>Left:</b> how many bytes each basic type takes on a 64-bit Linux or macOS machine. <b>Right:</b> the same eight bits mean 255 if the type is <code>unsigned char</code> and -1 if it is <code>signed char</code>. Unsigned numbers wrap around when they pass their maximum; signed numbers must never overflow." />
+
+Three ideas carry this lesson:
+
+1. **A variable is a named piece of memory with a type.** The type says how many bytes the variable takes and how to read those bytes: as a whole number, a signed whole number or a floating-point number.
+2. **Sizes are not fixed by the language.** The standard only sets minimums. `int` is 4 bytes on every desktop you'll meet, but `long` is 8 bytes on Linux and macOS and 4 on Windows. When the exact size matters, use `int32_t`, `uint64_t` and the other fixed-width types.
+3. **The compiler converts between types without asking.** Mixing `int` with `double`, or signed with unsigned, triggers rules called the usual arithmetic conversions. Most of the time they do what you expect; when they don't, the bug is quiet.
+
+## <span class="sec-tag">The theory</span>The built-in types
+
+### Declaring and initialising
+
+```c
+int count = 0;          // declare and give a starting value
+double price = 9.99;
+char grade = 'A';       // a char holds one byte, here the code for 'A' (65)
+int total;              // declared but NOT initialised: its value is garbage
+```
+
+A declaration gives a name a type. An initialiser gives it a first value. A local variable without an initialiser holds whatever bytes were already in that memory, and reading it is undefined behaviour. Always initialise. C++ adds brace initialisation, `int count{0};`, which also refuses narrowing conversions such as `int x{3.7};`.
+
+### Whole numbers
+
+| Type | Typical size | Guaranteed range at least |
+|---|---|---|
+| `char` | 1 byte | -127 to 127 or 0 to 255 (signedness is up to the platform) |
+| `short` | 2 bytes | -32,767 to 32,767 |
+| `int` | 4 bytes | -32,767 to 32,767 (in practice -2,147,483,648 to 2,147,483,647) |
+| `long` | 8 bytes (Linux, macOS), 4 (Windows) | about ±2.1 billion |
+| `long long` | 8 bytes | about ±9.2 × 10¹⁸ |
+
+Each has an `unsigned` partner that drops negative numbers and doubles the top of the range: `unsigned int` goes from 0 to 4,294,967,295. Plain `char` may be signed or unsigned depending on the platform (signed on x86, unsigned on ARM Linux), so write `signed char` or `unsigned char` when you store small numbers in it.
+
+Signed numbers use **two's complement** on every machine you'll use, and C23 and C++20 now require it. The top bit counts as a large negative number: in 8 bits, `11111111` is -128 + 127 = -1.
+
+### Floating point
+
+`float` (4 bytes, about 7 significant digits) and `double` (8 bytes, about 15 to 16 digits) store numbers in binary scientific notation. Most decimal fractions, including 0.1, can't be stored exactly, so `0.1 + 0.2 == 0.3` is false. Use `double` by default; use `float` when memory or a GPU API calls for it. Compare floating-point results with a tolerance, never with `==`.
+
+### bool
+
+C99 added `_Bool` and the header `<stdbool.h>`, which gives you `bool`, `true` and `false`. In C23 they are keywords and need no header. C++ has always had `bool`. Any non-zero value converts to `true`.
+
+### sizeof and limits.h
+
+`sizeof` gives the size of a type or variable in bytes, as a value of type `size_t` (an unsigned type, printed with `%zu`). `<limits.h>` names the ranges: `INT_MAX`, `INT_MIN`, `UINT_MAX`, `LLONG_MAX`, `CHAR_BIT` (bits per byte, 8 everywhere you'll go). `<float.h>` does the same for floating point: `DBL_MAX`, `DBL_EPSILON`, `FLT_DIG`.
+
+### Fixed-width types
+
+`<stdint.h>` gives exact sizes: `int8_t`, `int16_t`, `int32_t`, `int64_t` and their `uint` versions. Use them for file formats, network protocols, hardware registers and anywhere the size must not change between machines. To print them portably, `<inttypes.h>` provides format macros such as `PRId64`. `size_t` is the type for sizes and array indexes; `ptrdiff_t` is for the difference between two pointers.
+
+### Literals
+
+| Literal | Type |
+|---|---|
+| `42`, `0x2A`, `052`, `0b101010` | `int` (decimal, hex, octal, binary; binary is C23 and C++14) |
+| `42u`, `42L`, `42LL`, `42ULL` | `unsigned`, `long`, `long long`, `unsigned long long` |
+| `3.14`, `1e-3` | `double` |
+| `3.14f` | `float` |
+| `'A'` | `int` in C, `char` in C++ |
+| `"hi"` | an array of 3 `char`: `'h'`, `'i'` and the terminating `'\0'` |
+
+A leading zero makes octal, so `010` is 8, not 10. Large numbers can use a digit separator: `1'000'000` in C23 and C++14.
+
+### Conversions the compiler makes for you
+
+**Integer promotion:** before arithmetic, `char` and `short` are converted to `int`. So `unsigned char a = 200, b = 100; a + b` is 300, an `int`, not 44.
+
+**Usual arithmetic conversions:** when an operator gets two different types, the "smaller" one is converted to the "larger". `int` with `double` becomes `double`. The surprising case is signed with unsigned of the same size: the signed value is converted to **unsigned**. So `-1 < 1u` is false, because -1 becomes 4,294,967,295.
+
+**Assignment** converts to the type of the variable. A `double` assigned to an `int` loses its fraction (it truncates towards zero, so 3.99 becomes 3 and -3.99 becomes -3). A value too large for an unsigned target wraps around modulo 2ⁿ. A value too large for a signed target gives an implementation-defined result.
+
+<Callout kind="warn" title="Signed overflow is undefined">
+Unsigned arithmetic wraps around by definition: `UINT_MAX + 1u` is 0. Signed arithmetic must not overflow: `INT_MAX + 1` is undefined behaviour, and optimisers rely on it never happening. A loop like `for (int i = 0; i >= 0; i++)` may never end, or may be deleted. Core 6 shows exactly how compilers use this. Compile with `-fsanitize=undefined` while you learn and it will report every overflow.
+</Callout>
+
+## <span class="sec-tag">The code</span>Types in practice
+
+Press **Run it** on any program to compile and run it with GCC on Compiler Explorer. **Edit** lets you change the code first. The output shown before you press Run is from our own run with the same compiler.
+
+<Run title="1. How big is each type?">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    printf("char        %zu\n", sizeof(char));
+    printf("short       %zu\n", sizeof(short));
+    printf("int         %zu\n", sizeof(int));
+    printf("long        %zu\n", sizeof(long));
+    printf("long long   %zu\n", sizeof(long long));
+    printf("float       %zu\n", sizeof(float));
+    printf("double      %zu\n", sizeof(double));
+    printf("long double %zu\n", sizeof(long double));
+    printf("void *      %zu\n", sizeof(void *));
+
+    int scores[10];
+    printf("an array of 10 ints: %zu bytes\n", sizeof scores);
+    return 0;
+}
+```
+
+```text
+char        1
+short       2
+int         4
+long        8
+long long   8
+float       4
+double      8
+long double 16
+void *      8
+an array of 10 ints: 40 bytes
+```
+
+</Run>
+
+`sizeof` works on a type in brackets or on any expression. On an array it gives the whole array's size, which is how you count elements: `sizeof scores / sizeof scores[0]`. That only works where the array is declared; Foundations 6 shows why.
+
+<Run title="2. Ranges from limits.h, and what happens at the edges">
+
+```c
+#include <stdio.h>
+#include <limits.h>
+
+int main(void) {
+    printf("int:           %d to %d\n", INT_MIN, INT_MAX);
+    printf("unsigned int:  0 to %u\n", UINT_MAX);
+    printf("long long:     %lld to %lld\n", LLONG_MIN, LLONG_MAX);
+
+    unsigned int u = UINT_MAX;
+    u = u + 1;                       // unsigned wraps around: defined
+    printf("UINT_MAX + 1 = %u\n", u);
+
+    unsigned char small = 250;
+    small += 10;                     // 260 does not fit in 8 bits: 260 - 256
+    printf("250 + 10 in an unsigned char = %d\n", small);
+
+    signed char sc = (signed char)0xFF;  // the byte 11111111 read as signed
+    unsigned char uc = 0xFF;
+    printf("0xFF as signed char = %d, as unsigned char = %d\n", sc, uc);
+    return 0;
+}
+```
+
+```text
+int:           -2147483648 to 2147483647
+unsigned int:  0 to 4294967295
+long long:     -9223372036854775808 to 9223372036854775807
+UINT_MAX + 1 = 0
+250 + 10 in an unsigned char = 4
+0xFF as signed char = -1, as unsigned char = 255
+```
+
+</Run>
+
+We don't run `INT_MAX + 1` here, because it is undefined behaviour: the compiler is allowed to assume it never happens. Exercise 3 shows how to catch it.
+
+<Run title="3. Integer promotion and the signed-unsigned trap" check="nowarn">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    unsigned char a = 200, b = 100;
+    int sum = a + b;                 // both promoted to int first
+    printf("a + b = %d\n", sum);
+
+    int minus_one = -1;
+    unsigned int one = 1;
+    if (minus_one < one)             // -1 converted to unsigned!
+        printf("-1 < 1u\n");
+    else
+        printf("-1 is NOT less than 1u (it became %u)\n", (unsigned)minus_one);
+
+    int len = -5;
+    unsigned int size = 10;
+    printf("len + size = %u\n", len + size);  // -5 + 10 done in unsigned: 5
+    return 0;
+}
+```
+
+```text
+a + b = 300
+-1 is NOT less than 1u (it became 4294967295)
+len + size = 5
+```
+
+</Run>
+
+GCC prints a warning for the comparison, `comparison of integer expressions of different signedness`, when you compile with `-Wall -Wextra`. That warning is the whole reason to turn warnings on. The fix is to compare values of the same signedness, usually by keeping sizes in `size_t` and never storing a negative number in them.
+
+<Run title="4. Floating point is approximate">
+
+```c
+#include <stdio.h>
+#include <float.h>
+#include <math.h>
+
+int main(void) {
+    double x = 0.1 + 0.2;
+    printf("0.1 + 0.2 = %.17g\n", x);
+    printf("equal to 0.3? %s\n", x == 0.3 ? "yes" : "no");
+    printf("close to 0.3? %s\n", fabs(x - 0.3) < 1e-9 ? "yes" : "no");
+
+    float f = 16777216.0f;           // 2 to the 24th
+    printf("float 16777216 + 1 = %.1f\n", f + 1.0f);
+    printf("float keeps about %d digits, double about %d\n", FLT_DIG, DBL_DIG);
+
+    printf("1.0 / 0.0 = %f, 0.0 / 0.0 = %f\n", 1.0 / 0.0, 0.0 / 0.0);
+    return 0;
+}
+```
+
+```text
+0.1 + 0.2 = 0.30000000000000004
+equal to 0.3? no
+close to 0.3? yes
+float 16777216 + 1 = 16777216.0
+float keeps about 6 digits, double about 15
+1.0 / 0.0 = inf, 0.0 / 0.0 = -nan
+```
+
+</Run>
+
+A `float` has 24 bits for the digits of a number, so above 2²⁴ it can't represent every whole number: 16,777,217 rounds back to 16,777,216. Dividing a floating-point number by zero is not a crash; IEEE 754 defines infinity (`inf`) and "not a number" (`nan`; the GNU C library prints it as `-nan` because of its sign bit). Integer division by zero is undefined behaviour.
+
+<Run title="5. Conversions you write and conversions you don't">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    printf("7 / 2 = %d\n", 7 / 2);              // int / int: fraction dropped
+    printf("7 / 2.0 = %g\n", 7 / 2.0);          // int converted to double
+    printf("(double)7 / 2 = %g\n", (double)7 / 2);
+    printf("-7 / 2 = %d, -7 %% 2 = %d\n", -7 / 2, -7 % 2);  // truncates towards zero
+
+    int i = 3.99;                               // assignment truncates
+    int j = -3.99;
+    printf("3.99 -> %d, -3.99 -> %d\n", i, j);
+
+    char c = 'a' + 2;                           // chars are small integers
+    printf("'a' + 2 = '%c' (code %d)\n", c, c);
+
+    long long big = 1LL << 40;
+    int narrow = (int)big;                      // top bits are lost
+    printf("1 << 40 = %lld, as int = %d\n", big, narrow);
+    return 0;
+}
+```
+
+```text
+7 / 2 = 3
+7 / 2.0 = 3.5
+(double)7 / 2 = 3.5
+-7 / 2 = -3, -7 % 2 = -1
+3.99 -> 3, -3.99 -> -3
+'a' + 2 = 'c' (code 99)
+1 << 40 = 1099511627776, as int = 0
+```
+
+</Run>
+
+The cast `(double)7` converts before the division, so the division happens in `double`. Writing `(double)(7 / 2)` would divide first and give 3.0. In C++ prefer `static_cast<double>(7)`, which is easier to search for and refuses dangerous conversions that a C cast allows silently.
+
+<Run title="6. Fixed-width types and printing them">
+
+```c
+#include <stdio.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <stdbool.h>
+
+int main(void) {
+    int8_t   tiny  = -100;
+    uint16_t port  = 8080;
+    int64_t  bytes = 5000000000;     // too big for 32 bits
+    uint32_t mask  = 0xFF00FF00u;
+    bool     ready = true;
+
+    printf("tiny  = %" PRId8 "\n", tiny);
+    printf("port  = %" PRIu16 "\n", port);
+    printf("bytes = %" PRId64 "\n", bytes);
+    printf("mask  = 0x%08" PRIX32 "\n", mask);
+    printf("ready = %d, sizeof(bool) = %zu\n", ready, sizeof ready);
+    printf("INT64_MAX = %" PRId64 "\n", INT64_MAX);
+    return 0;
+}
+```
+
+```text
+tiny  = -100
+port  = 8080
+bytes = 5000000000
+mask  = 0xFF00FF00
+ready = 1, sizeof(bool) = 1
+INT64_MAX = 9223372036854775807
+```
+
+</Run>
+
+`"%" PRId64` looks odd: `PRId64` is a string such as `"ld"` or `"lld"`, depending on the platform, and C joins adjacent string literals. This is the only portable way to print an `int64_t` with `printf`.
+
+<Callout kind="core" title="C++ notes">
+C++ uses the same types and rules. It adds `auto` (the type comes from the initialiser), brace initialisation that rejects narrowing, `std::numeric_limits<int>::max()` from `<limits>` in place of `INT_MAX`, and `std::cout`, which knows each type and needs no format string. `'A'` is a `char` in C++ but an `int` in C, so `sizeof('A')` is 1 in C++ and 4 in C.
+</Callout>
+
+## <span class="sec-tag">Build it</span>A size and range table for your machine
+
+The module project: one program that prints every built-in type's size and range, so you can run it on each machine you use and compare.
+
+<Run title="7. Project: every type on this machine">
+
+```c
+#include <stdio.h>
+#include <limits.h>
+#include <float.h>
+#include <stdint.h>
+#include <inttypes.h>
+
+#define ROW(name, type, fmt, lo, hi) \
+    printf("%-20s %3zu   " fmt "  ..  " fmt "\n", name, sizeof(type), lo, hi)
+
+int main(void) {
+    printf("%-20s %5s   %s\n", "type", "bytes", "range");
+    ROW("signed char",        signed char,        "%22d",   SCHAR_MIN, SCHAR_MAX);
+    ROW("unsigned char",      unsigned char,      "%22d",   0,         UCHAR_MAX);
+    ROW("short",              short,              "%22d",   SHRT_MIN,  SHRT_MAX);
+    ROW("unsigned short",     unsigned short,     "%22d",   0,         USHRT_MAX);
+    ROW("int",                int,                "%22d",   INT_MIN,   INT_MAX);
+    ROW("unsigned int",       unsigned int,       "%22u",   0u,        UINT_MAX);
+    ROW("long",               long,               "%22ld",  LONG_MIN,  LONG_MAX);
+    ROW("unsigned long",      unsigned long,      "%22lu",  0ul,       ULONG_MAX);
+    ROW("long long",          long long,          "%22lld", LLONG_MIN, LLONG_MAX);
+    ROW("unsigned long long", unsigned long long, "%22llu", 0ull,      ULLONG_MAX);
+    ROW("float",              float,              "%22g",   (double)-FLT_MAX, (double)FLT_MAX);
+    ROW("double",             double,             "%22g",   -DBL_MAX,  DBL_MAX);
+    printf("char is %s here, CHAR_BIT = %d\n", CHAR_MIN < 0 ? "signed" : "unsigned", CHAR_BIT);
+    return 0;
+}
+```
+
+```text
+type                 bytes   range
+signed char            1                     -128  ..                     127
+unsigned char          1                        0  ..                     255
+short                  2                   -32768  ..                   32767
+unsigned short         2                        0  ..                   65535
+int                    4              -2147483648  ..              2147483647
+unsigned int           4                        0  ..              4294967295
+long                   8     -9223372036854775808  ..     9223372036854775807
+unsigned long          8                        0  ..    18446744073709551615
+long long              8     -9223372036854775808  ..     9223372036854775807
+unsigned long long     8                        0  ..    18446744073709551615
+float                  4             -3.40282e+38  ..             3.40282e+38
+double                 8            -1.79769e+308  ..            1.79769e+308
+char is signed here, CHAR_BIT = 8
+```
+
+</Run>
+
+The `ROW` macro saves writing the same `printf` twelve times; Module C 4 explains macros properly. Run it on Windows with MSVC and the `long` rows change to 4 bytes.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Which of these is guaranteed to be exactly 1 byte?", o:["char","short","int","bool"], a:0, w:"sizeof(char) is 1 by definition. Everything else is only given a minimum range."},
+{q:"What is the value of -1 < 1u?", o:["1 (true)","0 (false)","Undefined behaviour","It does not compile"], a:1, w:"The signed -1 is converted to unsigned, becoming UINT_MAX, which is not less than 1."},
+{q:"unsigned char x = 250; x += 10; What is x?", o:["260","4","255","Undefined behaviour"], a:1, w:"Unsigned types wrap modulo 2 to the n: 260 - 256 = 4. This is defined behaviour."},
+{q:"What does int i = -3.99; store?", o:["-4","-3","3","It does not compile"], a:1, w:"Converting floating point to an integer truncates towards zero, so the fraction is dropped and -3.99 becomes -3."},
+{q:"You need a count of bytes that must be 64 bits on every platform. Which type?", o:["long","long long","int64_t or uint64_t","double"], a:2, w:"long is 4 bytes on Windows. long long is at least 64 bits but could be more. The stdint.h types say the size exactly."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Predict, then run
+
+Write down what each line prints before you run it: `printf("%d\n", 5 / 3 * 3);`, `printf("%d\n", 5 * 3 / 3);`, `printf("%g\n", 5 / 3 * 3.0);`, `printf("%d\n", 'Z' - 'A');`
+
+<details>
+<summary>Show the answer</summary>
+
+`5 / 3 * 3` is 3: integer division gives 1, then 1 × 3. `5 * 3 / 3` is 5: 15 / 3. Operators of the same precedence run left to right, so the order matters. `5 / 3 * 3.0` is 3: `5 / 3` is still integer division (1) before the `double` appears. `'Z' - 'A'` is 25, because letters are consecutive codes in ASCII.
+
+<Run title="Check it">
+
+```c
+#include <stdio.h>
+
+int main(void) {
+    printf("%d\n", 5 / 3 * 3);
+    printf("%d\n", 5 * 3 / 3);
+    printf("%g\n", 5 / 3 * 3.0);
+    printf("%d\n", 'Z' - 'A');
+    return 0;
+}
+```
+
+```text
+3
+5
+3
+25
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Average without the trap
+
+This function returns the wrong average for `{1, 2}`. Fix it, and make it safe for an empty array.
+
+```c
+double average(const int *a, int n) {
+    int sum = 0;
+    for (int i = 0; i < n; i++) sum += a[i];
+    return sum / n;
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`sum / n` is integer division, so 3 / 2 gives 1 before it is converted to `double`. Convert one side first. A `long long` sum also avoids overflow on large arrays, and `size_t` is the right type for a count.
+
+<Run title="Fixed average">
+
+```c
+#include <stdio.h>
+#include <stddef.h>
+
+double average(const int *a, size_t n) {
+    if (n == 0) return 0.0;              // or report an error
+    long long sum = 0;
+    for (size_t i = 0; i < n; i++) sum += a[i];
+    return (double)sum / (double)n;
+}
+
+int main(void) {
+    int two[] = {1, 2};
+    int big[] = {2000000000, 2000000000};
+    printf("%g\n", average(two, 2));
+    printf("%g\n", average(big, 2));
+    printf("%g\n", average(NULL, 0));
+    return 0;
+}
+```
+
+```text
+1.5
+2e+09
+0
+```
+
+</Run>
+
+With an `int` sum, the second call would overflow: 4,000,000,000 is more than `INT_MAX`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Catch an overflow
+
+Write a program that adds 1 to `INT_MAX`. Compile it once normally and once with `-fsanitize=undefined`, and compare. Then rewrite the addition so it checks first.
+
+<details>
+<summary>Show a solution</summary>
+
+Without the sanitizer, GCC usually prints -2147483648, but nothing guarantees it. With `gcc -fsanitize=undefined` you get a runtime error such as `signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'`. The safe way is to test before adding, or to use the checked-add built-in that GCC and Clang provide (C23 standardises it as `ckd_add` in `<stdckdint.h>`).
+
+<Run title="Checked addition">
+
+```c
+#include <stdio.h>
+#include <limits.h>
+#include <stdbool.h>
+
+bool add_ok(int a, int b, int *out) {
+    if ((b > 0 && a > INT_MAX - b) || (b < 0 && a < INT_MIN - b))
+        return false;                    // would overflow
+    *out = a + b;
+    return true;
+}
+
+int main(void) {
+    int r;
+    printf("%s\n", add_ok(INT_MAX, 1, &r) ? "fits" : "overflow");
+    if (add_ok(40, 2, &r)) printf("40 + 2 = %d\n", r);
+    printf("builtin says overflow: %d\n", __builtin_add_overflow(INT_MAX, 1, &r));
+    return 0;
+}
+```
+
+```text
+overflow
+40 + 2 = 42
+builtin says overflow: 1
+```
+
+</Run>
+
+</details>
+</div>

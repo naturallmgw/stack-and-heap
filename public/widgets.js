@@ -185,7 +185,7 @@ mem:[
 {q:"What happens to square's variable result after square returns?",o:['It stays until main returns','Its frame is popped and the memory may be reused','It moves to the heap','free releases it'],a:1,w:'Returning pops the frame. The next call can reuse that exact memory.'},
 {q:'Which problem cannot happen with stack memory?',o:['A leak you forgot to free','A stack overflow','Returning a pointer to a local','Reading a variable before setting it'],a:0,w:'Stack memory is reclaimed automatically when the function returns, so there is nothing to forget to free.'}]};
 function quiz(el){
-  const qs=QUIZ[el.dataset.q];
+  const qs=el.dataset.json?JSON.parse(el.dataset.json):QUIZ[el.dataset.q];
   const render=()=>{el.innerHTML=qs.map((x,i)=>`<fieldset class="qq" data-i="${i}"><legend>${i+1}. ${esc(x.q)}</legend>${x.o.map((o,j)=>`<button type="button" class="opt" data-j="${j}">${esc(o)}</button>`).join('')}<p class="why" hidden></p></fieldset>`).join('')+`<div class="score" aria-live="polite"></div>`;};
   el.addEventListener('click',e=>{
     if(e.target.closest('.again')){render();return}
@@ -271,6 +271,48 @@ setLabel();
 if(tg)tg.addEventListener('click',()=>{const t=root.dataset.theme==='light'?'dark':'light';root.dataset.theme=t;
   try{localStorage.setItem('sh-theme',t)}catch(e){}
   const m=$('meta[name=theme-color]');if(m)m.content=t==='light'?'#f6f4ef':'#05060a';setLabel()});
+
+// runnable programs: code is sent to Compiler Explorer (godbolt.org), which compiles and runs it
+const CE={c:{id:'cg132',lang:'c',std:'-std=c17'},cpp:{id:'g132',lang:'c++',std:'-std=c++23'}};
+function runner(el){
+  const blocks=$$('.cb',el);if(!blocks.length)return;
+  const codeEl=$('code',blocks[0]),orig=codeEl.textContent,cfg=CE[el.dataset.lang]||CE.c;
+  let out=blocks[1];
+  if(out){out.classList.add('out');$('.copy',out)?.remove()}
+  else{out=document.createElement('div');out.className='cb out';out.innerHTML='<pre><code></code></pre>';blocks[0].after(out)}
+  const outCode=$('code',out)||$('pre',out);
+  const bar=document.createElement('div');bar.className='run-b';
+  bar.innerHTML='<button type="button" class="btn pri rb">Run it</button><button type="button" class="btn eb">Edit</button><button type="button" class="btn xb" hidden>Reset</button><a class="ce" target="_blank" rel="noopener">Open in Compiler Explorer ↗</a><span class="rs" aria-live="polite"></span>';
+  blocks[0].after(bar);
+  const [rb,eb,xb]=$$('button',bar),st=$('.rs',bar),ce=$('.ce',bar);
+  const flags=()=>`${cfg.std} -O2 -Wall -Wextra ${el.dataset.flags||''}`.trim();
+  const src=()=>(codeEl.innerText??codeEl.textContent).replace(/ /g,' ');
+  const link=()=>{const state={sessions:[{id:1,language:cfg.lang,source:src(),compilers:[{id:cfg.id,options:flags()}],executors:[{compiler:{id:cfg.id,options:flags(),libs:[]},stdin:el.dataset.stdin||''}]}]};
+    ce.href='https://godbolt.org/clientstate/'+btoa(unescape(encodeURIComponent(JSON.stringify(state))));};
+  ce.addEventListener('mousedown',link);ce.addEventListener('focus',link);link();
+  eb.addEventListener('click',()=>{const on=codeEl.isContentEditable;codeEl.contentEditable=on?'false':'plaintext-only';
+    if(codeEl.contentEditable!=='plaintext-only'&&!on)codeEl.contentEditable='true';
+    eb.textContent=on?'Edit':'Done editing';xb.hidden=false;if(!on)codeEl.focus();el.classList.toggle('editing',!on)});
+  codeEl.addEventListener('keydown',e=>{if(e.key==='Tab'){e.preventDefault();document.execCommand('insertText',false,'    ')}});
+  xb.addEventListener('click',()=>{codeEl.textContent=orig;codeEl.contentEditable='false';el.classList.remove('editing');eb.textContent='Edit';xb.hidden=true});
+  rb.addEventListener('click',async()=>{
+    rb.disabled=true;st.textContent='Compiling and running on Compiler Explorer…';out.classList.remove('err');
+    try{
+      const r=await fetch(`https://godbolt.org/api/compiler/${cfg.id}/compile`,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},
+        body:JSON.stringify({source:src(),lang:cfg.lang,allowStoreCodeDebug:false,options:{userArguments:flags(),executeParameters:{args:[],stdin:el.dataset.stdin||''},compilerOptions:{executorRequest:true},filters:{execute:true},tools:[],libraries:[]}})});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const j=await r.json(),t=a=>(a||[]).map(x=>x.text).join('\n');
+      const build=j.buildResult||{},bErr=t(build.stderr);
+      let text='';
+      if(j.didExecute===false||(build.code&&build.code!==0)){text=bErr||t(j.stderr)||'The program did not build.';out.classList.add('err');st.textContent='It did not compile. The messages are below.'}
+      else{text=t(j.stdout);const e=t(j.stderr);if(e)text+=(text?'\n':'')+e;if(bErr)text=bErr+'\n'+text;
+        st.textContent=`Exit code ${j.code}`+(j.code?' (not 0, so the program reported an error or crashed)':'')+'.';if(j.code)out.classList.add('err')}
+      outCode.textContent=text||'(no output)';out.dataset.live='1';
+    }catch(e){st.textContent='Compiler Explorer could not be reached just now. The output shown is from our own run.'}
+    rb.disabled=false;
+  });
+}
+$$('.run').forEach(runner);
 $$('.pipe').forEach(pipe);$$('.stepper').forEach(stepper);$$('.mmap').forEach(memmap);$$('.quiz').forEach(quiz);
 
 document.addEventListener('click',e=>{

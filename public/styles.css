@@ -291,6 +291,47 @@ summary{cursor:pointer;font:700 13px var(--mono);letter-spacing:.06em;text-trans
 .astro-code span{color:var(--shiki-dark)!important}
 .astro-code code{background:none;padding:0;font-size:inherit;border:0}
 
+
+/* lesson parts: section tags, figures, callouts, runnable programs, exercises */
+.sec-tag{display:block;font:700 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--tc);margin-bottom:6px}
+.lbody>h2:has(.sec-tag)::before{content:none}
+.lbody h4{font:700 17px var(--body);margin:20px 0 6px}
+.lbody blockquote{margin:16px 0;padding:4px 18px;border-left:3px solid var(--tc);color:var(--mute)}
+.fig{margin:22px 0 26px;padding:18px;border:1px solid var(--line);border-radius:16px;background:var(--panel)}
+.fig.wide{margin-left:0;margin-right:0}
+.fig .svg svg{display:block;width:100%;height:auto;color:var(--ink);font-family:var(--mono)}
+.fig figcaption{margin-top:12px;font-size:14.5px;color:var(--mute);max-width:none}
+.fig figcaption b{color:var(--ink)}
+.callout{margin:20px 0;padding:14px 18px;border:1px solid var(--line);border-left:4px solid var(--tc);border-radius:12px;background:var(--panel)}
+.callout .ct{margin:0 0 6px;font:700 12px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--tc)}
+.callout p:last-child{margin-bottom:0}
+.callout.warn{border-left-color:var(--bad)}.callout.warn .ct{color:var(--bad)}
+.callout.tip{border-left-color:var(--ok)}.callout.tip .ct{color:var(--ok)}
+.callout.core{border-left-color:var(--k)}.callout.core .ct{color:var(--k)}
+.run{margin:22px 0 28px;padding:14px;border:1px solid var(--line2);border-radius:18px;background:var(--panel)}
+.run-h{display:flex;justify-content:space-between;gap:12px;align-items:center;margin:2px 4px 0}
+.run-t{font:700 15.5px var(--body)}
+.run-l{font:700 11px var(--mono);letter-spacing:.12em;color:var(--tc);border:1px solid var(--line2);border-radius:999px;padding:3px 9px;white-space:nowrap}
+.run .cb{margin:12px 0}
+.run.editing .cb:first-of-type{outline:2px solid var(--tc);outline-offset:2px}
+.run .cb code[contenteditable=true],.run .cb code[contenteditable=plaintext-only]{outline:none;caret-color:#fff}
+.run-b{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:4px 0}
+.run-b .btn{min-height:40px;padding:0 16px;font-size:14px}
+.run-b .ce{font:600 13.5px var(--body);color:var(--tc);text-decoration:none;padding:8px 4px}
+.run-b .ce:hover{text-decoration:underline}
+.rs{font-size:14px;color:var(--mute);flex-basis:100%}
+.rs:empty{display:none}
+.cb.out::before{content:"Output";display:flex;align-items:center;height:30px;padding-left:16px;font:700 11px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:#8b93b0;background:none}
+.cb.out[data-live]::before{content:"Output from Compiler Explorer"}
+.cb.out pre,.cb.out .astro-code{padding-top:8px}
+.cb.out .astro-code span{color:#d6dcf0!important}
+.cb.out.err .astro-code span,.cb.out.err code{color:#ff8fa3!important}
+.ex{margin:22px 0;padding:6px 20px 18px;border:1px solid var(--line);border-radius:16px;background:var(--panel)}
+.ex h4 span{display:inline-block;margin-right:10px;font:700 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--on);background:var(--tc);border-radius:6px;padding:3px 8px;vertical-align:2px}
+.keys{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;padding:0;list-style:none}
+.keys li{margin:0;padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--panel);max-width:none}
+.keys li b{display:block;color:var(--tc);margin-bottom:4px}
+
 /* light theme: same layout, paper background, deeper ink colours.
    Terminal, hex dump and code panels stay dark, like an editor window. */
 [data-theme=light]{

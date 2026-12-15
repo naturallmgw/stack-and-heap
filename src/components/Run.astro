@@ -1,0 +1,18 @@
+---
+// A program students can run. Put the code fence first and the output it prints second:
+//   <Run title="1. Hello" lang="c">
+//   ```c
+//   ...
+//   ```
+//   ```text
+//   what it prints
+//   ```
+//   </Run>
+// lang: c (default, C17) or cpp (C++23). flags: extra compiler flags. stdin: text fed to the program.
+// tools/check.py compiles and runs every Run block and compares the output.
+const { title, lang = 'c', flags = '', stdin = '' } = Astro.props;
+---
+<div class="run" data-lang={lang} data-flags={flags} data-stdin={stdin}>
+  <div class="run-h"><span class="run-t">{title}</span><span class="run-l">{lang === 'cpp' ? 'C++23' : 'C17'}</span></div>
+  <slot />
+</div>
