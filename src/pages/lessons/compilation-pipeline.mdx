@@ -677,7 +677,7 @@ int main(void) {
     show_sym(&e, "total", &total, base);
     show_sym(&e, "calls", &calls, base);
     printf("  optional_plugin (weak) was linked in: %s\n", optional_plugin ? "yes" : "no");
-    printf("  puts comes from: %s\n", lib_of((void *)(uintptr_t)&puts));
+    printf("  puts comes from: %s\n", lib_of(dlsym(RTLD_NEXT, "puts")));   // where the loader found it
 
     puts("Stage 5: loading");
     printf("  interpreter named in the file: %s\n", elf_interp(&e));
@@ -722,7 +722,8 @@ Things to notice:
 - **Stage 3** bytes for `add` match the earlier program exactly. The same instruction for the same source with the same compiler is a deterministic encoding.
 - **Stage 4**: `charge` and `calls` are `LOCAL` because they're `static`; `main` and `total` are `GLOBAL`. The weak `optional_plugin` stayed null because no file defined it, and the program still linked.
 - **Stage 5**: the file names the interpreter, the kernel entered at `_start`, and `main` was called from libc. None of that is in `main`'s source.
-- If you build it yourself, try `gcc -static` and run it again: the interpreter line becomes "none" and `puts` is found inside the program itself, because static linking copies libc in.
+- `dlsym(RTLD_NEXT, "puts")` asks the dynamic loader where it found `puts`. Writing `&puts` would not do: in a non-PIE program, like the ones Compiler Explorer builds, the address of a library function is the program's own PLT stub, so it would seem to live in the program. Core 2 explains why.
+- If you build it yourself, try `gcc -static` and run it again: the interpreter line becomes "none", because static linking copies the parts of libc the program uses into the file, so there is no dynamic loader and no `libc.so.6` to find.
 
 To trace the stages from outside on your own machine, the commands are:
 

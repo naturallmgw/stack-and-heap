@@ -1,6 +1,6 @@
 from svg import Fig
 f = Fig(920, 470)
-f.text(20, 26, 'One command, five programs: what gcc area.c -o area really runs', size=14, weight=700, mono=False)
+f.text(20, 26, 'One command, four stages: what gcc area.c -o area really runs', size=14, weight=700, mono=False)
 # files row
 xs = [20, 206, 392, 578, 764]
 files = [('area.c', '18 lines of C', 'f'), ('area.i', '831 lines of C', 'f'),
