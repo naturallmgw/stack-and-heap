@@ -4,10 +4,10 @@ f.text(20, 26, 'Lifetimes and exceptions underneath: what runs around main, and 
 
 # --- top: a program's life
 f.text(20, 60, "A program's life: code that runs before and after main", size=13, weight=700, mono=False)
-steps = [('_start', 'libc sets up', 'f'), ('globals zeroed', '.bss, by the loader', 'line'),
-         ('dynamic init', '.init_array, in order', 'c'), ('main()', 'your program', 'p'),
-         ('exit()', 'dtors + atexit, reversed', 'c'), ('_exit', 'back to the kernel', 'f')]
-W, G, Y = 130, 20, 76
+steps = [('_start', 'libc sets up', 'f'), ('globals zeroed', '.bss, zero pages', 'line'),
+         ('dynamic init', '.init_array runs', 'c'), ('main()', 'your program', 'p'),
+         ('exit()', 'dtors + atexit', 'c'), ('_exit', 'back to the kernel', 'f')]
+W, G, Y = 136, 12, 76
 for i, (a, b, col) in enumerate(steps):
     x = 20 + i * (W + G)
     f.box(x, Y, W, 56, a, col=col if col != 'line' else 'mute', size=13, sub=b)

@@ -1,0 +1,996 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Templates and the library underneath"
+track: k
+num: 10
+module: k10
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "A template is not code until you use it. Each set of arguments makes the compiler write a new copy, and the way it finds the names inside depends on when it looks and where your types live. This lesson opens up instantiation, two-phase lookup and argument-dependent lookup, then looks inside three library types you use every day: how std::vector grows, how std::string avoids the heap for short text, and why some operations leave your iterators pointing at nothing. The project builds a small vector that grows exactly like the real one."
+next:
+  href: lessons/memory-model/
+  label: "Next: the memory model"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Recipes, copies and buffers
+
+<Fig name="k10-templates" wide caption="Each template argument list is compiled into its own function. A vector is three pointers into a heap buffer that doubles when full, which is when old iterators start to dangle. A short string keeps its characters inside the 32-byte object; a long one points to the heap. Names in a template that depend on T are looked up twice: where the template is written, and through argument-dependent lookup where it is used." />
+
+Three ideas carry this lesson:
+
+1. **A template is a recipe, not a function.** The compiler writes real code only when you use it, once for every distinct set of arguments. That is what makes templates fast, and what makes binaries grow.
+2. **Name lookup in templates happens in two places.** Names that don't depend on a template parameter are bound where the template is written. Names that do are completed where it is used, and only through the namespaces of the argument types.
+3. **The containers are ordinary code with clear rules.** A vector is three pointers and a growth policy; a string is a pointer, a size and a small buffer. Once you know the layout, the performance and the invalidation rules follow from it.
+
+## <span class="sec-tag">The theory</span>What the compiler does with a template
+
+### Instantiation
+
+When the compiler reads `template <class T> T biggest(T a, T b)`, it checks the syntax and the names that don't depend on `T`, and then stores the definition. No machine code exists yet. A call like `biggest(3, 9)` makes it deduce `T = int` and **instantiate** the template: substitute `int` everywhere and compile the result as a normal function. `biggest(2.5, 1.5)` makes a second, separate function. Each instantiation has its own mangled name (`_Z7biggestIiET_S0_S0_` for the `int` one), its own code, and its own copy of any `static` local.
+
+Because the compiler needs the whole definition to do this, templates live in headers, and every file that uses `biggest<int>` instantiates it again. The copies are emitted as weak symbols in COMDAT sections, and the linker keeps one and throws the rest away. That is why template-heavy code compiles slowly: the same work is repeated in every translation unit. `extern template` declarations tell the compiler not to instantiate in this file because another one will.
+
+### Code bloat
+
+A class template with a non-type parameter, like `std::array<T, N>` or a fixed-size buffer, makes a new type for every value of `N`, and every member function you call is compiled once per type. Five sizes of a text buffer means five copies of `append`, even though the loop is the same apart from one constant. The linker can fold functions whose machine code is byte-for-byte identical (`--icf` in gold and lld), but code that differs by a constant isn't identical.
+
+The standard fix is **hoisting**: move the code that doesn't need the parameter into a non-template base class or a free function that takes it as an argument, and keep a thin template wrapper that the compiler inlines away. Stroustrup's classic example is a `vector<T*>` that keeps one shared implementation for `vector<void*>` and only casts in the thin template layer.
+
+### Two-phase lookup
+
+Inside a template, names fall into two groups. A **non-dependent** name, like `describe(1)`, is looked up and bound at the point of definition, using only what is declared above the template. A **dependent** name, like `describe(value)` where `value` has type `T`, can't be resolved until `T` is known. At instantiation the compiler combines what was visible at the definition with what argument-dependent lookup finds in the namespaces of `T`, and nothing else. A plain overload declared later in the same namespace as the template is not seen.
+
+The same rule explains a common error. In a class template that inherits from `Base<T>`, a call to an inherited `bump()` won't compile, because the base depends on `T` and isn't searched in phase one. You write `this->bump()` to make the name dependent, so it is looked up at instantiation, when the base is known.
+
+### Argument-dependent lookup
+
+For an unqualified function call, the compiler searches the normal scopes and also the namespaces associated with the argument types. This is **ADL**, sometimes called Koenig lookup. It is why `std::cout << p` finds an `operator<<` declared in your namespace next to your type, and it is the mechanism library code uses to call your version of a function.
+
+The idiom `using std::swap; swap(a, b);` relies on it. The using-declaration makes `std::swap` the fallback, and the unqualified call lets ADL find a better `swap` in the type's own namespace. Writing `std::swap(a, b)` turns ADL off and always uses the generic three-move version. A **hidden friend**, a friend function defined inside the class, can only be found by ADL, so it doesn't slow down overload resolution for every other call to that name.
+
+<Callout kind="core">
+A template is a pattern the compiler copies out once per argument list, and the copies are ordinary functions with ordinary names in the object file. Inside a template, the names that depend on T are finished off late, through the namespaces of the arguments, which is how your types plug into library code. The standard containers are written the same way: a vector is a pointer to a heap buffer plus two more pointers that say how much is used and how much is there, and every rule about cost and invalidation comes from that.
+</Callout>
+
+### How std::vector grows
+
+A `std::vector<T>` is three pointers, 24 bytes on a 64-bit system: the start of the buffer, the end of the elements, and the end of the buffer. `push_back` builds the new element at the end if there is room. If there isn't, it allocates a larger buffer (libstdc++ doubles the capacity; MSVC multiplies by 1.5), moves or copies every element across, destroys the old ones and frees the old buffer.
+
+Geometric growth is what makes `push_back` cheap on average. Growing from 1 to 1024 moves 1 + 2 + 4 + ... + 512 = 1023 elements in total, about one per push. Adding a fixed amount each time instead would move a number of elements proportional to the square of the size. If you know the size in advance, `reserve(n)` makes one allocation and no moves at all. `clear()` destroys the elements but keeps the buffer; `shrink_to_fit()` asks for it to be released.
+
+Which of move or copy happens depends on the element type. To keep the strong guarantee, growth uses `std::move_if_noexcept`: if the move constructor is `noexcept` (or the type can't be copied), elements are moved; otherwise they are copied, so a failure part-way leaves the old buffer as it was.
+
+### The small string optimisation
+
+A libstdc++ `std::string` is 32 bytes: a pointer to the characters, the length, and a 16-byte area that holds either the capacity or the characters themselves. Up to 15 characters (plus the terminating zero) fit in that area, so the pointer points back into the object and no heap allocation happens. Most strings in real programs are short, so this saves a large share of allocations. A longer string allocates a heap block, and the area holds its capacity instead. Moving a long string steals its heap block; moving a short one copies its 16 bytes, which is just as cheap. libc++ (Clang's library) uses a 24-byte string with up to 22 characters inline.
+
+### Iterator invalidation
+
+An iterator into a vector is, in practice, a pointer into its buffer. When the vector reallocates, every iterator, pointer and reference into it now points to freed memory. Inserting or erasing without reallocating shifts the elements after the point of change, so iterators to them refer to different elements than before. The rules in the standard follow directly: for `vector`, growth invalidates everything, and insert and erase invalidate from the point of change onwards.
+
+Node-based containers behave differently. A `std::list` or `std::map` allocates each element in its own node and links the nodes with pointers, so inserting or erasing one element never moves the others. `std::unordered_map` rehashes into a new bucket array when it grows, which invalidates iterators, but the elements themselves stay in their nodes, so pointers and references to them stay valid.
+
+The safe way to erase while iterating a vector is to use the iterator `erase` returns. Better still is `std::erase_if` (C++20), which moves each surviving element at most once and erases the tail in one step.
+
+## <span class="sec-tag">The code</span>Instantiation, lookup and containers
+
+The first three programs show the compiler's side: how many functions a template becomes, and how names inside it are found. The next four look inside `vector` and `string`, counting allocations by replacing the global `operator new` and comparing buffer addresses.
+
+<Run title="1. One template, many functions" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <string>
+
+// A template is not code. It is a recipe the compiler follows once for every
+// distinct set of template arguments it sees used: each one is an
+// instantiation, a separate function with its own name, its own machine
+// code and its own static variables.
+
+template <class T>
+T biggest(T a, T b) {
+    static int calls = 0;                    // one counter per instantiation
+    ++calls;
+    std::printf("  %-60s call #%d\n", __PRETTY_FUNCTION__, calls);
+    return a < b ? b : a;
+}
+
+template <class T, int N>
+struct Buffer { T items[N]; };
+
+int main() {
+    std::puts("each distinct T makes a new function:");
+    biggest(3, 9);
+    biggest(4, 1);                           // same instantiation: count goes up
+    biggest(2.5, 1.5);
+    biggest(std::string("pear"), std::string("apple"));
+    biggest<long>(3, 9);                     // explicit argument: another one
+
+    std::puts("\nand they are different functions at different addresses:");
+    auto fi = &biggest<int>;
+    auto fl = &biggest<long>;
+    std::printf("  biggest<int> and biggest<long> share an address: %s\n",
+                (void*)fi == (void*)fl ? "yes" : "no");
+
+    std::puts("\nnon-type arguments count too: every N is a new type");
+    std::printf("  sizeof(Buffer<int, 4>)  = %zu\n", sizeof(Buffer<int, 4>));
+    std::printf("  sizeof(Buffer<int, 16>) = %zu\n", sizeof(Buffer<int, 16>));
+    std::printf("  sizeof(Buffer<char, 4>) = %zu\n", sizeof(Buffer<char, 4>));
+    return 0;
+}
+```
+
+```text
+each distinct T makes a new function:
+  T biggest(T, T) [with T = int]                               call #1
+  T biggest(T, T) [with T = int]                               call #2
+  T biggest(T, T) [with T = double]                            call #1
+  T biggest(T, T) [with T = std::__cxx11::basic_string<char>]  call #1
+  T biggest(T, T) [with T = long int]                          call #1
+
+and they are different functions at different addresses:
+  biggest<int> and biggest<long> share an address: no
+
+non-type arguments count too: every N is a new type
+  sizeof(Buffer<int, 4>)  = 16
+  sizeof(Buffer<int, 16>) = 64
+  sizeof(Buffer<char, 4>) = 4
+```
+
+</Run>
+
+`__PRETTY_FUNCTION__` prints the instantiation each call landed in. The two calls with `int` share one function and one `static` counter; `double`, `std::string` and the explicit `biggest<long>` each got their own. `biggest<int>` and `biggest<long>` are different functions at different addresses, even though their source is the same. `Buffer` shows non-type parameters at work: `Buffer<int, 4>` and `Buffer<int, 16>` are unrelated types with different sizes.
+
+<Run title="2. Two-phase lookup" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// Two-phase lookup. When the compiler first reads a template, it looks up
+// every name that does not depend on a template parameter, and binds it then.
+// Names that do depend on T are looked up when the template is instantiated,
+// and only through argument-dependent lookup at that point.
+
+void describe(double) { std::puts("    describe(double)"); }
+
+template <class T>
+void show(T value) {
+    describe(1);        // not dependent: bound now, to the only describe visible
+    describe(value);    // dependent: also searched at instantiation, by ADL
+}
+
+void describe(int) { std::puts("    describe(int)"); }   // declared after the template
+
+namespace shop {
+    struct Item { int id; };
+    void describe(Item) { std::puts("    shop::describe(Item)"); }  // also declared later
+}
+
+// A base class that depends on T is not searched in phase one either,
+// so members inherited from it must be named through this->.
+template <class T> struct Counter { int count = 0; void bump() { ++count; } };
+
+template <class T>
+struct Tally : Counter<T> {
+    void add() {
+        this->bump();   // plain bump() would not compile: the base depends on T
+        std::printf("    Tally count is now %d\n", this->count);
+    }
+};
+
+int main() {
+    std::puts("show(5):");
+    show(5);            // describe(value) with an int: ADL has no namespace for int,
+                        // so only what was visible at the template's definition counts
+    std::puts("show(shop::Item{7}):");
+    show(shop::Item{7}); // ADL looks in namespace shop at instantiation and finds it
+    std::puts("direct call describe(5) from main:");
+    describe(5);        // here both overloads are visible, and int wins
+    std::puts("Tally:");
+    Tally<int> t;
+    t.add();
+    return 0;
+}
+```
+
+```text
+show(5):
+    describe(double)
+    describe(double)
+show(shop::Item{7}):
+    describe(double)
+    shop::describe(Item)
+direct call describe(5) from main:
+    describe(int)
+Tally:
+    Tally count is now 1
+```
+
+</Run>
+
+`describe(1)` doesn't depend on `T`, so it was bound when the template was read, to the only `describe` declared above it, and prints `describe(double)` every time. `describe(value)` is dependent. For `show(5)` the argument is an `int`, which has no namespace for ADL to search, so only the definition-time overload is used, and the `int` converts to `double`. The `describe(int)` declared below the template is never considered. For `shop::Item`, ADL looks in `shop` at instantiation and finds `shop::describe`, even though it is also declared after the template. In `main`, where both are visible, `describe(5)` picks `describe(int)`. `Tally` shows `this->` making an inherited name dependent.
+
+<Run title="3. Argument-dependent lookup" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <iostream>
+#include <utility>
+#include <vector>
+
+// Argument-dependent lookup (ADL): for an unqualified function call, the
+// compiler also searches the namespaces of the arguments' types. It is why
+// std::cout << x works without writing std::operator<<, and it is how
+// libraries let your types plug into their algorithms.
+
+namespace geo {
+    struct Point { int x, y; };
+    std::ostream& operator<<(std::ostream& os, const Point& p) {   // found by ADL
+        return os << '(' << p.x << ", " << p.y << ')';
+    }
+
+    struct Big {
+        std::vector<int> data;
+        // A "hidden friend": defined inside the class, so only ADL can find it.
+        // It doesn't add an overload that every other swap call has to consider.
+        friend void swap(Big& a, Big& b) noexcept {
+            std::puts("  geo's swap: exchanges the two vectors' pointers");
+            a.data.swap(b.data);
+        }
+    };
+}
+
+template <class T>
+void reset_pair(T& a, T& b) {
+    using std::swap;      // the fallback, for types with no swap of their own
+    swap(a, b);           // unqualified: ADL finds geo::swap for Big
+}
+
+int main() {
+    geo::Point p{3, 4};
+    std::cout << "operator<< found in geo: " << p << '\n';
+    std::cout.flush();
+
+    geo::Big a{{1, 2, 3}}, b{{9}};
+    std::puts("reset_pair on two Big:");
+    reset_pair(a, b);
+    std::printf("  a now has %zu items, b has %zu\n", a.data.size(), b.data.size());
+
+    int i = 1, j = 2;
+    std::puts("reset_pair on two int:");
+    reset_pair(i, j);     // no namespace for int: std::swap from the using-declaration
+    std::printf("  i = %d, j = %d (std::swap)\n", i, j);
+
+    std::puts("calling std::swap(a, b) directly skips ADL:");
+    std::swap(a, b);      // the generic three-move version: geo's swap is not used
+    std::printf("  a has %zu items again, but geo's swap did not run\n", a.data.size());
+    return 0;
+}
+```
+
+```text
+operator<< found in geo: (3, 4)
+reset_pair on two Big:
+  geo's swap: exchanges the two vectors' pointers
+  a now has 1 items, b has 3
+reset_pair on two int:
+  i = 2, j = 1 (std::swap)
+calling std::swap(a, b) directly skips ADL:
+  a has 3 items again, but geo's swap did not run
+```
+
+</Run>
+
+`operator<<` for `geo::Point` lives in `geo`, and ADL finds it from inside the standard library's stream code. In `reset_pair`, the unqualified `swap` finds the hidden friend in `geo::Big` through ADL and prefers it to the generic `std::swap`; for `int`, there is no associated namespace, so the using-declaration's `std::swap` is used. Qualifying the call as `std::swap(a, b)` turns ADL off, and the type's own swap never runs.
+
+<Run title="4. Code bloat and hoisting" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstring>
+#include <set>
+
+// Code bloat: every instantiation is its own copy of the code. A class
+// template with a non-type parameter gets a fresh copy of every member
+// function for every value used. The usual fix is to hoist the code that
+// doesn't depend on the parameter into a non-template base, so it exists once.
+
+template <int N>
+struct FixedText {                         // everything depends on N
+    char buf[N] = {};
+    int  len = 0;
+};
+
+template <int N>                           // one copy of this per N
+[[gnu::noinline]] void fat_append(FixedText<N>& t, const char* s) {
+    while (*s && t.len < N - 1) t.buf[t.len++] = *s++;
+    t.buf[t.len] = '\0';
+}
+
+struct TextCore {                          // the shared code: written once
+    [[gnu::noinline]] static int append(char* buf, int cap, int len, const char* s) {
+        while (*s && len < cap - 1) buf[len++] = *s++;
+        buf[len] = '\0';
+        return len;
+    }
+};
+
+template <int N>
+struct SlimText : TextCore {               // a thin wrapper per N
+    char buf[N] = {};
+    int  len = 0;
+    void append(const char* s) { len = TextCore::append(buf, N, len, s); }  // inlined away
+};
+
+template <int N> const void* addr() { return reinterpret_cast<const void*>(&fat_append<N>); }
+
+int main() {
+    std::set<const void*> fat = { addr<8>(), addr<16>(), addr<32>(), addr<64>(), addr<128>() };
+    std::printf("fat_append<8..128>: %zu separate functions in the binary\n", fat.size());
+
+    SlimText<8> a; SlimText<16> b; SlimText<32> c; SlimText<64> d; SlimText<128> e;
+    a.append("hi"); b.append("hello"); c.append("hello there"); d.append("x"); e.append("y");
+    std::printf("SlimText<8..128>::append: all call the one TextCore::append\n");
+
+    FixedText<8> f; fat_append(f, "truncated text");
+    std::printf("\nFixedText<8> holds \"%s\" (7 chars and a terminator)\n", f.buf);
+    std::printf("SlimText<16> holds \"%s\"\n", b.buf);
+    return 0;
+}
+```
+
+```text
+fat_append<8..128>: 5 separate functions in the binary
+SlimText<8..128>::append: all call the one TextCore::append
+
+FixedText<8> holds "truncat" (7 chars and a terminator)
+SlimText<16> holds "hello"
+```
+
+</Run>
+
+Five sizes of `FixedText` produced five separate `fat_append` functions in the binary. The `SlimText` versions share one `TextCore::append`, which takes the size as an ordinary argument; the template part is a one-line wrapper that the compiler inlines. The behaviour is identical, including the truncation, but only one copy of the loop exists. In a real program you'd check the effect with `nm -C --size-sort` or a tool like Bloaty.
+
+<Run title="5. How a vector grows" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+// std::vector keeps three pointers: begin, end of the elements, end of the
+// buffer. When push_back finds no room, it allocates a bigger buffer (GCC's
+// libstdc++ doubles it), moves the elements across, and frees the old one.
+// Doubling makes push_back amortised O(1): n pushes move about n elements in total.
+
+int main() {
+    std::printf("sizeof(std::vector<int>) = %zu bytes (three pointers)\n\n", sizeof(std::vector<int>));
+
+    std::vector<int> v;
+    const int* last_data = v.data();
+    int reallocations = 0;
+    std::printf("%6s %9s  %s\n", "size", "capacity", "buffer");
+    for (int i = 0; i < 1000; ++i) {
+        v.push_back(i);
+        if (v.data() != last_data) {                 // a new buffer was allocated
+            ++reallocations;
+            std::printf("%6zu %9zu  new buffer\n", v.size(), v.capacity());
+            last_data = v.data();
+        }
+    }
+    std::printf("\n1000 push_backs, %d reallocations\n", reallocations);
+
+    long copies = 0;                                 // elements moved on each growth
+    for (std::size_t cap = 1; cap < 1000; cap *= 2) copies += cap;
+    std::printf("elements moved across all growths: %ld (about one per push)\n\n", copies);
+
+    std::vector<int> w;
+    w.reserve(1000);                                 // one allocation up front
+    const int* fixed = w.data();
+    for (int i = 0; i < 1000; ++i) w.push_back(i);
+    std::printf("with reserve(1000): buffer never moved? %s\n", w.data() == fixed ? "yes" : "no");
+
+    v.clear();
+    std::printf("after clear(): size %zu, capacity %zu (memory kept)\n", v.size(), v.capacity());
+    v.shrink_to_fit();
+    std::printf("after shrink_to_fit(): capacity %zu\n", v.capacity());
+    return 0;
+}
+```
+
+```text
+sizeof(std::vector<int>) = 24 bytes (three pointers)
+
+  size  capacity  buffer
+     1         1  new buffer
+     2         2  new buffer
+     3         4  new buffer
+     5         8  new buffer
+     9        16  new buffer
+    17        32  new buffer
+    33        64  new buffer
+    65       128  new buffer
+   129       256  new buffer
+   257       512  new buffer
+   513      1024  new buffer
+
+1000 push_backs, 11 reallocations
+elements moved across all growths: 1023 (about one per push)
+
+with reserve(1000): buffer never moved? yes
+after clear(): size 0, capacity 1024 (memory kept)
+after shrink_to_fit(): capacity 0
+```
+
+</Run>
+
+The buffer moved 11 times in 1000 pushes, each time to double the previous capacity, and the total number of elements moved across all growths was 1023. That is the amortised O(1) of `push_back` in numbers. With `reserve(1000)` the buffer never moved. `clear()` kept all 1024 slots; `shrink_to_fit()` gave them back.
+
+<Run title="6. The small string optimisation" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <string>
+
+// Small string optimisation (SSO). libstdc++'s std::string is 32 bytes: a
+// pointer, a size, and a 16-byte area. A string of up to 15 characters lives
+// in that area, inside the object itself, so it needs no heap allocation.
+// Longer strings point to a heap buffer instead.
+// Counting calls to operator new shows exactly when the heap is used.
+
+static int allocations = 0;
+void* operator new(std::size_t n) {
+    ++allocations;
+    if (void* p = std::malloc(n)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+static void probe(const char* text) {
+    int before = allocations;
+    std::string s(text);
+    const char* obj = reinterpret_cast<const char*>(&s);
+    bool inside = s.data() >= obj && s.data() < obj + sizeof s;
+    char quoted[40];
+    std::snprintf(quoted, sizeof quoted, "\"%s\"", text);
+    std::printf("  %-30s %3zu %4zu %6d   %s\n",
+                quoted, s.size(), s.capacity(), allocations - before, inside ? "in the object" : "on the heap");
+}
+
+int main() {
+    std::printf("sizeof(std::string) = %zu\n\n", sizeof(std::string));
+    std::printf("  %-30s %3s %4s %6s   %s\n", "text", "len", "cap", "allocs", "characters live");
+    probe("");
+    probe("hello");
+    probe("fifteen chars!!");                  // 15: the most that fits
+    probe("sixteen chars!!!");                 // 16: goes to the heap
+    probe("a much longer string of text");
+
+    int before = allocations;
+    std::string grow;
+    for (int i = 0; i < 100; ++i) grow += 'x';
+    std::printf("\nappending 100 chars one at a time: %d allocations, capacity %zu\n",
+                allocations - before, grow.capacity());
+    return 0;
+}
+```
+
+```text
+sizeof(std::string) = 32
+
+  text                           len  cap allocs   characters live
+  ""                               0   15      0   in the object
+  "hello"                          5   15      0   in the object
+  "fifteen chars!!"               15   15      0   in the object
+  "sixteen chars!!!"              16   16      1   on the heap
+  "a much longer string of text"  28   28      1   on the heap
+
+appending 100 chars one at a time: 3 allocations, capacity 120
+```
+
+</Run>
+
+The replacement `operator new` counts every heap allocation in the program. Strings up to 15 characters made none, and their characters are inside the 32-byte object. At 16 characters the string needed a heap block. Appending one character at a time to a long string grew its capacity from 15 to 30, 60 and 120, three allocations for 100 characters, the same geometric policy as `vector`.
+
+<Run title="7. Iterator invalidation" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <list>
+#include <unordered_map>
+#include <vector>
+
+// An iterator into a vector is a pointer into its buffer. Anything that moves
+// the buffer (growth) or shifts elements (insert, erase) can leave old
+// iterators pointing at freed memory or at the wrong element. Using one is
+// undefined behaviour, so this program only compares addresses; it never
+// reads through a stale iterator.
+
+int main() {
+    std::vector<int> v = {10, 20, 30};
+    v.shrink_to_fit();                            // capacity 3: the next push_back must grow
+    const int* where_20 = &v[1];                  // what an iterator to 20 holds
+    std::printf("vector: capacity %zu, 20 lives at slot 1 of the buffer\n", v.capacity());
+    v.push_back(40);                              // reallocates
+    std::printf("after push_back: is 20 still where the old iterator points? %s\n",
+                &v[1] == where_20 ? "yes" : "no (the iterator now dangles)");
+
+    v.reserve(16);
+    const int* slot_1 = &v[1];
+    v.insert(v.begin(), 5);                       // no reallocation, but shifts right
+    std::printf("after insert at the front: slot 1 holds %d, not 20 (address unchanged: %s)\n",
+                *slot_1, &v[1] == slot_1 ? "yes" : "no");
+
+    // The safe erase loop: erase returns the iterator to the next element.
+    std::vector<int> nums = {1, 2, 3, 4, 5, 6, 7, 8};
+    for (auto it = nums.begin(); it != nums.end(); ) {
+        if (*it % 2 == 0) it = nums.erase(it);    // use the returned iterator
+        else ++it;
+    }
+    std::printf("\nodd numbers after the erase loop:");
+    for (int n : nums) std::printf(" %d", n);
+    std::puts("");
+
+    // A list's nodes never move: inserting elsewhere keeps iterators valid.
+    std::list<int> l = {1, 2, 3};
+    auto two = std::next(l.begin());
+    const int* node = &*two;
+    for (int i = 0; i < 1000; ++i) l.push_front(i);
+    std::printf("\nlist: after 1000 inserts, iterator to 2 still valid? %s (value %d)\n",
+                &*two == node ? "yes" : "no", *two);
+
+    // unordered_map rehashing invalidates iterators, but not pointers to elements.
+    std::unordered_map<int, int> m = {{7, 70}};
+    const int* value = &m.at(7);
+    std::size_t buckets = m.bucket_count();
+    for (int i = 0; i < 1000; ++i) m[i + 100] = i;
+    std::printf("unordered_map: buckets %zu -> %zu, pointer to m[7] still valid? %s\n",
+                buckets, m.bucket_count(), &m.at(7) == value ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+vector: capacity 3, 20 lives at slot 1 of the buffer
+after push_back: is 20 still where the old iterator points? no (the iterator now dangles)
+after insert at the front: slot 1 holds 10, not 20 (address unchanged: yes)
+
+odd numbers after the erase loop: 1 3 5 7
+
+list: after 1000 inserts, iterator to 2 still valid? yes (value 2)
+unordered_map: buckets 13 -> 1109, pointer to m[7] still valid? yes
+```
+
+</Run>
+
+This program never reads through a stale iterator, because that would be undefined behaviour; it compares addresses instead. After `push_back` forced a reallocation, element 20 is no longer where the old pointer points. After an `insert` at the front with spare capacity, the address is the same but it holds a different element. The erase loop uses the iterator `erase` returns, which is always valid. The `list` iterator survived 1000 inserts, and a pointer into an `unordered_map` survived a rehash from 13 to 1109 buckets.
+
+## <span class="sec-tag">Build it</span>A vector that grows like std::vector
+
+The project asks for a minimal vector that grows the same way as `std::vector`. `MiniVec<T>` gets raw memory from `operator new`, builds elements in it with placement new, doubles its capacity when full, moves or copies with `std::move_if_noexcept`, and destroys elements by calling destructors explicitly. Two counting types show which constructors run.
+
+<Run title="MiniVec: raw storage, placement new and safe growth" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+// Project: a minimal vector that grows the way std::vector does.
+//  - raw storage from operator new, elements built in it with placement new
+//  - capacity doubles when full
+//  - on growth, elements are moved if the move can't throw, copied otherwise
+//    (std::move_if_noexcept), so a throw leaves the old buffer intact
+//  - destructors run by hand, because the storage isn't an array of T
+
+template <class T>
+class MiniVec {
+    T* data_ = nullptr;
+    std::size_t size_ = 0, cap_ = 0;
+
+    static T* allocate(std::size_t n) { return static_cast<T*>(::operator new(n * sizeof(T))); }
+
+    void grow() {
+        std::size_t new_cap = cap_ ? cap_ * 2 : 1;
+        T* fresh = allocate(new_cap);
+        std::size_t built = 0;
+        try {
+            for (; built < size_; ++built)
+                ::new (fresh + built) T(std::move_if_noexcept(data_[built]));
+        } catch (...) {                                  // strong guarantee: undo, keep the old buffer
+            for (std::size_t i = 0; i < built; ++i) fresh[i].~T();
+            ::operator delete(fresh);
+            throw;
+        }
+        for (std::size_t i = 0; i < size_; ++i) data_[i].~T();
+        ::operator delete(data_);
+        data_ = fresh;
+        cap_ = new_cap;
+    }
+
+public:
+    MiniVec() = default;
+    MiniVec(const MiniVec&) = delete;
+    MiniVec& operator=(const MiniVec&) = delete;
+    ~MiniVec() {
+        for (std::size_t i = 0; i < size_; ++i) data_[i].~T();
+        ::operator delete(data_);
+    }
+
+    template <class... Args>
+    T& emplace_back(Args&&... args) {
+        if (size_ == cap_) grow();
+        T* slot = ::new (data_ + size_) T(std::forward<Args>(args)...);   // build in place
+        ++size_;
+        return *slot;
+    }
+    void push_back(const T& x) { emplace_back(x); }
+    void push_back(T&& x) { emplace_back(std::move(x)); }
+
+    void pop_back() { data_[--size_].~T(); }             // destroy, keep the memory
+    T& operator[](std::size_t i) { return data_[i]; }
+    std::size_t size() const { return size_; }
+    std::size_t capacity() const { return cap_; }
+    T* begin() { return data_; }
+    T* end() { return data_ + size_; }
+};
+
+// A type that counts what happens to it.
+struct Track {
+    static inline int built = 0, copied = 0, moved = 0, destroyed = 0;
+    int id;
+    explicit Track(int i) : id(i) { ++built; }
+    Track(const Track& o) : id(o.id) { ++copied; }
+    Track(Track&& o) noexcept : id(o.id) { ++moved; }
+    ~Track() { ++destroyed; }
+    static void report(const char* label) {
+        std::printf("  %-34s built %2d  copied %2d  moved %2d  destroyed %2d\n",
+                    label, built, copied, moved, destroyed);
+    }
+};
+
+// A type whose move might throw: MiniVec must copy it to stay safe.
+struct Fragile {
+    static inline int copies = 0, moves = 0, copies_left = 1000;
+    int id;
+    explicit Fragile(int i) : id(i) {}
+    Fragile(const Fragile& o) : id(o.id) {
+        if (copies_left-- == 0) throw std::runtime_error("copy failed");
+        ++copies;
+    }
+    Fragile(Fragile&& o) : id(o.id) { ++moves; }         // not noexcept
+};
+
+int main() {
+    std::puts("capacity as elements are added (MiniVec vs std::vector):");
+    MiniVec<int> mine;
+    std::vector<int> theirs;
+    for (int i = 1; i <= 17; ++i) {
+        mine.push_back(i);
+        theirs.push_back(i);
+        if (i == 1 || i == 2 || i == 3 || i == 5 || i == 9 || i == 17)
+            std::printf("  size %2d: MiniVec %2zu, std::vector %2zu\n", i, mine.capacity(), theirs.capacity());
+    }
+
+    std::puts("\nTrack (noexcept move), 9 elements:");
+    {
+        MiniVec<Track> v;
+        for (int i = 0; i < 9; ++i) v.emplace_back(i);   // built in place: no temporaries
+        Track::report("after 9 emplace_backs");
+        v.pop_back();
+        Track::report("after pop_back");
+    }
+    Track::report("after the MiniVec is destroyed");
+
+    std::puts("\nFragile (move may throw), 5 elements:");
+    MiniVec<Fragile> f;
+    for (int i = 0; i < 5; ++i) f.emplace_back(i);
+    std::printf("  growth used %d copies and %d moves\n", Fragile::copies, Fragile::moves);
+
+    Fragile::copies_left = 2;                            // the next growth fails part-way
+    for (int i = 5; i < 8; ++i) f.emplace_back(i);       // fills capacity 8, no growth yet
+    try {
+        f.emplace_back(8);                               // grow 8 -> 16: third copy throws
+    } catch (const std::exception& e) {
+        std::printf("  growth threw '%s'; size still %zu, capacity still %zu, ids:",
+                    e.what(), f.size(), f.capacity());
+        for (Fragile& x : f) std::printf(" %d", x.id);
+        std::puts("");
+    }
+
+    std::puts("\nstrings, to show it works with a real type:");
+    MiniVec<std::string> words;
+    for (const char* w : {"stack", "heap", "template", "instantiation", "allocator"})
+        words.emplace_back(w);
+    std::printf(" ");
+    for (auto& w : words) std::printf(" %s", w.c_str());
+    std::printf("  (size %zu, capacity %zu)\n", words.size(), words.capacity());
+    return 0;
+}
+```
+
+```text
+capacity as elements are added (MiniVec vs std::vector):
+  size  1: MiniVec  1, std::vector  1
+  size  2: MiniVec  2, std::vector  2
+  size  3: MiniVec  4, std::vector  4
+  size  5: MiniVec  8, std::vector  8
+  size  9: MiniVec 16, std::vector 16
+  size 17: MiniVec 32, std::vector 32
+
+Track (noexcept move), 9 elements:
+  after 9 emplace_backs              built  9  copied  0  moved 15  destroyed 15
+  after pop_back                     built  9  copied  0  moved 15  destroyed 16
+  after the MiniVec is destroyed     built  9  copied  0  moved 15  destroyed 24
+
+Fragile (move may throw), 5 elements:
+  growth used 7 copies and 0 moves
+  growth threw 'copy failed'; size still 8, capacity still 8, ids: 0 1 2 3 4 5 6 7
+
+strings, to show it works with a real type:
+  stack heap template instantiation allocator  (size 5, capacity 8)
+```
+
+</Run>
+
+Things to notice:
+
+- The capacities match `std::vector` exactly: 1, 2, 4, 8, 16, 32. Same policy, same numbers.
+- For `Track`, nine `emplace_back` calls built nine objects in place with no temporaries. The four growths moved 1 + 2 + 4 + 8 = 15 elements and destroyed the 15 moved-from originals. `pop_back` destroyed one element without freeing memory, and the `MiniVec` destructor destroyed the last eight: 9 built plus 15 moved equals 24 destroyed, so nothing leaked.
+- `Fragile`'s move constructor isn't `noexcept`, so `move_if_noexcept` chose the copy constructor every time: 7 copies, 0 moves. When a copy failed half-way through a growth, the `catch` block destroyed the copies already made and freed the new buffer, and the vector still held all eight elements in the old one. That is the strong guarantee.
+- Storage and objects are separate. `operator new(n * sizeof(T))` gets bytes, not `T`s; placement new starts an object's lifetime in those bytes; an explicit `~T()` call ends it; `operator delete` returns the bytes. `std::vector` does the same through `std::allocator_traits`.
+
+The real `std::vector` adds what this one leaves out: an allocator parameter, iterators with debug checks, `insert` and `erase` in the middle, and care for the case where you `push_back` one of the vector's own elements while it reallocates (the new element must be built before the old buffer is freed). Reading `bits/stl_vector.h` and `bits/vector.tcc` in your compiler's include directory shows all of it; `_M_realloc_insert` is the growth function.
+
+## Check yourself
+
+<Quiz q={[
+  {q: "A header defines template T twice_of(T). Three .cpp files call twice_of(5). How many copies of twice_of<int> are in the final executable?", o: ["Three, one per file", "One: each file emits a copy, and the linker keeps one", "None: templates are always inlined", "It is a linker error: multiple definitions"], a: 1, w: "Each translation unit instantiates it and emits it as a weak COMDAT symbol. The linker keeps a single copy and discards the others, which is why this is not a multiple-definition error."},
+  {q: "Inside a template, describe(value) has an argument of type T. Which overloads of describe are considered when T is int?", o: ["Every describe declared anywhere in the program", "Those visible where the template is defined; ADL adds nothing for int", "Only those declared after the template", "Those visible where the template is instantiated"], a: 1, w: "Dependent calls use the definition-point overloads plus whatever ADL finds in the arguments' associated namespaces. Built-in types like int have none, so a describe(int) declared later is not seen."},
+  {q: "Why does generic code write using std::swap; swap(a, b); instead of std::swap(a, b)?", o: ["It is shorter", "So ADL can find a swap in the type's own namespace, with std::swap as the fallback", "std::swap can't be called qualified", "To avoid a copy"], a: 1, w: "The qualified call turns ADL off and always uses the generic version. The unqualified call lets a type supply a better swap, such as one that exchanges pointers."},
+  {q: "A std::vector<int> grows by doubling. About how many element moves does it make in total while you push_back one million elements, with no reserve?", o: ["About one million", "About one trillion", "About twenty", "About half a million"], a: 0, w: "The moves at each growth are 1 + 2 + 4 + ... up to about a million, which sums to just under twice the final size of the largest step, so roughly one million. That is amortised O(1) per push_back."},
+  {q: "Which pointer stays valid after many insertions into a std::unordered_map?", o: ["An iterator to an element", "A pointer to an element's value", "Both", "Neither"], a: 1, w: "Rehashing replaces the bucket array, which invalidates iterators, but elements stay in their own nodes, so pointers and references to them remain valid."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A customisation point found by ADL
+
+Write a library function `textlib::describe(x)` that turns a value into text by calling `to_text(x)`. The library supplies `to_text` for `int` and C strings and a fallback that prints `<?>` for anything else. A user's type `shop::Money` should be able to supply its own `to_text` in its own namespace and have `describe` use it, without changing the library. Make it work for a `vector` of `Money` too.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="to_text through ADL" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <string>
+#include <vector>
+
+// A customisation point found by ADL. Generic code calls to_text(x)
+// unqualified, after a 'using' that brings in the library's fallbacks. If the
+// argument's own namespace has a to_text, ADL finds it and overload resolution
+// prefers it; otherwise the fallback is used. This is the same trick as
+// 'using std::swap; swap(a, b);'.
+
+namespace textlib {
+    namespace fallback {
+        inline std::string to_text(int x)         { return std::to_string(x); }
+        inline std::string to_text(const char* s) { return std::string("\"") + s + "\""; }
+        template <class T>
+        std::string to_text(const T&)             { return "<?>"; }   // last resort
+    }
+
+    template <class T>
+    std::string describe(const T& x) {
+        using fallback::to_text;                  // bring in the fallbacks
+        return to_text(x);                        // unqualified: ADL can add the user's
+    }
+
+    template <class T>
+    std::string describe(const std::vector<T>& v) {
+        std::string out = "[";
+        for (std::size_t i = 0; i < v.size(); ++i) out += (i ? ", " : "") + describe(v[i]);
+        return out + "]";
+    }
+}
+
+namespace shop {                                  // a user's types, in their own namespace
+    struct Money { long cents; };
+    std::string to_text(const Money& m) {         // found by ADL from inside textlib
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "$%ld.%02ld", m.cents / 100, m.cents % 100);
+        return buf;
+    }
+    struct Sku { int code; };                     // no to_text: gets the fallback
+}
+
+int main() {
+    std::printf("%s\n", textlib::describe(42).c_str());
+    std::printf("%s\n", textlib::describe("socks").c_str());
+    std::printf("%s\n", textlib::describe(shop::Money{1999}).c_str());
+    std::printf("%s\n", textlib::describe(shop::Sku{7}).c_str());
+    std::printf("%s\n", textlib::describe(std::vector<shop::Money>{{250}, {1000}, {5}}).c_str());
+    return 0;
+}
+```
+
+```text
+42
+"socks"
+$19.99
+<?>
+[$2.50, $10.00, $0.05]
+```
+
+</Run>
+
+The library's overloads live in `textlib::fallback`, and `describe` brings them in with a using-declaration, then calls `to_text(x)` unqualified. For `int` and the C string, only the fallbacks match, and the more specific one beats the catch-all template. For `shop::Money`, ADL adds `shop::to_text` at instantiation, and as an exact non-template match it wins over the fallback. `shop::Sku` has no `to_text`, so the catch-all is used. The `vector` overload calls `describe` on each element, so the customisation applies inside containers too. This is the pattern behind `swap`, `begin` and `end`, and C++20's customisation point objects such as `std::ranges::begin` refine it.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Find the SSO limit
+
+Without looking up your library's numbers, find the longest `std::string` that needs no heap allocation, by counting calls to `operator new`. Do the same for `std::u32string`, and check what copying and moving cost for a short and a long string.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Counting allocations to find the limit" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <string>
+
+// Find the SSO limit without looking it up: build strings of growing length
+// and watch for the first one that calls operator new.
+
+static int allocations = 0;
+void* operator new(std::size_t n) {
+    ++allocations;
+    if (void* p = std::malloc(n)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+template <class Str>
+static std::size_t first_heap_length() {
+    for (std::size_t n = 0; n < 100; ++n) {
+        int before = allocations;
+        Str s(n, 'x');
+        if (allocations > before) return n;
+    }
+    return 0;
+}
+
+int main() {
+    std::size_t c = first_heap_length<std::string>();
+    std::size_t w = first_heap_length<std::u32string>();
+    std::printf("std::string    (%2zu bytes): up to %2zu chars stay inside, %zu needs the heap\n",
+                sizeof(std::string), c - 1, c);
+    std::printf("std::u32string (%2zu bytes): up to %2zu chars stay inside, %zu needs the heap\n",
+                sizeof(std::u32string), w - 1, w);
+    std::puts("both keep a 16-byte area inside the object, so the limit is 16 bytes minus one character for the terminator");
+
+    int before = allocations;
+    std::string a = "short", b = a, d = std::move(a);
+    std::printf("\ncopying and moving a short string: %d allocations\n", allocations - before);
+    before = allocations;
+    std::string e(40, 'y'), f = e, g = std::move(e);
+    std::printf("a 40-char string, one copy and one move: %d allocations (the move steals the buffer)\n",
+                allocations - before);
+    return 0;
+}
+```
+
+```text
+std::string    (32 bytes): up to 15 chars stay inside, 16 needs the heap
+std::u32string (32 bytes): up to  3 chars stay inside, 4 needs the heap
+both keep a 16-byte area inside the object, so the limit is 16 bytes minus one character for the terminator
+
+copying and moving a short string: 0 allocations
+a 40-char string, one copy and one move: 2 allocations (the move steals the buffer)
+```
+
+</Run>
+
+The first `std::string` that allocated had 16 characters, so 15 fit inside. A `std::u32string` uses 4 bytes per character, and only 3 fit: the inline area is 16 bytes in both cases, and one character's worth is kept for the terminating zero. Copying and moving a short string made no allocations at all. For a 40-character string the constructor made one allocation, the copy made a second, and the move made none, because it took over the heap block. On Clang with libc++ the numbers differ (22 characters for `std::string`), because its 24-byte string is laid out differently.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Erase in a loop or erase_if
+
+Remove every even number from a vector of `n` elements, once with an erase loop and once with `std::erase_if`. Count the move assignments each one makes for `n` = 100, 1000 and 10,000, and check that the results are the same.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Counting element moves" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+// Removing every even number from a vector of 10,000 elements, two ways.
+// vector::erase(it) shifts every later element left by one, so erasing in a
+// loop costs a move for each survivor after each erased element: O(n^2).
+// std::erase_if (remove_if + one erase at the end) moves each survivor at most
+// once: O(n). The element type counts its move assignments.
+
+struct Item {
+    static inline long moves = 0;
+    int value;
+    explicit Item(int v) : value(v) {}
+    Item(const Item&) = default;
+    Item(Item&& o) noexcept : value(o.value) {}
+    Item& operator=(const Item&) = default;
+    Item& operator=(Item&& o) noexcept { value = o.value; ++moves; return *this; }
+};
+
+static std::vector<Item> make(int n) {
+    std::vector<Item> v;
+    v.reserve(n);
+    for (int i = 0; i < n; ++i) v.emplace_back(i);
+    return v;
+}
+
+int main() {
+    for (int n : {100, 1000, 10000}) {
+        auto a = make(n);
+        Item::moves = 0;
+        for (auto it = a.begin(); it != a.end(); )
+            it = (it->value % 2 == 0) ? a.erase(it) : it + 1;
+        long loop_moves = Item::moves;
+
+        auto b = make(n);
+        Item::moves = 0;
+        std::erase_if(b, [](const Item& x) { return x.value % 2 == 0; });
+        long erase_if_moves = Item::moves;
+
+        std::printf("n = %5d: erase loop %9ld moves, erase_if %5ld moves, same result? %s\n",
+                    n, loop_moves, erase_if_moves,
+                    std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                               [](const Item& x, const Item& y) { return x.value == y.value; }) ? "yes" : "no");
+    }
+    return 0;
+}
+```
+
+```text
+n =   100: erase loop      2500 moves, erase_if    50 moves, same result? yes
+n =  1000: erase loop    250000 moves, erase_if   500 moves, same result? yes
+n = 10000: erase loop  25000000 moves, erase_if  5000 moves, same result? yes
+```
+
+</Run>
+
+Every `erase(it)` shifts all the later elements left by one, so the loop's moves grow with the square of `n`: 2,500 for 100 elements, 25 million for 10,000. `erase_if` is `remove_if` followed by one `erase` of the tail: it walks the vector once, moving each survivor to its final slot, so it made 5,000 moves for 10,000 elements. The results are identical. Whenever you remove many elements from a vector, use `erase_if` (or `remove_if` and `erase` before C++20).
+
+</details>
+
+</div>

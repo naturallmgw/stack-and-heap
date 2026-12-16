@@ -7,8 +7,8 @@ module: k9
 meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "C++ runs a lot of code you never call. Globals are built before main and destroyed after it. Every closing brace may hide destructor calls. A throw walks back up the stack, running cleanups in every frame it crosses, and costs nothing at all until it happens. This lesson shows the machinery behind all of that: how globals are initialised and in what order, what a destructor call compiles to, where a thrown object lives, how the unwinder uses tables in the binary to find its way, and why noexcept matters to the library. The project traces a real exception from the throw to the catch."
 next:
-  href: "#track-f"
-  label: "Back to the course map"
+  href: lessons/templates-underneath/
+  label: "Next: templates and the library underneath"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';
@@ -774,8 +774,8 @@ A global `timeout_ms` is computed from another global, `raw_seconds`, which is l
 ```cpp
 #include <cstdio>
 
-// The bug: 'timeout' is built from 'config_seconds', but it is declared first,
-// so its initialiser runs while config_seconds is still zero. In one file the
+// The bug: 'timeout_ms' is built from 'raw_seconds', but it is declared first,
+// so its initialiser runs while raw_seconds is still zero. In one file the
 // order is the declaration order. Across files the order is unspecified, which
 // is the "static initialisation order fiasco".
 
