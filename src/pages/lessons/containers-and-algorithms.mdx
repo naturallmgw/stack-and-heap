@@ -1,0 +1,781 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Containers and algorithms"
+track: p
+num: 7
+module: p7
+meta: C++ · Intermediate · about 100 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "In C, a growing array, a linked list or a hash table is something you write yourself, usually more than once and often with a bug. The C++ standard library ships all of them, tested and fast, plus over a hundred algorithms that sort, search, count and transform whatever they hold. This lesson covers the main containers and how each lays out memory, iterators and the rules for when they stop being valid, the algorithms, and lambdas and std::function, and ends with a word-frequency report built only from standard parts."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Same job, different memory
+
+<Fig name="p7-containers" wide caption="A vector keeps its elements in one block. A deque uses fixed-size chunks, a list uses separate nodes linked by pointers, a map or set keeps a balanced tree in key order, and an unordered_map hashes each key to a bucket. The algorithms don't need to know which: they work through iterators." />
+
+Three ideas carry this lesson:
+
+1. **Pick the container by how you'll use it.** Each one makes some operations cheap and others expensive, because of how it lays out memory. `vector` is the right default almost every time; reach for the others when you need what only they give: sorted keys, fast lookup by key, cheap insertion at the front.
+2. **Iterators connect containers to algorithms.** An iterator is a generalised pointer: it points at an element, `*it` gives the element and `++it` moves on. Every algorithm takes a pair of iterators, `begin` and `end`, so one `std::sort` works on vectors, arrays and deques. The catch is that changing a container can leave old iterators pointing at nothing.
+3. **Algorithms plus lambdas replace most loops.** "Count the scores above 80" is `std::count_if(v.begin(), v.end(), [](int s) { return s > 80; })`. The name says what the loop does, and the library's version is correct and usually as fast as anything you'd write.
+
+## <span class="sec-tag">The theory</span>Containers, iterators, algorithms
+
+### Sequence containers
+
+- `std::vector<T>`: one contiguous block that grows. Fast indexing, fast scanning, fast `push_back` (usually). Inserting in the middle shifts everything after.
+- `std::array<T, N>`: a fixed-size C array with a proper interface; lives wherever you put it, no heap.
+- `std::deque<T>`: chunks of elements plus an index of chunks. Fast `push_front` and `push_back`, indexable, not contiguous.
+- `std::list<T>`: a doubly linked list. Insert and erase anywhere without moving other elements, and `splice` moves nodes between lists for free. Slow to walk because nodes are scattered in memory.
+
+### Associative containers
+
+- `std::map<K, V>` and `std::set<K>`: balanced binary search trees (red-black trees in practice), kept sorted by key. Lookup, insert and erase take time proportional to `log n`, and iteration goes in key order.
+- `std::unordered_map<K, V>` and `std::unordered_set<K>`: hash tables. Lookup is constant time on average, there's no order, and the key needs a hash function.
+- `multimap` and `multiset` allow repeated keys.
+
+`m[key]` on a map inserts a default value if the key is missing, which is handy for counting and a trap for lookups. Use `m.find(key)`, `m.contains(key)` (C++20) or `m.at(key)` to look without inserting.
+
+### Iterators and invalidation
+
+Iterators come in strengths. A `list` iterator can only step forwards and backwards (*bidirectional*); a `vector` iterator can also jump, `it + 10`, and subtract (*random access*). `std::sort` needs random access, which is why lists have their own `l.sort()`.
+
+An iterator, pointer or reference into a container is *invalidated* when the container moves or destroys the element. Using one afterwards is undefined behaviour. The main rules:
+
+- `vector`: any insertion that exceeds the capacity moves every element, invalidating everything. Inserting or erasing in the middle invalidates everything from that point on.
+- `deque`: inserting at either end invalidates iterators (but not references); inserting in the middle invalidates everything.
+- `list`, `map`, `set`: only iterators to erased elements are invalidated. Nodes never move.
+- `unordered_map`: a rehash invalidates iterators but not references to elements.
+
+### Algorithms
+
+`<algorithm>` and `<numeric>` hold the toolkit: `sort`, `stable_sort`, `find`, `find_if`, `count_if`, `any_of`, `all_of`, `transform`, `accumulate`, `partition`, `unique`, `min_element`, `binary_search`, `lower_bound`, and many more. They take a half-open range `[first, last)`: `first` is included and `last` is one past the end. Algorithms never change a container's size; `std::remove_if` moves the kept elements forwards and returns the new end, and you call `erase` to drop the rest. C++20 added `std::erase_if(container, pred)`, which does both.
+
+### Lambdas and std::function
+
+A lambda is an unnamed function object written in place:
+
+```cpp
+int limit = 80;
+auto passed = [limit](int s) { return s >= limit; };
+```
+
+The square brackets list what it *captures* from the surrounding scope: `[limit]` copies, `[&limit]` refers, `[=]` copies everything used, `[&]` refers to everything used. Each lambda has its own unique type, so to store different callables in one variable or container, use `std::function<bool(int)>`, which can hold any callable with that signature at the cost of a small indirection.
+
+<Callout kind="core">
+The memory layout is why <code>vector</code> wins so often. Walking a vector reads memory in order, so the CPU's prefetcher loads the next cache line before you need it; walking a list jumps to a new address for every node and can wait about 100 nanoseconds on each cache miss. <code>push_back</code> on a full vector allocates a bigger block (GCC's libstdc++ doubles it), moves the elements across and frees the old block, so a sequence of pushes costs a constant amount per element on average. A <code>std::list</code> node holds the element plus two pointers, 16 extra bytes on a 64-bit machine, and every node is a separate <code>malloc</code>. Lambdas compile to small classes with an <code>operator()</code>, which the compiler can inline into <code>std::sort</code>; that's why <code>std::sort</code> with a lambda usually beats C's <code>qsort</code>, which calls its comparison through a function pointer every time.
+</Callout>
+
+## <span class="sec-tag">The code</span>The library at work
+
+<Run title="1. vector: size, capacity and erasing" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct Student {
+    std::string name;
+    int score;
+    Student(std::string n, int s) : name(std::move(n)), score(s) {}
+};
+
+int main() {
+    std::vector<int> v;
+    std::size_t last_cap = 0;
+    for (int i = 0; i < 20; ++i) {
+        v.push_back(i);
+        if (v.capacity() != last_cap) {
+            std::cout << "size " << v.size() << ", capacity grew to " << v.capacity() << '\n';
+            last_cap = v.capacity();
+        }
+    }
+
+    std::vector<int> planned;
+    planned.reserve(1000);                         // one allocation up front
+    std::cout << "reserved: size " << planned.size() << ", capacity " << planned.capacity() << '\n';
+
+    std::vector<Student> cls;
+    cls.emplace_back("Rafi", 72);                  // built in place, no temporary
+    cls.emplace_back("Mitu", 91);
+    cls.emplace_back("Sabbir", 58);
+    cls.emplace_back("Lamia", 85);
+
+    std::erase_if(cls, [](const Student &s) { return s.score < 60; });   // C++20
+    for (const auto &s : cls) std::cout << s.name << ' ' << s.score << '\n';
+
+    try {
+        std::cout << cls.at(10).name << '\n';      // at() checks the index
+    } catch (const std::out_of_range &) {
+        std::cout << "index 10 is out of range\n";
+    }
+}
+```
+
+```text
+size 1, capacity grew to 1
+size 2, capacity grew to 2
+size 3, capacity grew to 4
+size 5, capacity grew to 8
+size 9, capacity grew to 16
+size 17, capacity grew to 32
+reserved: size 0, capacity 1000
+Rafi 72
+Mitu 91
+Lamia 85
+index 10 is out of range
+```
+
+</Run>
+
+The capacity doubles each time it runs out, so twenty pushes cost only six allocations. If you know the size up front, `reserve` makes it one. `emplace_back` passes its arguments straight to `Student`'s constructor and builds the object inside the vector. `cls[10]` would have been undefined behaviour; `at` checks and throws.
+
+<Run title="2. array, deque and list" lang="cpp">
+
+```cpp
+#include <array>
+#include <deque>
+#include <iostream>
+#include <list>
+#include <string>
+
+int main() {
+    std::array<int, 7> rain_mm{0, 12, 3, 0, 45, 22, 8};     // one week, fixed size
+    int wet = 0;
+    for (int r : rain_mm) if (r > 0) ++wet;
+    std::cout << wet << " wet days out of " << rain_mm.size() << '\n';
+
+    std::deque<std::string> queue{"Karim", "Shila"};          // a ticket queue
+    queue.push_back("Joy");
+    queue.push_front("VIP Nusrat");                           // cheap at the front too
+    while (!queue.empty()) {
+        std::cout << "serving " << queue.front() << '\n';
+        queue.pop_front();
+    }
+
+    std::list<std::string> playlist{"intro", "song A", "song B", "outro"};
+    auto pos = std::next(playlist.begin(), 2);                // points at "song B"
+    playlist.insert(pos, "ad break");                         // nothing moves
+    std::cout << "still pointing at: " << *pos << '\n';       // pos is still valid
+
+    std::list<std::string> encore{"song A (live)", "thanks"};
+    playlist.splice(playlist.end(), encore);                  // nodes relinked, not copied
+    for (const auto &s : playlist) std::cout << '[' << s << "] ";
+    std::cout << "\nencore now has " << encore.size() << " items\n";
+}
+```
+
+```text
+5 wet days out of 7
+serving VIP Nusrat
+serving Karim
+serving Shila
+serving Joy
+still pointing at: song B
+[intro] [song A] [ad break] [song B] [outro] [song A (live)] [thanks] 
+encore now has 0 items
+```
+
+</Run>
+
+After `insert`, `pos` still points at `"song B"` because list nodes never move. In a `vector`, the same insertion would have invalidated it. `splice` takes the nodes out of `encore` and links them into `playlist` by changing a few pointers, however long the lists are.
+
+<Run title="3. map and set: kept in order" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+
+int main() {
+    std::map<std::string, int> population{          // millions, roughly
+        {"Dhaka", 23}, {"Chattogram", 5}, {"Khulna", 1}, {"Rajshahi", 1}};
+    population["Sylhet"] = 1;                       // insert
+    population["Dhaka"] += 1;                       // update
+
+    for (const auto &[city, m] : population)        // structured bindings, sorted by key
+        std::cout << city << ": " << m << '\n';
+
+    std::cout << "has Comilla? " << (population.contains("Comilla") ? "yes" : "no") << '\n';
+    std::cout << "size before []: " << population.size();
+    int x = population["Comilla"];                  // [] inserts a 0!
+    std::cout << ", after: " << population.size() << " (value " << x << ")\n";
+
+    if (auto it = population.find("Khulna"); it != population.end())
+        std::cout << "found " << it->first << " = " << it->second << '\n';
+
+    // keys from C up to (not including) R
+    for (auto it = population.lower_bound("C"); it != population.lower_bound("R"); ++it)
+        std::cout << it->first << ' ';
+    std::cout << '\n';
+
+    std::set<int> seen;
+    for (int roll : {6, 2, 6, 3, 2, 6, 1}) {
+        auto [where, inserted] = seen.insert(roll);
+        if (!inserted) std::cout << *where << " again; ";
+    }
+    std::cout << "\ndistinct rolls:";
+    for (int r : seen) std::cout << ' ' << r;
+    std::cout << '\n';
+}
+```
+
+```text
+Chattogram: 5
+Dhaka: 24
+Khulna: 1
+Rajshahi: 1
+Sylhet: 1
+has Comilla? no
+size before []: 5, after: 6 (value 0)
+found Khulna = 1
+Chattogram Comilla Dhaka Khulna 
+6 again; 2 again; 6 again; 
+distinct rolls: 1 2 3 6
+```
+
+</Run>
+
+Iterating a map gives the keys in sorted order, which here is alphabetical. Reading `population["Comilla"]` quietly added Comilla with a value of 0, which is why the size changed. `insert` on a set returns a pair: an iterator to the element and a `bool` that says whether it was new.
+
+<Run title="4. unordered_map and hashing your own type" lang="cpp">
+
+```cpp
+#include <functional>
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+struct Cell {
+    int row, col;
+    bool operator==(const Cell &) const = default;
+};
+
+struct CellHash {
+    std::size_t operator()(const Cell &c) const {
+        std::size_t h1 = std::hash<int>{}(c.row);
+        std::size_t h2 = std::hash<int>{}(c.col);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15 + (h1 << 6) + (h1 >> 2));   // mix the two
+    }
+};
+
+int main() {
+    std::unordered_map<std::string, std::string> capital{
+        {"Bangladesh", "Dhaka"}, {"Nepal", "Kathmandu"}, {"Bhutan", "Thimphu"}};
+    capital["Sri Lanka"] = "Colombo";
+    std::cout << "capital of Nepal: " << capital.at("Nepal") << '\n';
+    std::cout << capital.size() << " entries in " << capital.bucket_count() << " buckets\n";
+    std::cout << "Nepal is in bucket " << capital.bucket("Nepal") << '\n';
+
+    std::unordered_set<Cell, CellHash> visited;
+    Cell path[] = {{0, 0}, {0, 1}, {1, 1}, {0, 1}, {1, 2}, {0, 0}};
+    for (const Cell &c : path) {
+        if (!visited.insert(c).second) std::cout << "been at (" << c.row << ',' << c.col << ") before\n";
+    }
+    std::cout << visited.size() << " distinct cells visited\n";
+}
+```
+
+```text
+capital of Nepal: Kathmandu
+4 entries in 13 buckets
+Nepal is in bucket 9
+been at (0,1) before
+been at (0,0) before
+4 distinct cells visited
+```
+
+</Run>
+
+An unordered container needs two things from its key type: a hash function and `==`. The standard library provides `std::hash` for built-in types and strings; for your own struct you write a small function object that combines the members' hashes. The mixing constant comes from the golden ratio and is the same one Boost uses; it spreads nearby values like `(0,1)` and `(1,0)` across different buckets. The bucket numbers and count depend on the library, so don't rely on them.
+
+<Run title="5. Iterators, and when they stop working" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <list>
+#include <map>
+#include <vector>
+
+int main() {
+    std::vector<int> v{10, 20, 30};
+    int *first = &v[0];
+    std::cout << "size 3, capacity " << v.capacity() << '\n';
+    v.push_back(40);                               // capacity 3 is full: moves everything
+    std::cout << "after push_back the data moved: " << (first == v.data() ? "no" : "yes") << '\n';
+    // *first here would be undefined behaviour: it points into freed memory
+
+    // Erasing while looping: use the iterator that erase returns
+    std::vector<int> nums{1, 2, 3, 4, 5, 6, 7, 8};
+    for (auto it = nums.begin(); it != nums.end();) {
+        if (*it % 2 == 0) it = nums.erase(it);     // erase returns the next valid iterator
+        else ++it;
+    }
+    for (int n : nums) std::cout << n << ' ';
+    std::cout << '\n';
+
+    // Nodes don't move: an iterator into a map survives other inserts
+    std::map<int, char> grades{{90, 'A'}, {80, 'B'}};
+    auto a = grades.find(90);
+    for (int s = 0; s < 70; s += 10) grades[s] = 'F';
+    std::cout << "still valid: " << a->first << " -> " << a->second << ", map size " << grades.size() << '\n';
+
+    // Reverse iterators walk backwards
+    std::list<char> word{'s', 't', 'r', 'e', 's', 's', 'e', 'd'};
+    for (auto r = word.rbegin(); r != word.rend(); ++r) std::cout << *r;
+    std::cout << '\n';
+}
+```
+
+```text
+size 3, capacity 3
+after push_back the data moved: yes
+1 3 5 7 
+still valid: 90 -> A, map size 9
+desserts
+```
+
+</Run>
+
+The pointer `first` is left pointing at the old block after `push_back` reallocates. It isn't null and nothing warns you, which is what makes invalidation bugs nasty. Running such code under AddressSanitizer, as Core 6 shows, catches it as a use after free. The erase loop shows the safe pattern: never `++it` on an erased iterator, use what `erase` hands back.
+
+<Run title="6. The algorithms" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+struct Run_ { std::string who; int km; };
+
+int main() {
+    std::vector<int> s{72, 91, 58, 85, 66, 91, 40, 77};
+
+    std::cout << "total " << std::accumulate(s.begin(), s.end(), 0) << '\n';
+    std::cout << "passed " << std::count_if(s.begin(), s.end(), [](int x) { return x >= 60; }) << '\n';
+    std::cout << std::boolalpha << "any 100? " << std::any_of(s.begin(), s.end(), [](int x) { return x == 100; }) << '\n';
+    auto [lo, hi] = std::minmax_element(s.begin(), s.end());
+    std::cout << "lowest " << *lo << ", highest " << *hi << '\n';
+
+    if (auto it = std::find_if(s.begin(), s.end(), [](int x) { return x < 50; }); it != s.end())
+        std::cout << "first fail at position " << (it - s.begin()) << '\n';
+
+    std::vector<int> curved(s.size());
+    std::transform(s.begin(), s.end(), curved.begin(), [](int x) { return std::min(100, x + 5); });
+
+    std::sort(s.begin(), s.end());
+    s.erase(std::unique(s.begin(), s.end()), s.end());      // drop adjacent repeats
+    for (int x : s) std::cout << x << ' ';
+    std::cout << "| has 85? " << std::binary_search(s.begin(), s.end(), 85) << '\n';
+
+    std::vector<Run_> runs{{"Ayan", 5}, {"Bithi", 10}, {"Chandan", 5}, {"Dola", 10}, {"Emon", 3}};
+    std::stable_sort(runs.begin(), runs.end(), [](const Run_ &a, const Run_ &b) { return a.km > b.km; });
+    for (const auto &r : runs) std::cout << r.who << ' ' << r.km << "; ";
+    std::cout << '\n';
+
+    auto mid = std::partition(curved.begin(), curved.end(), [](int x) { return x >= 70; });
+    std::cout << (mid - curved.begin()) << " curved scores are 70 or more\n";
+}
+```
+
+```text
+total 580
+passed 6
+any 100? false
+lowest 40, highest 91
+first fail at position 6
+40 58 66 72 77 85 91 | has 85? true
+Bithi 10; Dola 10; Ayan 5; Chandan 5; Emon 3; 
+6 curved scores are 70 or more
+```
+
+</Run>
+
+Every line here would be a hand-written loop in C. `std::unique` only removes *adjacent* repeats, which is why it follows `sort`; it returns the new end, and `erase` drops the leftovers. `stable_sort` keeps equal elements in their original order, so Bithi stays ahead of Dola and Ayan ahead of Chandan. `binary_search` needs a sorted range and answers in about `log n` steps.
+
+<Run title="7. Lambdas, captures and std::function" lang="cpp">
+
+```cpp
+#include <functional>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+std::function<int()> make_counter(int start) {
+    return [n = start]() mutable { return n++; };    // the lambda owns its own copy of n
+}
+
+int main() {
+    int threshold = 50;
+    auto above = [threshold](int x) { return x > threshold; };   // copies threshold now
+    threshold = 90;                                              // doesn't affect above
+    std::cout << std::boolalpha << above(70) << '\n';
+
+    int total = 0;
+    auto add = [&total](int x) { total += x; };                  // refers to total
+    for (int x : {5, 10, 15}) add(x);
+    std::cout << "total " << total << '\n';
+
+    auto twice = [](auto x) { return x + x; };                   // a generic lambda
+    std::cout << twice(21) << ' ' << twice(std::string("ha")) << '\n';
+
+    auto ticket = make_counter(100);
+    std::cout << ticket() << ' ' << ticket() << ' ' << ticket() << '\n';
+
+    std::map<std::string, std::function<double(double, double)>> ops{
+        {"+", [](double a, double b) { return a + b; }},
+        {"*", [](double a, double b) { return a * b; }},
+        {"max", [](double a, double b) { return a > b ? a : b; }},
+    };
+    for (const auto &[name, f] : ops) std::cout << name << "(6, 7) = " << f(6, 7) << '\n';
+
+    std::vector<std::function<void()>> later;
+    for (int i = 1; i <= 3; ++i) later.push_back([i] { std::cout << "job " << i << ' '; });
+    for (auto &job : later) job();
+    std::cout << '\n';
+}
+```
+
+```text
+true
+total 30
+42 haha
+100 101 102
+*(6, 7) = 42
++(6, 7) = 13
+max(6, 7) = 7
+job 1 job 2 job 3
+```
+
+</Run>
+
+`[threshold]` took a copy when the lambda was made, so changing `threshold` later doesn't change `above`. `[n = start]` is an *init capture*: it creates a member `n` inside the lambda, and `mutable` lets the lambda change it, so the counter keeps its own state between calls. The map of `std::function`s holds three lambdas of three different types behind one signature, which is a simple way to build a command table.
+
+## <span class="sec-tag">Build it</span>A word-frequency report from standard parts
+
+Given any text, report how many words it has, the most common words, the words used only once and the letter frequencies, without writing a single data structure by hand. Every piece comes from the standard library.
+
+<Run title="8. Project: a word-frequency report" lang="cpp" stdin="The river is wide and the river is deep. A boat crossed the river at dawn, and the boatman sang. The song was old; the river was older. Rivers remember every boat, every song, every dawn.">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <iomanip>
+#include <iostream>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+// Turn "River," into "river": keep letters and apostrophes, lower-case them
+std::string normalise(const std::string &raw) {
+    std::string w;
+    for (unsigned char ch : raw)
+        if (std::isalpha(ch) || ch == '\'') w += static_cast<char>(std::tolower(ch));
+    return w;
+}
+
+int main() {
+    std::unordered_map<std::string, int> count;
+    std::array<int, 26> letters{};
+    std::size_t total = 0;
+
+    std::string raw;
+    while (std::cin >> raw) {
+        std::string w = normalise(raw);
+        if (w.empty()) continue;
+        ++count[w];
+        ++total;
+        for (char ch : w) if (ch >= 'a' && ch <= 'z') ++letters[static_cast<std::size_t>(ch - 'a')];
+    }
+
+    // Copy into a vector so we can sort: by count, highest first, then alphabetically
+    std::vector<std::pair<std::string, int>> ranked(count.begin(), count.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+
+    std::cout << total << " words, " << count.size() << " different\n\nTop 5:\n";
+    for (std::size_t i = 0; i < std::min<std::size_t>(5, ranked.size()); ++i) {
+        const auto &[word, n] = ranked[i];
+        std::cout << std::setw(8) << word << ' ' << std::string(static_cast<std::size_t>(n), '#') << ' ' << n << '\n';
+    }
+
+    std::set<std::string> once;                         // sorted for printing
+    for (const auto &[word, n] : count) if (n == 1) once.insert(word);
+    std::cout << "\nUsed once (" << once.size() << "):";
+    for (const auto &w : once) std::cout << ' ' << w;
+
+    auto longest = std::max_element(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+        return a.first.size() < b.first.size();
+    });
+    std::cout << "\nLongest word: " << longest->first << '\n';
+
+    std::cout << "\nCommonest letters:";
+    std::vector<int> order(26);
+    for (int i = 0; i < 26; ++i) order[static_cast<std::size_t>(i)] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return letters[static_cast<std::size_t>(a)] > letters[static_cast<std::size_t>(b)];
+    });
+    for (int i = 0; i < 5; ++i) {
+        int L = order[static_cast<std::size_t>(i)];
+        std::cout << ' ' << static_cast<char>('a' + L) << '=' << letters[static_cast<std::size_t>(L)];
+    }
+    std::cout << '\n';
+}
+```
+
+```text
+36 words, 20 different
+
+Top 5:
+     the ###### 6
+   river #### 4
+   every ### 3
+     and ## 2
+    boat ## 2
+
+Used once (11): a at boatman crossed deep old older remember rivers sang wide
+Longest word: remember
+
+Commonest letters: e=25 r=17 a=13 s=10 t=10
+```
+
+</Run>
+
+Things to notice:
+
+- `unordered_map` does the counting because counting only needs fast lookup; `++count[w]` relies on `[]` inserting a zero for new words, which is the one place that behaviour is exactly what you want.
+- The map's contents are copied into a `vector` of pairs for sorting, because maps can't be re-ordered. The comparison sorts by count, then breaks ties alphabetically so the output is the same every run, even though the `unordered_map`'s order isn't.
+- `std::set` gives the once-only words in sorted order for free.
+- `std::array<int, 26>` is the letter histogram, with no heap allocation at all.
+- Try your own text in the input box: a paragraph from a book, or your own writing.
+
+## Check yourself
+
+<Quiz q={[
+{q:"You need a sequence you mostly append to and scan from start to end. Which container should you start with?", o:["std::list","std::vector","std::map","std::deque"], a:1, w:"Contiguous memory makes scans fast and push_back cheap on average. Choose something else only when you need what it uniquely offers."},
+{q:"What does population[\"Comilla\"] do on a std::map when the key is missing?", o:["Throws std::out_of_range","Returns 0 without changing the map","Inserts Comilla with a default value and returns a reference to it","Is undefined behaviour"], a:2, w:"Use find, contains or at to look up without inserting."},
+{q:"You hold a pointer to v[0] and then call v.push_back(x) on a full vector. What happens to the pointer?", o:["It still points at the first element","It's invalidated: the elements moved to a new block, and using it is undefined behaviour","It becomes nullptr","It points at x"], a:1, w:"Exceeding the capacity reallocates. reserve ahead of time, or keep indices instead of pointers."},
+{q:"Why does s.erase(std::unique(s.begin(), s.end()), s.end()) usually follow std::sort?", o:["unique only removes adjacent repeats, and unique returns the new end without changing the size","unique sorts the range itself","erase must always follow an algorithm","It doesn't need to"], a:0, w:"Algorithms never change a container's size; erase does. Sorting puts equal values next to each other."},
+{q:"int t = 50; auto f = [t](int x) { return x > t; }; t = 90; What is f(70)?", o:["false, because t is 90 now","true, because the lambda copied t when it was created","It doesn't compile","Undefined behaviour"], a:1, w:"[t] captures by value at creation. [&t] would see the change and give false."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Grouping anagrams
+
+Read words and group the ones that are anagrams of each other, such as "listen", "silent" and "enlist". Print each group of two or more, with the groups in alphabetical order of their sorted letters. Which container makes the grouping almost free?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="anagram groups" lang="cpp" stdin="listen silent enlist google inlets banana stone notes onset tones apple">
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+int main() {
+    std::map<std::string, std::vector<std::string>> groups;   // sorted letters -> words
+    std::string w;
+    while (std::cin >> w) {
+        std::string key = w;
+        std::sort(key.begin(), key.end());                      // "listen" -> "eilnst"
+        groups[key].push_back(w);
+    }
+    for (const auto &[key, words] : groups) {
+        if (words.size() < 2) continue;
+        std::cout << key << ':';
+        for (const auto &x : words) std::cout << ' ' << x;
+        std::cout << '\n';
+    }
+}
+```
+
+```text
+eilnst: listen silent enlist inlets
+enost: stone notes onset tones
+```
+
+</Run>
+
+Two words are anagrams exactly when their sorted letters match, so the sorted letters make a perfect key. `groups[key].push_back(w)` uses `[]` inserting an empty vector for a new key. A `std::map` gives the groups in key order; an `unordered_map` would be a little faster and print them in no particular order.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An LRU cache
+
+Build a cache that holds at most 3 entries. Looking up or adding a key makes it the most recently used. When a fourth key is added, the *least recently used* entry is evicted. Both `get` and `put` should take constant time. Hint: a `std::list` keeps the order, and an `unordered_map` from key to list iterator finds entries fast; `splice` moves a node to the front.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="an LRU cache with list and unordered_map" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <list>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+class LruCache {
+public:
+    explicit LruCache(std::size_t cap) : cap_(cap) {}
+
+    std::optional<std::string> get(int key) {
+        auto it = where_.find(key);
+        if (it == where_.end()) return std::nullopt;
+        order_.splice(order_.begin(), order_, it->second);   // move to front, O(1)
+        return it->second->second;
+    }
+
+    void put(int key, std::string value) {
+        if (auto it = where_.find(key); it != where_.end()) {
+            it->second->second = std::move(value);
+            order_.splice(order_.begin(), order_, it->second);
+            return;
+        }
+        if (order_.size() == cap_) {
+            std::cout << "  evict " << order_.back().first << '\n';
+            where_.erase(order_.back().first);
+            order_.pop_back();
+        }
+        order_.emplace_front(key, std::move(value));
+        where_[key] = order_.begin();                          // list iterators stay valid
+    }
+
+    void dump() const {
+        std::cout << "  newest ->";
+        for (const auto &[k, v] : order_) std::cout << ' ' << k << ':' << v;
+        std::cout << '\n';
+    }
+
+private:
+    std::size_t cap_;
+    std::list<std::pair<int, std::string>> order_;            // front = most recent
+    std::unordered_map<int, std::list<std::pair<int, std::string>>::iterator> where_;
+};
+
+int main() {
+    LruCache c(3);
+    c.put(1, "one"); c.put(2, "two"); c.put(3, "three");
+    c.dump();
+    std::cout << "get 1: " << c.get(1).value_or("miss") << '\n';
+    c.dump();
+    std::cout << "put 4\n";
+    c.put(4, "four");                                          // 2 is least recently used
+    c.dump();
+    std::cout << "get 2: " << c.get(2).value_or("miss") << '\n';
+    c.put(3, "THREE");
+    c.dump();
+}
+```
+
+```text
+  newest -> 3:three 2:two 1:one
+get 1: one
+  newest -> 1:one 3:three 2:two
+put 4
+  evict 2
+  newest -> 4:four 1:one 3:three
+get 2: miss
+  newest -> 3:THREE 4:four 1:one
+```
+
+</Run>
+
+This only works because list iterators stay valid when other elements are inserted, erased or spliced: the map can safely store them. With a `vector`, every move to the front would shift elements and invalidate every stored iterator. Web browsers, databases and CPU caches all use some version of this least-recently-used policy.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Two class lists
+
+Two teachers have lists of student IDs, with repeats and in any order. Print the students on both lists, on either list, and on the first list only, each in sorted order with no repeats. Then print the first list with duplicates removed but the original order kept. Use the set algorithms `std::set_intersection`, `std::set_union` and `std::set_difference`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="set algorithms on two lists" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+void print(const std::string &label, const std::vector<int> &v) {
+    std::cout << label << ':';
+    for (int x : v) std::cout << ' ' << x;
+    std::cout << '\n';
+}
+
+std::vector<int> sorted_unique(std::vector<int> v) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+int main() {
+    std::vector<int> maths{104, 101, 117, 101, 109, 122, 104};
+    std::vector<int> physics{117, 130, 104, 125, 101, 130};
+
+    auto a = sorted_unique(maths), b = sorted_unique(physics);
+    std::vector<int> both, either, maths_only;
+    std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(both));
+    std::set_union(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(either));
+    std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(maths_only));
+    print("both", both);
+    print("either", either);
+    print("maths only", maths_only);
+
+    std::vector<int> first_seen;
+    std::unordered_set<int> seen;
+    for (int id : maths)
+        if (seen.insert(id).second) first_seen.push_back(id);
+    print("maths, in order, no repeats", first_seen);
+}
+```
+
+```text
+both: 101 104 117
+either: 101 104 109 117 122 125 130
+maths only: 109 122
+maths, in order, no repeats: 104 101 117 109 122
+```
+
+</Run>
+
+The set algorithms walk two sorted ranges side by side, like merging two sorted piles of cards, so each runs in one pass. `std::back_inserter` is an *output iterator* that calls `push_back` for every value written to it, so the result vectors grow as needed. Keeping the original order needs a different tool: an `unordered_set` remembers what's been seen, and `insert(...).second` says whether this ID is new.
+
+</details>
+</div>
