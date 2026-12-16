@@ -1,0 +1,1303 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Object files and linking"
+track: k
+num: 2
+module: k2
+meta: Core · Internals · about 75 minutes · 9 programs · 5-question quiz · 3 exercises
+lede: "Every C or C++ program bigger than one file is put together by a linker, and most of the confusing build errors you'll ever see come from it. This lesson opens up object files, follows a small statistics library as it is linked statically and dynamically, and then watches from inside a running program as the dynamic loader fills in the last addresses: the PLT stubs, the GOT slots, lazy binding, name mangling, symbol versions and interposition."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Names in, addresses out
+
+<Fig name="k2-linking" wide caption="Each object file lists the names it <b>defines</b> and the names it <b>needs</b>. The linker matches them and patches every call it can. Names that live in shared libraries get a <b>PLT stub</b> and an empty <b>GOT slot</b>, which the dynamic loader fills when the program starts." />
+
+Three ideas carry this lesson:
+
+1. **An object file is code with a list of promises.** Its symbol table says what it defines and what it needs; its relocations mark every place an address still has to be written. Linking is bookkeeping: match each need to exactly one definition, then patch.
+2. **Static linking copies; dynamic linking defers.** A static library is a box of object files, and the linker copies the ones you use into your program. A shared library stays a separate file, and the program only records its name and the symbols it wants.
+3. **Calls into shared libraries go through a table.** Your code calls a small stub in the program (the PLT), which jumps through an address slot (the GOT). The loader writes the real address into the slot, either at start-up or on the first call. Everything else in this lesson, from `LD_PRELOAD` to symbol versions, is a variation on that table.
+
+The running example is a two-file program and a tiny library. `stats.h` declares the library:
+
+```c
+double mean(const double *x, int n);
+double stddev(const double *x, int n);
+extern int stats_calls;
+```
+
+`stats.c` defines `mean`, `stddev`, a counter `stats_calls`, and a `static` helper `square`; `stddev` calls `sqrt` from the maths library. `main.c` includes the header and prints the mean and spread of five marks. The outputs below come from GCC 13 on x86-64 Linux, with the distribution's hardening defaults turned off so they match a plain toolchain.
+
+## <span class="sec-tag">The theory</span>From object files to a running program
+
+### What an object file holds
+
+Linux uses the **ELF** format for object files, executables and shared libraries alike. Windows uses **PE/COFF** (`.obj`, `.exe`, `.dll`) and macOS uses **Mach-O** (`.o`, executables, `.dylib`). The details differ, but all three hold the same four things: sections of bytes (`.text`, `.data`, `.bss`, `.rodata`), a **symbol table** of names, **relocations** saying where addresses must be patched, and a header that ties them together.
+
+```text
+$ gcc -O2 -c stats.c main.c
+$ nm stats.o
+0000000000000000 T mean
+                 U sqrt
+0000000000000000 B stats_calls
+0000000000000070 T stddev
+$ nm main.o
+0000000000000000 T main
+                 U mean
+                 U printf
+                 U stats_calls
+                 U stddev
+```
+
+`stats.o` defines three names and needs one. `main.o` defines `main` and needs four. The `static` function `square` doesn't appear at all: it was inlined, and even if it hadn't been it would be a **local** symbol that the linker never offers to other files. That's what `static` means at file level.
+
+Every use of an undefined name leaves a relocation behind:
+
+```text
+$ readelf -r main.o   (shortened)
+  Offset          Type              Sym. Name + Addend
+000000000039  R_X86_64_PLT32     stddev - 4
+00000000004c  R_X86_64_PLT32     mean - 4
+000000000063  R_X86_64_PLT32     printf - 4
+000000000069  R_X86_64_PC32      stats_calls - 4
+```
+
+Each line is a hole in `main`'s machine code and a recipe for filling it. `PC32` means "write the distance from here to the symbol"; `PLT32` means the same for a function, with permission to go through a PLT stub if the function turns out to live in a shared library. The `- 4` is because x86 measures a relative address from the end of the four-byte field.
+
+### Symbol resolution and its two classic errors
+
+The linker reads files in command-line order, keeping a list of names that are still undefined. Every undefined name must end up matched to exactly one definition. Leave out `stats.o` and three names are never found:
+
+```text
+$ gcc main.o -o app
+/usr/bin/ld: main.o: in function `main':
+main.c:(.text.startup+0x39): undefined reference to `stddev'
+main.c:(.text.startup+0x4c): undefined reference to `mean'
+main.c:(.text.startup+0x69): undefined reference to `stats_calls'
+collect2: error: ld returned 1 exit status
+```
+
+The offsets `0x39`, `0x4c` and `0x69` are exactly the relocations listed above. Define a name twice and you get the opposite error:
+
+```text
+$ gcc main.o stats.o extra.o -o app -lm      # extra.c also says: int stats_calls = 5;
+/usr/bin/ld: extra.o:(.data+0x0): multiple definition of `stats_calls'; stats.o:(.bss+0x0): first defined here
+```
+
+This is the **one-definition rule** as the linker sees it: one definition per program, as many declarations as you like. That's why headers hold `extern int stats_calls;` (a declaration) and exactly one `.c` file holds `int stats_calls = 0;` (the definition). C++ adds an escape hatch for things that must appear in every file that uses them: `inline` functions, templates and class member functions defined in the class are emitted as **weak** symbols in their own small sections, and the linker keeps one copy and quietly discards the rest. The price is that if two files' copies differ, the program is broken and no tool is required to tell you.
+
+A third kind of symbol, **weak**, lets a definition be overridden: a weak definition loses to a normal (strong) one without an error, and a weak *reference* that's never defined becomes a null pointer instead of a link error. Libraries use this for default hooks that a program may replace.
+
+### Static libraries: a box of object files
+
+```text
+$ ar rcs libstats.a stats.o
+$ ar t libstats.a
+stats.o
+$ gcc -L. -lstats main.o -lm -o app_s
+main.c:(.text.startup+0x39): undefined reference to `stddev'   (and the other two)
+$ gcc main.o -L. -lstats -lm -o app_s
+$ ./app_s
+mean 73.0, spread 12.3
+library called 2 times
+```
+
+A `.a` file is an archive of `.o` files with an index. The linker copies a member into the program only if that member defines a name that is undefined *at that moment*. In the failing command the library came first, when nothing was undefined yet, so nothing was taken, and by the time `main.o` asked for `mean` the linker had moved on. **Libraries go after the files that use them**, and a library that uses another (`libstats` uses `libm`) goes before it.
+
+### Shared libraries: linked at load time
+
+```text
+$ gcc -fPIC -shared stats.c -o libstats.so -lm
+$ gcc main.o -L. -lstats -lm -o app_d
+$ ./app_d
+./app_d: error while loading shared libraries: libstats.so: cannot open shared object file: No such file or directory
+$ gcc main.o -L. -lstats -lm -Wl,-rpath,'$ORIGIN' -o app_d
+$ ./app_d
+mean 73.0, spread 12.3
+library called 2 times
+$ readelf -d app_d | grep -E 'NEEDED|RUNPATH'
+ 0x0000000000000001 (NEEDED)             Shared library: [libstats.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+$ ldd app_d     (addresses left out)
+        libstats.so => /tmp/k2/./libstats.so
+        libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6
+        libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6
+        /lib64/ld-linux-x86-64.so.2
+```
+
+The program now holds none of the library's code, only its name in a `NEEDED` entry. `-fPIC` (position-independent code) lets the library's code run at whatever address it is loaded at. The first run failed at load time, not link time: the dynamic loader searches a fixed list of directories, and the current one isn't on it. A `RUNPATH` of `$ORIGIN` adds "the directory the program is in". `ldd` shows that `libm.so.6` comes along too, because `libstats.so` needs it, even though `app_d` never mentions it.
+
+The sizes tell the story:
+
+```text
+   1544  libstats.a       one object file in an archive
+  15256  libstats.so
+  16056  app_s            stats code copied in; libc still shared
+  15984  app_d            stats code in libstats.so
+ 785592  app_static       gcc -static: libc and libm copied in too
+```
+
+### The PLT and the GOT
+
+A shared library can be loaded anywhere, so the linker can't write its functions' addresses into the program. It builds a stub per function in `.plt` and a slot per function in the **Global Offset Table**. With lazy binding switched on, this is what it produced (comments added, labels simplified):
+
+```text
+$ objdump -d -j .plt app_lazy
+0000000000001020 <.plt>:
+    1020:  push   0x230a(%rip)        # GOT[1]: which program this is
+    1026:  jmp    *0x230c(%rip)       # GOT[2]: the loader's resolver
+0000000000001030 <printf@plt>:
+    1030:  jmp    *0x230a(%rip)       # 3340 <printf@GLIBC_2.2.5>   (the GOT slot)
+    1036:  push   $0x0                # "relocation number 0"
+    103b:  jmp    1020 <.plt>
+$ readelf -x .got.plt app_lazy
+  0x00003338 00000000 00000000 36100000 00000000   <- printf's slot holds 0x1036
+```
+
+`main` calls `printf@plt`, and the stub jumps to whatever address is in the slot. In the file, the slot holds `0x1036`: the stub's own next instruction. So the first call falls through to `push $0x0; jmp .plt`, which calls the loader's resolver with "please resolve relocation 0". The resolver looks up `printf` in the loaded libraries, writes its address into the slot, and jumps there. Every later call goes straight through the slot to `printf`. That's **lazy binding**. Many distributions now link with `-z now` instead, so the loader fills every slot at start-up and then marks the table read-only (**full RELRO**), closing off a favourite target for attackers.
+
+### Names in C++
+
+The linker only compares strings, but C++ allows `area(double)`, `area(int)` and `geo::area(double)` in one program. So the compiler **mangles** each name, encoding its namespace, class and parameter types:
+
+```text
+$ nm shapes.o                      $ nm -C shapes.o
+_Z4aread                           area(double)
+_Z4areai                           area(int)
+_ZN3geo4areaEd                     geo::area(double)
+_ZNK3geo6Circle4areaEv             geo::Circle::area() const
+W _Z5twicei                        W twice(int)        (inline: weak)
+c_area                             c_area              (extern "C")
+```
+
+`extern "C"` switches mangling off, which is how C++ code calls C libraries and exposes functions C can call. It also means two `extern "C"` functions can't be overloaded. Since the return type isn't part of a mangled function name, declaring a function with the wrong return type in one file still links, and the program misbehaves at run time.
+
+<Callout kind="core">
+Linking is name matching. Almost every linker error is either a name nobody defines (a missing file or library, a library in the wrong order, a C function declared without extern "C" in C++), or a name defined twice (a definition in a header). Almost every loader error is a library that can't be found at run time. Knowing which of the three you have is most of the fix.
+</Callout>
+
+## <span class="sec-tag">The code</span>The linker's work, seen from inside
+
+Compiler Explorer compiles each example as one file, so these programs look at the linking that involves the C library: they read their own executable from `/proc/self/exe` and ask the dynamic loader questions with `dlfcn.h`. They need Linux and glibc.
+
+<Run title="1. The holes the loader must fill">
+
+```c
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+// Read this program's own executable file into memory.
+static unsigned char *load_self(void) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    unsigned char *img = malloc(n);
+    if (img && fread(img, 1, n, f) != (size_t)n) { free(img); img = NULL; }
+    fclose(f);
+    return img;
+}
+
+// Find the relocation the dynamic loader will apply for this name, if any.
+static const char *reloc_for(const unsigned char *img, const char *name) {
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    for (int i = 0; i < h->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_RELA || sh[i].sh_link == 0) continue;
+        const Elf64_Shdr *symsec = &sh[sh[i].sh_link];            // usually .dynsym
+        const Elf64_Sym *syms = (const Elf64_Sym *)(img + symsec->sh_offset);
+        const char *str = (const char *)img + sh[symsec->sh_link].sh_offset;
+        const Elf64_Rela *r = (const Elf64_Rela *)(img + sh[i].sh_offset);
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *r; k++) {
+            unsigned s = ELF64_R_SYM(r[k].r_info), t = ELF64_R_TYPE(r[k].r_info);
+            if (s == 0 || strcmp(str + syms[s].st_name, name) != 0) continue;
+            return t == R_X86_64_JUMP_SLOT ? "JUMP_SLOT: a GOT slot the loader fills with the function's address"
+                 : t == R_X86_64_GLOB_DAT  ? "GLOB_DAT: a GOT slot holding the address"
+                 : t == R_X86_64_COPY      ? "COPY: the variable is copied into the program"
+                 : "some other relocation";
+        }
+    }
+    return "none: nothing for the loader to do";
+}
+
+static int by_value(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+int main(int argc, char **argv) {
+    (void)argv;
+    int v[] = {3, 1, 2};
+    qsort(v, 3, sizeof v[0], by_value);                   // a real call into libc
+    double root = sqrt((double)argc + 1.0);               // may need libm for edge cases
+    char buf[8];
+    memcpy(buf, "abc", 4);                                // tiny and fixed: done inline
+    printf("sorted %d %d %d, root %.3f, abs %d, %s, rand ok %d\n",
+           v[0], v[1], v[2], root, abs(-argc), buf, rand() >= 0);
+
+    unsigned char *img = load_self();
+    if (!img) return 1;
+    const char *names[] = {"qsort", "sqrt", "rand", "abs", "memcpy"};
+    puts("");
+    for (int i = 0; i < 5; i++) printf("%-7s %s\n", names[i], reloc_for(img, names[i]));
+    free(img);
+    return 0;
+}
+```
+
+```text
+sorted 1 2 3, root 1.414, abs 1, abc, rand ok 1
+
+qsort   JUMP_SLOT: a GOT slot the loader fills with the function's address
+sqrt    JUMP_SLOT: a GOT slot the loader fills with the function's address
+rand    JUMP_SLOT: a GOT slot the loader fills with the function's address
+abs     none: nothing for the loader to do
+memcpy  none: nothing for the loader to do
+```
+
+</Run>
+
+The program finds every relocation in its own file and looks up the ones naming five library functions. `qsort`, `sqrt` and `rand` each have a `JUMP_SLOT`: a GOT slot plus a PLT stub. `abs` and the four-byte `memcpy` have nothing, because the compiler did the work inline and the library was never asked. (`sqrt` stays imported even though x86-64 has a square-root instruction, because the C library must set `errno` for negative inputs.)
+
+<Run title="2. Watch a GOT slot fill in" flags="-Wl,-z,lazy">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+// Where in memory did the program itself get loaded? (0 for a fixed-address program)
+static uintptr_t load_base(void) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)getauxval(AT_PHDR);
+    size_t n = getauxval(AT_PHNUM);
+    for (size_t i = 0; i < n; i++)
+        if (ph[i].p_type == PT_PHDR) return (uintptr_t)ph - ph[i].p_vaddr;
+    return 0;
+}
+
+// Find the GOT slot for a function: the r_offset of its JUMP_SLOT relocation in .rela.plt.
+static uintptr_t got_slot_offset(const char *name) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return 0;
+    static unsigned char img[1 << 20];
+    size_t n = fread(img, 1, sizeof img, f);
+    fclose(f);
+    if (n < sizeof(Elf64_Ehdr)) return 0;
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    for (int i = 0; i < h->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_RELA || sh[i].sh_link == 0) continue;
+        const Elf64_Sym *syms = (const Elf64_Sym *)(img + sh[sh[i].sh_link].sh_offset);
+        const char *str = (const char *)img + sh[sh[sh[i].sh_link].sh_link].sh_offset;
+        const Elf64_Rela *r = (const Elf64_Rela *)(img + sh[i].sh_offset);
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *r; k++)
+            if (ELF64_R_TYPE(r[k].r_info) == R_X86_64_JUMP_SLOT &&
+                strcmp(str + syms[ELF64_R_SYM(r[k].r_info)].st_name, name) == 0)
+                return r[k].r_offset;
+    }
+    return 0;
+}
+
+// Which loaded file contains this address?
+static const char *owner(void *p) {
+    Dl_info info;
+    if (!dladdr(p, &info) || !info.dli_fname) return "unknown";
+    if (strstr(info.dli_fname, "libc.so")) return "libc.so.6";
+    return "the program itself (its PLT stub)";
+}
+
+int main(void) {
+    uintptr_t off = got_slot_offset("rand");
+    if (!off) { puts("no GOT slot for rand"); return 1; }
+    void **slot = (void **)(load_base() + off);
+
+    printf("before the first call, rand's GOT slot points into: %s\n", owner(*slot));
+    int r = rand();                                  // first call: goes through the resolver
+    printf("after the first call, it points into:              %s\n", owner(*slot));
+    printf("and it now holds rand's real address:              %s\n",
+           *slot == dlsym(RTLD_NEXT, "rand") ? "yes" : "no");
+    printf("rand() returned a number from 0 to RAND_MAX:       %s\n", r >= 0 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+before the first call, rand's GOT slot points into: the program itself (its PLT stub)
+after the first call, it points into:              libc.so.6
+and it now holds rand's real address:              yes
+rand() returned a number from 0 to RAND_MAX:       yes
+```
+
+</Run>
+
+This is lazy binding caught in the act. The `-Wl,-z,lazy` flag asks the linker for lazy binding, because some systems (Ubuntu, for one) now default to filling every slot at start-up; without it, the first line would already say `libc.so.6` there. Before the first call the slot points back into the program's PLT; after it, the resolver has written `rand`'s real address from `libc.so.6`. `load_base` handles programs loaded at a random address: the auxiliary vector says where the program headers landed, and the headers say where they meant to be.
+
+<Run title="3. C++ names in the symbol table" lang="cpp">
+
+```cpp
+#include <cxxabi.h>
+#include <elf.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace geo {
+struct Circle {
+    double r;
+    double area() const;
+    void scale(double k);
+};
+double Circle::area() const { return 3.14159 * r * r; }
+void Circle::scale(double k) { r *= k; }
+double area(double side) { return side * side; }
+}
+double area(double side) { return side * side; }
+int area(int side) { return side * side; }
+extern "C" double c_area(double side) { return side * side; }
+inline int twice_area(int side) { return 2 * area(side); }
+
+// Keep every function above as a real function by taking its address.
+void *volatile keep[] = {
+    (void *)(double (*)(double))area, (void *)(int (*)(int))area,
+    (void *)(double (*)(double))geo::area, (void *)c_area, (void *)twice_area,
+};
+
+int main() {
+    geo::Circle c{1.0};
+    c.scale(2.0);
+    std::printf("circle area %.2f, square areas %.1f and %d\n\n", c.area(), area(1.5), area(3));
+
+    std::ifstream in("/proc/self/exe", std::ios::binary);
+    std::vector<char> img{std::istreambuf_iterator<char>(in), {}};
+    auto *h = reinterpret_cast<const Elf64_Ehdr *>(img.data());
+    auto *sh = reinterpret_cast<const Elf64_Shdr *>(img.data() + h->e_shoff);
+
+    struct Row { std::string raw, nice, bind; };
+    std::vector<Row> rows;
+    for (int i = 0; i < h->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB) continue;
+        auto *sym = reinterpret_cast<const Elf64_Sym *>(img.data() + sh[i].sh_offset);
+        const char *str = img.data() + sh[sh[i].sh_link].sh_offset;
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *sym; k++) {
+            const char *name = str + sym[k].st_name;
+            if (ELF64_ST_TYPE(sym[k].st_info) != STT_FUNC || sym[k].st_shndx == SHN_UNDEF) continue;
+            if (!std::strstr(name, "area") && !std::strstr(name, "scale")) continue;   // only ours
+            int ok = 0;
+            char *d = abi::__cxa_demangle(name, nullptr, nullptr, &ok);
+            rows.push_back({name, ok == 0 ? d : "(not mangled)",
+                            ELF64_ST_BIND(sym[k].st_info) == STB_WEAK ? "WEAK" : "GLOBAL"});
+            std::free(d);
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](auto &a, auto &b) { return a.raw < b.raw; });
+    for (auto &r : rows) std::printf("%-26s %-6s %s\n", r.raw.c_str(), r.bind.c_str(), r.nice.c_str());
+}
+```
+
+```text
+circle area 12.57, square areas 2.2 and 9
+
+_Z10twice_areai            WEAK   twice_area(int)
+_Z4aread                   GLOBAL area(double)
+_Z4areai                   GLOBAL area(int)
+_ZN3geo4areaEd             GLOBAL geo::area(double)
+_ZN3geo6Circle5scaleEd     GLOBAL geo::Circle::scale(double)
+_ZNK3geo6Circle4areaEv     GLOBAL geo::Circle::area() const
+c_area                     GLOBAL (not mangled)
+```
+
+</Run>
+
+The symbol table holds mangled names, and `abi::__cxa_demangle` turns them back into C++. Reading `_ZNK3geo6Circle4areaEv`: `_Z` starts a mangled name, `N...E` wraps a nested name, `K` marks a `const` member function, `3geo` and `6Circle` and `4area` are length-prefixed names, and `v` means no parameters. `twice_area` is `inline`, so it's `WEAK`: if two files each emitted a copy, the linker would keep one. `c_area` is `extern "C"`, so its name is unchanged.
+
+<Run title="4. Decode a call instruction">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+__attribute__((noipa)) int helper(int x) { return x * 10; }
+__attribute__((noipa)) int caller(int x) { return helper(x) + 1; }
+__attribute__((noipa)) int shout(const char *s) { return puts(s) >= 0 ? 7 : 0; }
+
+static uintptr_t load_base(void) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)getauxval(AT_PHDR);
+    for (size_t i = 0; i < getauxval(AT_PHNUM); i++)
+        if (ph[i].p_type == PT_PHDR) return (uintptr_t)ph - ph[i].p_vaddr;
+    return 0;
+}
+
+// Find the first "call rel32" (opcode e8) in a function and work out where it goes.
+static const unsigned char *call_target(const void *fn) {
+    const unsigned char *p = fn;
+    for (int i = 0; i < 64; i++) {
+        if (p[i] != 0xe8) continue;
+        int32_t rel;
+        memcpy(&rel, p + i + 1, 4);              // the four bytes the linker filled in
+        return p + i + 5 + rel;                  // relative to the next instruction
+    }
+    return NULL;
+}
+
+// Name of the section of this program that contains an address.
+static const char *section_of(const void *addr) {
+    static char name[32] = "?";
+    static unsigned char img[1 << 20];
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return name;
+    size_t n = fread(img, 1, sizeof img, f);
+    fclose(f);
+    if (n < sizeof(Elf64_Ehdr)) return name;
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    const char *names = (const char *)img + sh[h->e_shstrndx].sh_offset;
+    uintptr_t a = (uintptr_t)addr - load_base();
+    for (int i = 0; i < h->e_shnum; i++)
+        if (sh[i].sh_addr && a >= sh[i].sh_addr && a < sh[i].sh_addr + sh[i].sh_size)
+            snprintf(name, sizeof name, "%s", names + sh[i].sh_name);
+    return name;
+}
+
+int main(void) {
+    printf("caller(4) = %d\n", caller(4));
+    shout("shout() printed this with puts");
+
+    const unsigned char *t = call_target((const void *)caller);
+    printf("\ncaller's call instruction goes to helper: %s\n", t == (const void *)helper ? "yes" : "no");
+
+    t = call_target((const void *)shout);
+    printf("shout's call goes to a PLT stub in this program: %s\n",
+           strncmp(section_of(t), ".plt", 4) == 0 ? "yes" : "no");
+
+    // The stub is a jump through a GOT slot: ff 25 rel32 is "jmp *[rip + rel32]".
+    const unsigned char *s = t;
+    if (memcmp(s, "\xf3\x0f\x1e\xfa", 4) == 0) s += 4;     // skip endbr64 if present
+    if (*s == 0xf2) s++;                                  // skip a bnd prefix if present
+    if (s[0] == 0xff && s[1] == 0x25) {
+        int32_t rel;
+        memcpy(&rel, s + 2, 4);
+        void *const *slot = (void *const *)(s + 6 + rel);
+        Dl_info info;
+        dladdr(*slot, &info);
+        printf("the stub jumps through a slot in the GOT: %s\n",
+               strncmp(section_of(slot), ".got", 4) == 0 ? "yes" : "no");
+        printf("that slot holds puts's address in: %s\n",
+               info.dli_fname && strstr(info.dli_fname, "libc.so") ? "libc.so.6" : "?");
+    }
+    return 0;
+}
+```
+
+```text
+caller(4) = 41
+shout() printed this with puts
+
+caller's call instruction goes to helper: yes
+shout's call goes to a PLT stub in this program: yes
+the stub jumps through a slot in the GOT: yes
+that slot holds puts's address in: libc.so.6
+```
+
+</Run>
+
+`e8` is the x86 opcode for a call with a 32-bit relative address. The assembler left those four bytes empty in the object file; the linker filled them with the distance to `helper`, and the program confirms the sum lands exactly on `helper`. The call to `puts` lands somewhere else: on a stub in the program's `.plt`, whose `ff 25` instruction jumps through a GOT slot, and that slot holds an address inside `libc.so.6`. `noipa` stops GCC from inlining or cloning the functions, which would remove the calls we want to look at.
+
+<Run title="5. Load a library by hand" flags="-ldl">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef double (*math_fn)(double);
+
+int main(void) {
+    // Ask the dynamic loader for a library by name, at run time.
+    void *m = dlopen("libm.so.6", RTLD_NOW);
+    if (!m) { printf("dlopen failed: %s\n", dlerror()); return 1; }
+
+    const char *names[] = {"sqrt", "cbrt", "cos", "exp"};
+    for (int i = 0; i < 4; i++) {
+        math_fn f = (math_fn)dlsym(m, names[i]);         // look the name up in that library
+        Dl_info info;
+        dladdr((void *)f, &info);
+        const char *file = strrchr(info.dli_fname, '/');
+        char call[16];
+        snprintf(call, sizeof call, "%s(1.0)", names[i]);
+        printf("%-9s = %.4f   found in %s\n", call, f(1.0), file ? file + 1 : info.dli_fname);
+    }
+
+    printf("a name that isn't there: %s\n", dlsym(m, "no_such_function") ? "found" : "NULL");
+    dlclose(m);
+
+    void *missing = dlopen("libnot-there.so", RTLD_NOW);
+    printf("dlopen of a missing library: %s\n", missing ? "loaded" : dlerror());
+    return 0;
+}
+```
+
+```text
+sqrt(1.0) = 1.0000   found in libm.so.6
+cbrt(1.0) = 1.0000   found in libm.so.6
+cos(1.0)  = 0.5403   found in libm.so.6
+exp(1.0)  = 2.7183   found in libm.so.6
+a name that isn't there: NULL
+dlopen of a missing library: libnot-there.so: cannot open shared object file: No such file or directory
+```
+
+</Run>
+
+`dlopen` does at run time what the `NEEDED` list does at start-up: it finds a shared library, maps it, and links it. `dlsym` looks a name up, and the program calls the result through a function pointer. This is how plugins work, and how programs use optional libraries without failing to start when they're missing. (`-ldl` is only needed on glibc older than 2.34, where these functions lived in a separate library.)
+
+<Run title="6. Interposition: the program's rand wins">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// This program defines its own rand, with the same name as libc's.
+int rand(void) { return 4; }   // chosen by fair dice roll
+
+static const char *where(void *p) {
+    Dl_info info;
+    if (!dladdr(p, &info) || !info.dli_fname) return "?";
+    return strstr(info.dli_fname, "libc.so") ? "libc.so.6" : "this program";
+}
+
+int main(void) {
+    printf("rand() = %d\n", rand());
+
+    // The loader searches the program first, then its libraries in order.
+    void *first = dlsym(RTLD_DEFAULT, "rand");
+    printf("the first rand the loader finds is in: %s\n", where(first));
+
+    // RTLD_NEXT means: keep searching after the object that is asking.
+    int (*libc_rand)(void) = (int (*)(void))dlsym(RTLD_NEXT, "rand");
+    printf("the next rand after this program is in: %s\n", where((void *)libc_rand));
+    srand(1);
+    int r = libc_rand();
+    printf("libc's rand() after srand(1): %s\n", r >= 0 && r <= RAND_MAX ? "a number in range" : "odd");
+    return 0;
+}
+```
+
+```text
+rand() = 4
+the first rand the loader finds is in: this program
+the next rand after this program is in: libc.so.6
+libc's rand() after srand(1): a number in range
+```
+
+</Run>
+
+When the loader resolves a name, it searches the program first and then each library in load order, and the first definition wins. This program defines its own `rand`, so every call to `rand` from anywhere, including from inside other libraries if they called it through their PLT, gets the program's version. `RTLD_NEXT` continues the search after the current object, which finds libc's `rand`. The `LD_PRELOAD` environment variable uses the same rule: it inserts a library in front of all the others, which is how tools like memory-leak detectors replace `malloc` without recompiling anything.
+
+<Run title="7. Symbol versions" flags="-U_FORTIFY_SOURCE">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned char img[1 << 20];
+
+// Look up the version this program asked for when it imported a symbol.
+static const char *version_of(const char *name) {
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    const Elf64_Shdr *dynsym = NULL, *versym = NULL, *verneed = NULL;
+    for (int i = 0; i < h->e_shnum; i++) {
+        if (sh[i].sh_type == SHT_DYNSYM) dynsym = &sh[i];
+        if (sh[i].sh_type == SHT_GNU_versym) versym = &sh[i];
+        if (sh[i].sh_type == SHT_GNU_verneed) verneed = &sh[i];
+    }
+    if (!dynsym || !versym || !verneed) return "(no version information)";
+    const Elf64_Sym *sym = (const Elf64_Sym *)(img + dynsym->sh_offset);
+    const char *str = (const char *)img + sh[dynsym->sh_link].sh_offset;
+    const Elf64_Half *vs = (const Elf64_Half *)(img + versym->sh_offset);
+    for (size_t k = 0; k < dynsym->sh_size / sizeof *sym; k++) {
+        if (strcmp(str + sym[k].st_name, name) != 0) continue;
+        Elf64_Half want = vs[k] & 0x7fff;          // index into the version table
+        // .gnu.version_r: for each needed library, a list of versions with their indexes
+        const unsigned char *p = img + verneed->sh_offset;
+        for (;;) {
+            const Elf64_Verneed *vn = (const Elf64_Verneed *)p;
+            const unsigned char *q = p + vn->vn_aux;
+            for (int a = 0; a < vn->vn_cnt; a++) {
+                const Elf64_Vernaux *va = (const Elf64_Vernaux *)q;
+                if (va->vna_other == want) {
+                    static char out[64];
+                    snprintf(out, sizeof out, "%s from %s",
+                             str + va->vna_name, str + vn->vn_file);
+                    return out;
+                }
+                q += va->vna_next;
+            }
+            if (!vn->vn_next) break;
+            p += vn->vn_next;
+        }
+        return "(unversioned)";
+    }
+    return "(not imported)";
+}
+
+int main(int argc, char **argv) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f || fread(img, 1, sizeof img, f) < sizeof(Elf64_Ehdr)) return 1;
+    fclose(f);
+
+    size_t n = strlen(argv[0]) + 1;                   // a size the compiler can't know
+    char *copy = malloc(n);
+    if (!copy) return 1;
+    memcpy(copy, argv[0], n);                        // so this is a real call to memcpy
+    puts(argc > 0 && copy[0] ? "running" : "?");
+    free(copy);
+
+    printf("puts   asks for %s\n", version_of("puts"));
+    printf("memcpy asks for %s\n", version_of("memcpy"));
+
+    // libc keeps both versions of memcpy; the loader picks the one the program asked for.
+    void *old = dlvsym(RTLD_NEXT, "memcpy", "GLIBC_2.2.5");
+    void *cur = dlvsym(RTLD_NEXT, "memcpy", "GLIBC_2.14");
+    printf("libc has memcpy@GLIBC_2.2.5: %s\n", old ? "yes" : "no");
+    printf("libc has memcpy@GLIBC_2.14:  %s\n", cur ? "yes" : "no");
+    printf("they are different functions: %s\n", old && cur && old != cur ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+running
+puts   asks for GLIBC_2.2.5 from libc.so.6
+memcpy asks for GLIBC_2.14 from libc.so.6
+libc has memcpy@GLIBC_2.2.5: yes
+libc has memcpy@GLIBC_2.14:  yes
+they are different functions: yes
+```
+
+</Run>
+
+glibc never removes or changes a function in a way that breaks old programs. When glibc 2.14 brought in a faster `memcpy`, some old programs broke because they wrongly used it on overlapping buffers, which the old one had happened to handle. So the old behaviour was kept as `memcpy@GLIBC_2.2.5`, and the new one was added as `memcpy@GLIBC_2.14`. Each program records the version it was linked against, in `.gnu.version_r`, and the loader gives it exactly that one. It's also why a program built on a new system can fail on an older one with "version GLIBC_2.34 not found". (`-U_FORTIFY_SOURCE` stops Ubuntu's default hardening from renaming the call to `__memcpy_chk`.)
+
+## <span class="sec-tag">Build it</span>One program, linked two ways
+
+The project links the stats code from the theory section into a program that then reports on itself: how big it is, what it asks the loader for, and what ends up in memory. Program 8 is an ordinary dynamic build. Program 9 is the identical source built with `-static`.
+
+<Run title="8. Project: the stats program, dynamically linked">
+
+```c
+#define _GNU_SOURCE
+#include <elf.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* ---- the "library": the same stats code as in the theory section ---- */
+int stats_calls = 0;
+static double square(double v) { return v * v; }
+double mean(const double *x, int n) {
+    ++stats_calls;
+    double s = 0;
+    for (int i = 0; i < n; i++) s += x[i];
+    return s / n;
+}
+double stddev(const double *x, int n) {
+    double m = mean(x, n), s = 0;
+    for (int i = 0; i < n; i++) s += square(x[i] - m);
+    return sqrt(s / n);
+}
+
+/* ---- the report: what kind of binary is this? ---- */
+static unsigned char *img;
+static long img_size;
+static const Elf64_Ehdr *eh;
+static const Elf64_Shdr *sh;
+
+static int load_self(void) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    img_size = ftell(f);
+    rewind(f);
+    img = malloc(img_size);
+    int ok = img && fread(img, 1, img_size, f) == (size_t)img_size;
+    fclose(f);
+    eh = (const Elf64_Ehdr *)img;
+    sh = (const Elf64_Shdr *)(img + eh->e_shoff);
+    return ok;
+}
+
+static const char *interpreter(void) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(img + eh->e_phoff);
+    for (int i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_INTERP) return (const char *)img + ph[i].p_offset;
+    return "none";
+}
+
+static void needed(void) {
+    printf("  %-22s", "libraries it needs:");
+    int any = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_DYNAMIC) continue;
+        const Elf64_Dyn *d = (const Elf64_Dyn *)(img + sh[i].sh_offset);
+        const char *str = (const char *)img + sh[sh[i].sh_link].sh_offset;
+        for (; d->d_tag != DT_NULL; d++)
+            if (d->d_tag == DT_NEEDED) printf("%s%s", any++ ? ", " : "", str + d->d_un.d_val);
+    }
+    puts(any ? "" : "none");
+}
+
+static void functions(void) {
+    long defined = 0, imported = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(img + sh[i].sh_offset);
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *s; k++) {
+            if (ELF64_ST_TYPE(s[k].st_info) != STT_FUNC) continue;
+            if (s[k].st_shndx == SHN_UNDEF) imported++; else defined++;
+        }
+    }
+    printf("  %-22s%s\n", "functions inside:", defined > 1000 ? "more than 1000 (libc came along)"
+                                                     : "under 100 (ours and startup code)");
+    printf("  %-22s%s\n", "functions imported:", imported ? "some (puts, sqrt and friends)" : "none");
+}
+
+static void mapped_files(void) {
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    self[n > 0 ? n : 0] = '\0';
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) return;
+    const char *seen[16];
+    int count = 0;
+    char line[512];
+    while (fgets(line, sizeof line, m) && count < 16) {
+        char *path = strchr(line, '/');
+        if (!path) continue;                              // skip [heap], [stack], [vdso]
+        path[strcspn(path, "\n")] = '\0';
+        const char *name = strcmp(path, self) == 0 ? "the program" : strrchr(path, '/') + 1;
+        int dup = 0;
+        for (int i = 0; i < count; i++) dup |= strcmp(seen[i], name) == 0;
+        if (!dup) seen[count++] = strdup(name);
+    }
+    fclose(m);
+    // print in a fixed order: the program first, then libraries alphabetically
+    for (int i = 1; i < count; i++)
+        for (int j = i; j > 0 && strcmp(seen[j - 1], "the program") != 0 && strcmp(seen[j - 1], seen[j]) > 0; j--) {
+            const char *t = seen[j]; seen[j] = seen[j - 1]; seen[j - 1] = t;
+        }
+    printf("  %-22s", "files in memory:");
+    for (int i = 0; i < count; i++) printf("%s%s", i ? ", " : "", seen[i]);
+    putchar('\n');
+}
+
+int main(void) {
+    double marks[] = {62, 71, 58, 90, 84};
+    double m = mean(marks, 5), sd = stddev(marks, 5);
+    printf("mean %.1f, spread %.1f, library called %d times\n\n", m, sd, stats_calls);
+
+    if (!load_self()) { puts("can't read my own file"); return 1; }
+    puts("Link report");
+    printf("  %-22s%s\n", "file size:", img_size < 100 * 1024 ? "under 100 KiB" : "over 500 KiB");
+    printf("  %-22s%s\n", "interpreter:", interpreter());
+    needed();
+    functions();
+    mapped_files();
+    free(img);
+    return 0;
+}
+```
+
+```text
+mean 73.0, spread 12.3, library called 2 times
+
+Link report
+  file size:            under 100 KiB
+  interpreter:          /lib64/ld-linux-x86-64.so.2
+  libraries it needs:   libm.so.6, libc.so.6
+  functions inside:     under 100 (ours and startup code)
+  functions imported:   some (puts, sqrt and friends)
+  files in memory:      the program, ld-linux-x86-64.so.2, libc.so.6, libm.so.6
+```
+
+</Run>
+
+<Run title="9. Project: the same source, linked with -static" flags="-static">
+
+```c
+#define _GNU_SOURCE
+#include <elf.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* ---- the "library": the same stats code as in the theory section ---- */
+int stats_calls = 0;
+static double square(double v) { return v * v; }
+double mean(const double *x, int n) {
+    ++stats_calls;
+    double s = 0;
+    for (int i = 0; i < n; i++) s += x[i];
+    return s / n;
+}
+double stddev(const double *x, int n) {
+    double m = mean(x, n), s = 0;
+    for (int i = 0; i < n; i++) s += square(x[i] - m);
+    return sqrt(s / n);
+}
+
+/* ---- the report: what kind of binary is this? ---- */
+static unsigned char *img;
+static long img_size;
+static const Elf64_Ehdr *eh;
+static const Elf64_Shdr *sh;
+
+static int load_self(void) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    img_size = ftell(f);
+    rewind(f);
+    img = malloc(img_size);
+    int ok = img && fread(img, 1, img_size, f) == (size_t)img_size;
+    fclose(f);
+    eh = (const Elf64_Ehdr *)img;
+    sh = (const Elf64_Shdr *)(img + eh->e_shoff);
+    return ok;
+}
+
+static const char *interpreter(void) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(img + eh->e_phoff);
+    for (int i = 0; i < eh->e_phnum; i++)
+        if (ph[i].p_type == PT_INTERP) return (const char *)img + ph[i].p_offset;
+    return "none";
+}
+
+static void needed(void) {
+    printf("  %-22s", "libraries it needs:");
+    int any = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_DYNAMIC) continue;
+        const Elf64_Dyn *d = (const Elf64_Dyn *)(img + sh[i].sh_offset);
+        const char *str = (const char *)img + sh[sh[i].sh_link].sh_offset;
+        for (; d->d_tag != DT_NULL; d++)
+            if (d->d_tag == DT_NEEDED) printf("%s%s", any++ ? ", " : "", str + d->d_un.d_val);
+    }
+    puts(any ? "" : "none");
+}
+
+static void functions(void) {
+    long defined = 0, imported = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(img + sh[i].sh_offset);
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *s; k++) {
+            if (ELF64_ST_TYPE(s[k].st_info) != STT_FUNC) continue;
+            if (s[k].st_shndx == SHN_UNDEF) imported++; else defined++;
+        }
+    }
+    printf("  %-22s%s\n", "functions inside:", defined > 1000 ? "more than 1000 (libc came along)"
+                                                     : "under 100 (ours and startup code)");
+    printf("  %-22s%s\n", "functions imported:", imported ? "some (puts, sqrt and friends)" : "none");
+}
+
+static void mapped_files(void) {
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    self[n > 0 ? n : 0] = '\0';
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) return;
+    const char *seen[16];
+    int count = 0;
+    char line[512];
+    while (fgets(line, sizeof line, m) && count < 16) {
+        char *path = strchr(line, '/');
+        if (!path) continue;                              // skip [heap], [stack], [vdso]
+        path[strcspn(path, "\n")] = '\0';
+        const char *name = strcmp(path, self) == 0 ? "the program" : strrchr(path, '/') + 1;
+        int dup = 0;
+        for (int i = 0; i < count; i++) dup |= strcmp(seen[i], name) == 0;
+        if (!dup) seen[count++] = strdup(name);
+    }
+    fclose(m);
+    // print in a fixed order: the program first, then libraries alphabetically
+    for (int i = 1; i < count; i++)
+        for (int j = i; j > 0 && strcmp(seen[j - 1], "the program") != 0 && strcmp(seen[j - 1], seen[j]) > 0; j--) {
+            const char *t = seen[j]; seen[j] = seen[j - 1]; seen[j - 1] = t;
+        }
+    printf("  %-22s", "files in memory:");
+    for (int i = 0; i < count; i++) printf("%s%s", i ? ", " : "", seen[i]);
+    putchar('\n');
+}
+
+int main(void) {
+    double marks[] = {62, 71, 58, 90, 84};
+    double m = mean(marks, 5), sd = stddev(marks, 5);
+    printf("mean %.1f, spread %.1f, library called %d times\n\n", m, sd, stats_calls);
+
+    if (!load_self()) { puts("can't read my own file"); return 1; }
+    puts("Link report");
+    printf("  %-22s%s\n", "file size:", img_size < 100 * 1024 ? "under 100 KiB" : "over 500 KiB");
+    printf("  %-22s%s\n", "interpreter:", interpreter());
+    needed();
+    functions();
+    mapped_files();
+    free(img);
+    return 0;
+}
+```
+
+```text
+mean 73.0, spread 12.3, library called 2 times
+
+Link report
+  file size:            over 500 KiB
+  interpreter:          none
+  libraries it needs:   none
+  functions inside:     more than 1000 (libc came along)
+  functions imported:   none
+  files in memory:      the program
+```
+
+</Run>
+
+Things to notice:
+
+- The answers are identical. Linking changes where code lives, not what it does.
+- The static build is about fifty times bigger here, because every libc function it uses, and everything those functions use, was copied in. Its symbol table lists over a thousand functions you never wrote.
+- The static build has no interpreter, needs no libraries and maps only itself. It runs on any Linux kernel of the right architecture, which is why static linking is popular for small tools and containers.
+- The dynamic build shares one copy of libc with every other program on the machine, and gets libc's security fixes when the system is updated, without being rebuilt. A static program keeps whatever libc it was built with.
+- `libm.so.6` appears in the dynamic build because `-lm` is on the command line and `sqrt` is used. With `-Wl,--as-needed`, a library you link but don't use is left out of `NEEDED`.
+
+## Check yourself
+
+<Quiz q={[
+{q:"nm main.o shows U mean. What does the U tell you?", o:["mean is unused","main.o calls or uses mean but doesn't define it","mean is a static function","mean is in .bss"], a:1, w:"U means undefined in this file. main.o has a relocation for mean, and the linker must find its definition in another object file or a library."},
+{q:"gcc -L. -lstats main.o fails with undefined reference to mean, but gcc main.o -L. -lstats works. Why?", o:["The linker reads libraries before object files","A static library's members are only taken if they satisfy a name that's undefined at that point in the command line","-L must come last","main.o was compiled without -fPIC"], a:1, w:"When libstats.a was read nothing was undefined yet, so no member was taken. The linker doesn't go back. Libraries belong after the files that use them."},
+{q:"A program links fine but fails to start with: libstats.so: cannot open shared object file. Which tool reported it?", o:["The compiler","The linker","The dynamic loader","The kernel's ELF parser"], a:2, w:"The linker found libstats.so through -L and recorded its name. At start-up the dynamic loader searches its own list of directories, which doesn't include -L paths. RUNPATH, LD_LIBRARY_PATH or installing the library fixes it."},
+{q:"With lazy binding, what is in printf's GOT slot before printf is first called?", o:["printf's address in libc","Zero","An address back inside the PLT stub, which leads to the loader's resolver","The address of main"], a:2, w:"The slot initially points at the stub's own push instruction, so the first call reaches the resolver. The resolver writes printf's real address into the slot; later calls go straight there."},
+{q:"Why can C call a C++ function declared extern C, but not an ordinary C++ function?", o:["C++ functions use a different calling convention","Ordinary C++ functions have mangled names that encode their parameters, and the C compiler would look for the plain name","C can't call functions from other files","extern C makes the function inline"], a:1, w:"The linker matches names as strings. An ordinary C++ function area(double) is called _Z4aread in the object file; C code would ask for area and get an undefined reference. extern C keeps the plain name."},
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Predict every symbol's binding and section
+
+For each of these, write down whether the symbol is `LOCAL`, `GLOBAL` or `WEAK`, and which section it lives in: `static int hits;`, `int level = 3;`, `const int primes[4] = {2, 3, 5, 7};`, `__attribute__((weak)) int verbose = 1;`, a `static` function, a `__attribute__((weak))` function, and an ordinary function. Then write a program that reads its own symbol table and checks your answers.
+
+<details>
+<summary>Show a solution</summary>
+
+The predictions are in the comments. `used` stops GCC from deleting `static` things that nothing calls; without it, `hits` and `bump` would be optimised away and not appear in the table at all.
+
+<Run title="Symbol bindings and sections">
+
+```c
+#include <elf.h>
+#include <stdio.h>
+#include <string.h>
+
+#define KEEP __attribute__((used))
+
+KEEP static int hits;                         // prediction: LOCAL  .bss
+int level = 3;                                // prediction: GLOBAL .data
+const int primes[4] = {2, 3, 5, 7};           // prediction: GLOBAL .rodata
+__attribute__((weak)) int verbose = 1;        // prediction: WEAK   .data
+KEEP static int bump(void) { return ++hits; } // prediction: LOCAL  .text
+__attribute__((weak)) int plugin_version(void) { return 1; }  // prediction: WEAK .text
+int answer(void) { return 42; }               // prediction: GLOBAL .text
+
+int main(void) {
+    static unsigned char img[1 << 20];
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f || fread(img, 1, sizeof img, f) < sizeof(Elf64_Ehdr)) return 1;
+    fclose(f);
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    const char *secnames = (const char *)img + sh[h->e_shstrndx].sh_offset;
+
+    printf("level %d, primes[3] %d, verbose %d, plugin %d, answer %d\n\n",
+           level, primes[3], verbose, plugin_version(), answer());
+
+    const char *names[] = {"hits", "level", "primes", "verbose", "bump", "plugin_version", "answer"};
+    for (int n = 0; n < 7; n++)
+        for (int i = 0; i < h->e_shnum; i++) {
+            if (sh[i].sh_type != SHT_SYMTAB) continue;
+            const Elf64_Sym *s = (const Elf64_Sym *)(img + sh[i].sh_offset);
+            const char *str = (const char *)img + sh[sh[i].sh_link].sh_offset;
+            for (size_t k = 0; k < sh[i].sh_size / sizeof *s; k++) {
+                if (strcmp(str + s[k].st_name, names[n]) != 0) continue;
+                int b = ELF64_ST_BIND(s[k].st_info);
+                printf("%-15s %-6s %s\n", names[n],
+                       b == STB_LOCAL ? "LOCAL" : b == STB_WEAK ? "WEAK" : "GLOBAL",
+                       secnames + sh[s[k].st_shndx].sh_name);
+            }
+        }
+    return 0;
+}
+```
+
+```text
+level 3, primes[3] 7, verbose 1, plugin 1, answer 42
+
+hits            LOCAL  .bss
+level           GLOBAL .data
+primes          GLOBAL .rodata
+verbose         WEAK   .data
+bump            LOCAL  .text
+plugin_version  WEAK   .text
+answer          GLOBAL .text
+```
+
+</Run>
+
+`static` makes a symbol `LOCAL`: it's in the table for debuggers but the linker won't match it against other files. Zero-initialised data goes to `.bss`, which takes no space in the file; initialised data goes to `.data`; `const` data to `.rodata`. A weak symbol is in the same section as a strong one would be; only its binding differs.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Write a small demangler
+
+Write a C++ function that demangles the simplest Itanium-ABI names: `_Z` followed by a plain name or an `N...E` nested name (with `K` for a `const` member function), then parameters drawn from `v`, `b`, `c`, `i`, `j`, `l`, `f`, `d`, with `P` (pointer), `R` (reference) and `K` (const) in front of a type. Print `char const*` the way `abi::__cxa_demangle` does, and compare your answers with it.
+
+<details>
+<summary>Show a solution</summary>
+
+A recursive reader handles the types: `P`, `R` and `K` read one more type and add `*`, `&` or ` const` to it, which is why `PKc` comes out as `char const*`.
+
+<Run title="A demangler for simple names" lang="cpp">
+
+```cpp
+#include <cxxabi.h>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+// A small demangler for the simplest Itanium C++ names:
+// _Z, then a name (or N...E for a nested name, with K after N for a const method),
+// then the parameter types. No templates, no substitutions (S_), no operators.
+struct Demangler {
+    const char *p;
+    bool ok = true;
+
+    std::string source_name() {                       // <length><identifier>, e.g. 4area
+        if (!std::isdigit(static_cast<unsigned char>(*p))) { ok = false; return {}; }
+        int n = 0;
+        while (std::isdigit(static_cast<unsigned char>(*p))) n = n * 10 + (*p++ - '0');
+        std::string s(p, n);
+        p += n;
+        return s;
+    }
+
+    std::string type() {
+        switch (*p++) {
+        case 'v': return "void";   case 'b': return "bool";
+        case 'c': return "char";   case 'i': return "int";
+        case 'j': return "unsigned int";
+        case 'l': return "long";   case 'f': return "float";
+        case 'd': return "double";
+        case 'P': return type() + "*";
+        case 'R': return type() + "&";
+        case 'K': return type() + " const";
+        default: --p; return source_name();          // a class name like 6Circle
+        }
+    }
+
+    std::string run() {
+        if (p[0] != '_' || p[1] != 'Z') return "(not mangled)";
+        p += 2;
+        std::string name, quals;
+        if (*p == 'N') {                              // nested: N [K] name name ... E
+            ++p;
+            if (*p == 'K') { quals = " const"; ++p; }
+            while (ok && *p && *p != 'E') name += (name.empty() ? "" : "::") + source_name();
+            ++p;
+        } else {
+            name = source_name();
+        }
+        std::string params;
+        if (*p == 'v' && p[1] == '\0') ++p;           // (void) is printed as ()
+        while (ok && *p) params += (params.empty() ? "" : ", ") + type();
+        return ok ? name + "(" + params + ")" + quals : "(too hard for this demangler)";
+    }
+};
+
+int main() {
+    const char *tests[] = {
+        "_Z4aread", "_Z5printPKc", "_ZN3geo4areaEd", "_ZNK3geo6Circle4areaEv",
+        "_ZN3geo6Circle5scaleEd", "_Z4swapRiS_", "_Z3maxjj", "c_area",
+    };
+    for (const char *t : tests) {
+        std::string mine = Demangler{t}.run();
+        int status = 0;
+        char *real = abi::__cxa_demangle(t, nullptr, nullptr, &status);
+        std::string verdict = status != 0 ? (mine == "(not mangled)" ? "agrees" : "differs")
+                            : mine == real ? "agrees" : std::string("real: ") + real;
+        std::printf("%-24s %-32s %s\n", t, mine.c_str(), verdict.c_str());
+        std::free(real);
+    }
+}
+```
+
+```text
+_Z4aread                 area(double)                     agrees
+_Z5printPKc              print(char const*)               agrees
+_ZN3geo4areaEd           geo::area(double)                agrees
+_ZNK3geo6Circle4areaEv   geo::Circle::area() const        agrees
+_ZN3geo6Circle5scaleEd   geo::Circle::scale(double)       agrees
+_Z4swapRiS_              (too hard for this demangler)    real: swap(int&, int&)
+_Z3maxjj                 max(unsigned int, unsigned int)  agrees
+c_area                   (not mangled)                    agrees
+```
+
+</Run>
+
+`_Z4swapRiS_` beats it. `S_` is a **substitution**: "the same as the first type component you already saw", here `int&`, which keeps long template names from repeating. A real demangler also has to handle templates (`I...E`), operators, constructors (`C1`, `C2`) and a few dozen other codes. Reading the simple cases by eye, though, is a skill you'll use whenever a linker error shows a mangled name.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find puts the way the loader does
+
+`dlsym` finds a name in a library by looking it up in the library's `.gnu.hash` table. Do the lookup yourself: use `dl_iterate_phdr` to find libc in memory, read its dynamic section to find `DT_GNU_HASH`, `DT_SYMTAB` and `DT_STRTAB`, hash the name, and walk the bucket's chain. Check your answer for `puts`, `qsort` and `getenv` against `dlsym`.
+
+<details>
+<summary>Show a solution</summary>
+
+The table holds a Bloom filter (skipped here; it only speeds up "not found"), an array of buckets, and a chain of hash values, one per symbol, with symbols sorted so each bucket's symbols are next to each other. The low bit of a chain value marks the last symbol in the bucket.
+
+<Run title="GNU hash lookup by hand" flags="-ldl">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// The GNU hash function used by .gnu.hash tables.
+static uint32_t gnu_hash(const char *s) {
+    uint32_t h = 5381;
+    for (; *s; s++) h = h * 33 + (unsigned char)*s;
+    return h;
+}
+
+struct found { const char *want; void *addr; int probes; };
+
+// Called once per loaded object. We only look inside libc.
+static int search(struct dl_phdr_info *info, size_t size, void *arg) {
+    (void)size;
+    struct found *f = arg;
+    if (!strstr(info->dlpi_name, "libc.so")) return 0;
+
+    const Elf64_Dyn *dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            dyn = (const Elf64_Dyn *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 0;
+
+    const uint32_t *gh = NULL;
+    const Elf64_Sym *symtab = NULL;
+    const char *strtab = NULL;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        uintptr_t v = dyn->d_un.d_ptr;
+        if (v < info->dlpi_addr) v += info->dlpi_addr;   // the loader usually relocated these already
+        if (dyn->d_tag == DT_GNU_HASH) gh = (const uint32_t *)v;
+        if (dyn->d_tag == DT_SYMTAB) symtab = (const Elf64_Sym *)v;
+        if (dyn->d_tag == DT_STRTAB) strtab = (const char *)v;
+    }
+    if (!gh || !symtab || !strtab) return 0;
+
+    // Layout: nbuckets, symoffset, bloom_size, bloom_shift, bloom[], buckets[], chain[]
+    uint32_t nbuckets = gh[0], symoffset = gh[1], bloom_size = gh[2];
+    const uint64_t *bloom = (const uint64_t *)(gh + 4);
+    const uint32_t *buckets = (const uint32_t *)(bloom + bloom_size);
+    const uint32_t *chain = buckets + nbuckets;
+
+    uint32_t h = gnu_hash(f->want);
+    for (uint32_t i = buckets[h % nbuckets]; i != 0; i++) {
+        f->probes++;
+        uint32_t ch = chain[i - symoffset];
+        if ((ch | 1) == (h | 1) && strcmp(strtab + symtab[i].st_name, f->want) == 0) {
+            f->addr = (void *)(info->dlpi_addr + symtab[i].st_value);
+            return 1;                                    // stop iterating
+        }
+        if (ch & 1) break;                               // low bit set: end of this chain
+    }
+    return 1;
+}
+
+int main(void) {
+    const char *names[] = {"puts", "qsort", "getenv"};
+    for (int i = 0; i < 3; i++) {
+        struct found f = {names[i], NULL, 0};
+        dl_iterate_phdr(search, &f);
+        void *real = dlsym(RTLD_NEXT, names[i]);
+        printf("%-7s symbols compared: %s; same address as dlsym: %s\n", names[i],
+               f.probes < 10 ? "fewer than 10" : "10 or more",
+               f.addr && f.addr == real ? "yes" : "no");
+    }
+    return 0;
+}
+```
+
+```text
+puts    symbols compared: fewer than 10; same address as dlsym: yes
+qsort   symbols compared: fewer than 10; same address as dlsym: yes
+getenv  symbols compared: fewer than 10; same address as dlsym: yes
+```
+
+</Run>
+
+Out of the thousands of symbols in libc, each lookup compares only a handful: the hash picks the bucket, and the stored hash values let the loop skip most string comparisons. A program with a few hundred imports is linked in well under a millisecond because of this table. The check `v < info->dlpi_addr` is there because glibc has already relocated these dynamic-section entries to absolute addresses on x86-64, but on some other systems they're still offsets from the library's base.
+
+</details>
+
+</div>
