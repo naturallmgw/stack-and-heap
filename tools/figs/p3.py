@@ -1,0 +1,35 @@
+from svg import Fig
+f = Fig(880, 450)
+f.text(20, 26, 'Who deletes the object? Each smart pointer answers that question differently', size=14, weight=700, mono=False)
+# unique_ptr
+f.text(20, 62, 'unique_ptr: exactly one owner', size=13, weight=700, mono=False)
+f.box(20, 76, 150, 34, 'unique_ptr a', 'c', size=12.5)
+f.box(250, 76, 150, 34, 'Widget (heap)', 'k', size=12.5)
+f.arrow(170, 93, 248, 93, stroke='c')
+f.box(20, 124, 150, 34, 'unique_ptr b', 'c', size=12.5)
+f.text(180, 146, 'b = std::move(a): ownership moves, a becomes null', size=12, fill='mute', mono=False)
+f.text(20, 184, 'can\'t be copied, only moved; same size as a raw pointer; deletes in its destructor', size=12, fill='mute', mono=False)
+# shared_ptr
+f.text(460, 62, 'shared_ptr: shared ownership, counted', size=13, weight=700, mono=False)
+f.box(460, 76, 120, 34, 'shared_ptr p', 'p', size=12.5)
+f.box(460, 124, 120, 34, 'shared_ptr q', 'p', size=12.5)
+f.box(460, 172, 120, 34, 'weak_ptr w', 'mute', size=12.5)
+f.rect(650, 76, 210, 82, fill='p', stroke='p', op=.08, r=8)
+f.text(664, 98, 'control block', size=12.5, weight=700, mono=False)
+f.text(664, 120, 'use count  = 2', size=12.5)
+f.text(664, 142, 'weak count = 1', size=12.5)
+f.box(650, 180, 210, 34, 'Widget (heap)', 'k', size=12.5)
+f.arrow(580, 93, 648, 108, stroke='p'); f.arrow(580, 141, 648, 124, stroke='p'); f.arrow(580, 189, 648, 146, stroke='mute')
+f.line(755, 158, 755, 178, stroke='mute')
+f.text(460, 236, 'the Widget is deleted when use count reaches 0;', size=12, fill='mute', mono=False)
+f.text(460, 254, 'weak_ptr watches without keeping it alive', size=12, fill='mute', mono=False)
+f.line(20, 280, 860, 280)
+f.text(20, 308, 'RAII: a resource is acquired in a constructor and released in a destructor', size=13, weight=700, mono=False)
+steps = [('open file', 'constructor', 'ok'), ('use it', 'member functions', 'c'), ('return, break or throw', 'leaving the scope', 'p'), ('fclose runs', 'destructor', 'ok')]
+for i, (a, b, col) in enumerate(steps):
+    x = 20 + i * 212
+    f.box(x, 324, 190, 44, a, col, size=12.5, sub=b)
+    if i < 3: f.arrow(x + 190, 346, x + 210, 346)
+f.text(20, 400, 'Because the destructor runs on every way out of the scope, cleanup can\'t be forgotten. The same idea', size=12.5, mono=False)
+f.text(20, 420, 'manages memory, files, locks, sockets and timers, and smart pointers are RAII for heap objects.', size=12.5, mono=False)
+f.save('p3-owners')

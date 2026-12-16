@@ -1,0 +1,784 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "RAII and smart pointers"
+track: p
+num: 3
+module: p3
+meta: C++ · Intermediate · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "In C every malloc needs a free and every fopen needs an fclose, on every path out of the function, and forgetting one is the most common bug in C. C++ fixes this with one idea: tie each resource to an object, and let the object's destructor release it. This lesson covers RAII, the rules of zero, three and five, and the smart pointers unique_ptr, shared_ptr and weak_ptr, and ends with a safe wrapper for a C FILE handle."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Every resource has exactly one owner
+
+<Fig name="p3-owners" wide caption="A unique_ptr is the only owner of its object and deletes it in its destructor; ownership can move to another unique_ptr but never be copied. shared_ptrs share one object through a control block that counts them, and the object dies when the count reaches zero. A weak_ptr watches the object without keeping it alive. Underneath all three is RAII: acquire in a constructor, release in a destructor." />
+
+Three ideas carry this lesson:
+
+1. **RAII: Resource Acquisition Is Initialisation.** Wrap every resource (memory, a file, a lock, a socket) in an object whose constructor acquires it and whose destructor releases it. C++ guarantees the destructor runs when the object goes out of scope, whether by reaching the end, `return`, `break` or an exception, so cleanup happens on every path without you writing it on every path.
+2. **Decide who owns each resource.** Ownership is the right to release. Most objects have exactly one owner, which `std::unique_ptr` expresses for heap memory. A few are genuinely shared, which is what `std::shared_ptr` is for. Everything else just *uses* the object through a plain reference or pointer and never deletes it.
+3. **Prefer the rule of zero.** If a class's members already manage themselves (`std::string`, `std::vector`, `std::unique_ptr`), the class needs no destructor, copy or move functions at all: the compiler's versions do the right thing. Only a class that manages a raw resource directly needs to write them, and then it needs all of them, which is the rule of three or five.
+
+## <span class="sec-tag">The theory</span>Ownership, copying and cleanup
+
+### Why "free on every path" fails
+
+A C function that allocates two buffers and opens a file has to free and close them on every early `return` and every error path, in the right order. Each new early return is a chance to forget one. In C++ it's worse, because an exception can leave a function at almost any line. RAII turns this around: the cleanup is written once, in a destructor, and the compiler inserts the call on every path out of the scope.
+
+### The rule of three
+
+If a class has a pointer to memory it owns, the compiler's default copy does the wrong thing: it copies the pointer, not what it points to. Two objects then own the same buffer, and both destructors free it, which is a double free. So a class that needs a **destructor** to release a resource almost always needs a **copy constructor** (make a new object as a deep copy) and a **copy assignment operator** (replace this object's contents with a deep copy) too. That's the rule of three. If copying makes no sense for the resource (a file handle, a lock), delete the copy functions with `= delete` and the compiler rejects copies.
+
+### The rule of five
+
+C++11 added **moving**: when the source of a copy is a temporary or is about to die, its resource can be stolen instead of duplicated, which for a buffer means copying one pointer instead of a megabyte. A **move constructor** and **move assignment operator** take an rvalue reference `T&&`, take the source's pointer and leave the source empty but valid. Three plus these two is the rule of five. `std::move(x)` doesn't move anything itself: it marks `x` as something that may be moved from. C++ 9 covers move semantics in depth.
+
+### The rule of zero
+
+Writing five special functions correctly is fiddly. The better design is to avoid it: give the class members that each manage one resource, and the compiler-generated destructor, copy and move do the right thing member by member. A class holding a `std::vector` and a `std::string` copies, moves and cleans up correctly with no code at all. That's the rule of zero, and most classes should follow it.
+
+### unique_ptr
+
+`std::unique_ptr<T>` owns one heap object and deletes it in its destructor. It can't be copied, because two owners would delete twice, but it can be moved, which transfers ownership and leaves the source null. Create one with `std::make_unique<T>(args...)`, which allocates and constructs in one step with no naked `new`. A `unique_ptr` is the size of a raw pointer and costs nothing over writing `delete` correctly by hand. It can take a custom *deleter*, a function called instead of `delete`, which makes it a ready-made RAII wrapper for C resources like `FILE*`.
+
+### shared_ptr and weak_ptr
+
+`std::shared_ptr<T>` is for an object with several owners, where no one owner clearly lives longest. Copies share a *control block* holding a use count; the object is deleted when the last `shared_ptr` to it is destroyed. Create one with `std::make_shared`, which puts the object and its control block in one allocation. The cost is real: the pointer is two words, and every copy changes the count with an atomic operation.
+
+Two objects that hold `shared_ptr`s to each other keep each other's count above zero forever, so neither is deleted: a **cycle** leaks. `std::weak_ptr` breaks it. A `weak_ptr` refers to a shared object without owning it, and `lock()` gives you a `shared_ptr` if the object still exists or an empty one if it's gone. The usual pattern is owning pointers going one way (parent to child) and weak pointers going back.
+
+### Raw pointers and references still have a job
+
+Smart pointers express ownership. A function that only uses an object should take `T&`, `const T&` or a raw `T*` (when null is allowed), not a smart pointer: it doesn't care how the object is owned and shouldn't affect its lifetime. A raw pointer in modern C++ means "I'm looking at this, someone else owns it".
+
+<Callout kind="core">
+Underneath, a <code>unique_ptr&lt;T&gt;</code> with the default deleter is a struct holding one pointer, and its destructor is <code>if (p) delete p;</code>. With optimisation on, the compiler generates the same machine code as hand-written <code>new</code> and <code>delete</code>. A stateless custom deleter adds no size either, because of the empty base optimisation. A <code>shared_ptr</code> is two pointers: one to the object and one to the control block, which holds the use count, the weak count and the deleter. Copying increments the use count with an atomic instruction such as <code>lock xadd</code> on x86, so shared pointers are safe to copy across threads (the object itself isn't automatically safe). <code>make_shared</code> allocates the object and the control block together in one <code>malloc</code>, so the memory of a <code>make_shared</code> object is only returned when the weak count also reaches zero. The destructor calls the compiler inserts at the end of a scope, and the cleanup tables it emits for exceptions, are covered in Core 9.
+</Callout>
+
+## <span class="sec-tag">The code</span>RAII in practice
+
+<Run title="1. The problem: cleanup on every path" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+
+static int live = 0;                       // how many buffers are allocated right now
+
+char *get_buffer() { ++live; return static_cast<char *>(std::malloc(64)); }
+void put_buffer(char *p) { --live; std::free(p); }
+
+// C style: three exits, and one of them forgets a free.
+int parse_c(int input) {
+    char *a = get_buffer();
+    if (input < 0) { put_buffer(a); return -1; }
+    char *b = get_buffer();
+    if (input == 0) { put_buffer(a); return 0; }     // bug: b is never freed
+    put_buffer(b); put_buffer(a);
+    return 1;
+}
+
+// C++ style: the deleter runs on every way out of the function.
+struct BufferFree { void operator()(char *p) const { put_buffer(p); } };
+using Buffer = std::unique_ptr<char, BufferFree>;
+
+int parse_raii(int input) {
+    Buffer a(get_buffer());
+    if (input < 0) return -1;
+    Buffer b(get_buffer());
+    if (input == 0) return 0;               // a and b are both released here
+    return 1;
+}
+
+int main() {
+    for (int x : {-1, 0, 1}) parse_c(x);
+    std::printf("after the C version:   %d buffers still allocated\n", live);
+    live = 0;
+    for (int x : {-1, 0, 1}) parse_raii(x);
+    std::printf("after the RAII version: %d buffers still allocated\n", live);
+}
+```
+
+```text
+after the C version:   1 buffers still allocated
+after the RAII version: 0 buffers still allocated
+```
+
+</Run>
+
+The C version is what real code looks like after a second early return gets added in a hurry: it leaks on one path, and nothing warns you. The RAII version has no cleanup code inside the function at all. `Buffer` is a `unique_ptr` whose deleter calls `put_buffer`, and the compiler calls it for `b` and then `a` on whichever `return` runs. Adding a fourth exit can't introduce a leak.
+
+<Run title="2. A scope guard: cleanup even when an exception is thrown" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <stdexcept>
+
+class Timer {                                   // prints how long a scope took, however it ends
+public:
+    explicit Timer(const char *name) : name_(name) { std::printf("  [%s starts]\n", name_); }
+    ~Timer() { std::printf("  [%s ends]\n", name_); }
+    Timer(const Timer &) = delete;              // copying a timer makes no sense
+    Timer &operator=(const Timer &) = delete;
+private:
+    const char *name_;
+};
+
+int risky(int x) {
+    Timer t("risky");
+    if (x > 2) throw std::runtime_error("x is too big");
+    std::printf("  working on %d\n", x);
+    return x * 10;
+}
+
+int main() {
+    for (int x : {1, 5}) {
+        try {
+            std::printf("call risky(%d)\n", x);
+            int r = risky(x);
+            std::printf("returned %d\n", r);
+        } catch (const std::exception &e) {
+            std::printf("caught: %s\n", e.what());
+        }
+    }
+}
+```
+
+```text
+call risky(1)
+  [risky starts]
+  working on 1
+  [risky ends]
+returned 10
+call risky(5)
+  [risky starts]
+  [risky ends]
+caught: x is too big
+```
+
+</Run>
+
+When `risky(5)` throws, the function never reaches its end, yet "risky ends" is still printed before the exception is caught. While an exception travels up the stack, every object in every scope it leaves is destroyed; this is called *stack unwinding*. A `Timer` here could just as well be a lock being released or a transaction being rolled back. The `= delete` lines make a copied `Timer` a compile error, because two guards for one scope would end it twice.
+
+<Run title="3. The rule of three: a class that owns a buffer" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstring>
+#include <utility>
+
+class Text {
+public:
+    explicit Text(const char *s) : n_(std::strlen(s)), p_(new char[n_ + 1]) {
+        std::memcpy(p_, s, n_ + 1);
+    }
+    ~Text() { delete[] p_; }                                    // 1. destructor
+    Text(const Text &o) : n_(o.n_), p_(new char[n_ + 1]) {      // 2. copy constructor: deep copy
+        std::memcpy(p_, o.p_, n_ + 1);
+        std::printf("  (copied \"%s\")\n", p_);
+    }
+    Text &operator=(Text o) {                                   // 3. copy assignment (copy and swap)
+        std::swap(n_, o.n_);
+        std::swap(p_, o.p_);
+        return *this;                                           // o, holding our old buffer, is destroyed here
+    }
+    void set(std::size_t i, char c) { if (i < n_) p_[i] = c; }
+    const char *c_str() const { return p_; }
+    const void *buffer() const { return p_; }
+private:
+    std::size_t n_;
+    char *p_;
+};
+
+int main() {
+    Text a("hello");
+    Text b = a;                     // copy constructor
+    b.set(0, 'j');
+    std::printf("a = %s, b = %s, separate buffers: %s\n", a.c_str(), b.c_str(),
+                a.buffer() != b.buffer() ? "yes" : "no");
+    Text c("other");
+    c = a;                          // copy assignment
+    c.set(4, '!');
+    std::printf("a = %s, c = %s\n", a.c_str(), c.c_str());
+    a = a;                          // self-assignment is safe with copy and swap
+    std::printf("after a = a: %s\n", a.c_str());
+}
+```
+
+```text
+  (copied "hello")
+a = hello, b = jello, separate buffers: yes
+  (copied "hello")
+a = hello, c = hell!
+  (copied "hello")
+after a = a: hello
+```
+
+</Run>
+
+Without the copy constructor, `Text b = a` would copy the pointer `p_`, `b.set` would change `a` too, and at the end of `main` both destructors would `delete[]` the same buffer. The copy assignment uses the *copy and swap* idiom: the parameter is taken by value, which makes the copy, then the object swaps its contents with it, and the parameter's destructor frees the old buffer. It handles self-assignment and gives a strong guarantee, since if the copy fails nothing has changed yet.
+
+<Run title="4. The rule of five: adding moves" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <utility>
+#include <vector>
+
+class Block {                       // owns n ints on the heap
+public:
+    explicit Block(std::size_t n) : n_(n), p_(new int[n]()) {}
+    ~Block() { delete[] p_; }
+    Block(const Block &o) : n_(o.n_), p_(new int[o.n_]) {
+        for (std::size_t i = 0; i < n_; ++i) p_[i] = o.p_[i];
+        ++copies;
+    }
+    Block(Block &&o) noexcept : n_(o.n_), p_(o.p_) {    // steal the buffer
+        o.n_ = 0; o.p_ = nullptr;                         // leave the source empty but valid
+        ++moves;
+    }
+    Block &operator=(Block o) noexcept {                  // handles both copy and move assignment
+        std::swap(n_, o.n_); std::swap(p_, o.p_);
+        return *this;
+    }
+    std::size_t size() const { return n_; }
+    static inline int copies = 0, moves = 0;
+private:
+    std::size_t n_;
+    int *p_;
+};
+
+Block make(std::size_t n) { Block b(n); return b; }
+
+int main() {
+    Block a(1'000'000);
+    Block b = a;                        // a is still needed: copy
+    Block c = std::move(a);             // a won't be used again: move
+    std::printf("after copy and move: a %zu, b %zu, c %zu ints\n", a.size(), b.size(), c.size());
+    std::printf("copies %d, moves %d\n", Block::copies, Block::moves);
+
+    Block::copies = Block::moves = 0;
+    std::vector<Block> v;
+    for (int i = 0; i < 5; ++i) v.push_back(make(1000));
+    std::printf("5 blocks into a vector: copies %d, moves %d\n", Block::copies, Block::moves);
+}
+```
+
+```text
+after copy and move: a 0, b 1000000, c 1000000 ints
+copies 1, moves 1
+5 blocks into a vector: copies 0, moves 12
+```
+
+</Run>
+
+After `std::move(a)`, `a` is empty, and the million ints were never copied: the move constructor copied one pointer and one size. The vector part shows why moves matter. Each `make(1000)` returns a temporary, which is moved into the vector, and when the vector grows it moves its existing blocks to the new storage instead of copying them. It only does that because the move constructor is `noexcept`; without it the vector would copy, to stay safe if a move threw halfway.
+
+<Run title="5. The rule of zero: let members manage themselves" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct Photo { std::string file; int width, height; };
+
+class Album {                       // no destructor, no copy or move functions: none needed
+public:
+    explicit Album(std::string title) : title_(std::move(title)) {}
+    void add(std::string file, int w, int h) { photos_.push_back({std::move(file), w, h}); }
+    void rename(const std::string &t) { title_ = t; }
+    void print() const {
+        std::printf("%s: %zu photos\n", title_.c_str(), photos_.size());
+        for (const auto &p : photos_) std::printf("  %s %dx%d\n", p.file.c_str(), p.width, p.height);
+    }
+private:
+    std::string title_;
+    std::vector<Photo> photos_;
+};
+
+class Editor {                      // owns one thing on the heap: unique_ptr does the work
+public:
+    Editor() : album_(std::make_unique<Album>("draft")) {}
+    Album &album() { return *album_; }
+private:
+    std::unique_ptr<Album> album_;  // Editor can be moved, not copied, and frees the album itself
+};
+
+int main() {
+    Album trip("Sylhet trip");
+    trip.add("tea-garden.jpg", 4000, 3000);
+    trip.add("ratargul.jpg", 3000, 2000);
+    Album copy = trip;              // compiler-written copy: copies the string and the vector
+    copy.rename("Sylhet trip (edited)");
+    copy.add("lalakhal.jpg", 1920, 1080);
+    trip.print();
+    copy.print();
+
+    Editor e;
+    e.album().add("cover.png", 800, 800);
+    Editor e2 = std::move(e);       // fine: moves the unique_ptr
+    e2.album().print();
+    // Editor e3 = e2;  would not compile: unique_ptr can't be copied
+}
+```
+
+```text
+Sylhet trip: 2 photos
+  tea-garden.jpg 4000x3000
+  ratargul.jpg 3000x2000
+Sylhet trip (edited): 3 photos
+  tea-garden.jpg 4000x3000
+  ratargul.jpg 3000x2000
+  lalakhal.jpg 1920x1080
+draft: 1 photos
+  cover.png 800x800
+```
+
+</Run>
+
+`Album` has no special member functions and still copies correctly, because the compiler's copy copies `title_` and `photos_`, and each of those knows how to copy itself. `Editor` holds a `unique_ptr`, so the compiler makes it movable but not copyable, which is exactly right for something with one owner. That is the rule of zero: put resource management in small dedicated types, and every class built from them gets correct cleanup, copying and moving for free.
+
+<Run title="6. unique_ptr: one owner, passed around by moving" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct Task {
+    std::string name;
+    explicit Task(std::string n) : name(std::move(n)) { std::printf("  + %s\n", name.c_str()); }
+    ~Task() { std::printf("  - %s\n", name.c_str()); }
+};
+
+std::unique_ptr<Task> make_task(const std::string &n) {     // a factory hands over ownership
+    return std::make_unique<Task>(n);
+}
+
+void show(const Task &t) { std::printf("  looking at %s\n", t.name.c_str()); }   // uses, doesn't own
+
+int main() {
+    std::printf("create:\n");
+    auto a = make_task("backup");
+    std::printf("sizeof(unique_ptr<Task>) = %zu, sizeof(Task*) = %zu\n", sizeof(a), sizeof(Task *));
+    show(*a);
+
+    std::printf("move into a queue:\n");
+    std::vector<std::unique_ptr<Task>> queue;
+    queue.push_back(std::move(a));                  // a is now empty
+    queue.push_back(make_task("email"));
+    queue.push_back(make_task("report"));
+    std::printf("a is %s\n", a ? "still set" : "empty");
+
+    std::printf("finish the first task:\n");
+    queue.erase(queue.begin());                     // destroying the unique_ptr deletes the Task
+    std::printf("replace the last task:\n");
+    queue.back() = make_task("report v2");          // the old report is deleted
+    std::printf("end of main:\n");
+}
+```
+
+```text
+create:
+  + backup
+sizeof(unique_ptr<Task>) = 8, sizeof(Task*) = 8
+  looking at backup
+move into a queue:
+  + email
+  + report
+a is empty
+finish the first task:
+  - backup
+replace the last task:
+  + report v2
+  - report
+end of main:
+  - email
+  - report v2
+```
+
+</Run>
+
+There isn't one `delete` in this program, yet every `+` has its `-`, each at the moment the owning `unique_ptr` goes away or is overwritten. Moving into the vector is visible in the code, `std::move(a)`, so ownership changes hands on purpose. `show` takes a `const Task&`: it needs a task to look at, not a say in when it dies. The size line shows the abstraction is free, one pointer either way.
+
+<Run title="7. shared_ptr, weak_ptr and breaking a cycle" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <memory>
+#include <string>
+
+struct Person {
+    std::string name;
+    std::shared_ptr<Person> partner;          // owning link
+    std::weak_ptr<Person> friend_;            // non-owning link
+    explicit Person(std::string n) : name(std::move(n)) {}
+    ~Person() { std::printf("  %s destroyed\n", name.c_str()); }
+};
+
+int main() {
+    std::printf("sharing:\n");
+    auto a = std::make_shared<Person>("Arif");
+    {
+        auto b = a;                            // two owners of one Person
+        std::printf("  use count %ld\n", a.use_count());
+    }
+    std::printf("  use count %ld after b is gone\n", a.use_count());
+
+    std::printf("a cycle of shared_ptrs:\n");
+    {
+        auto x = std::make_shared<Person>("Rina");
+        auto y = std::make_shared<Person>("Sami");
+        x->partner = y;
+        y->partner = x;                        // each keeps the other alive
+    }
+    std::printf("  (nobody was destroyed: Rina and Sami leaked)\n");
+
+    std::printf("the same with weak_ptr:\n");
+    {
+        auto x = std::make_shared<Person>("Tuli");
+        auto y = std::make_shared<Person>("Omar");
+        x->friend_ = y;
+        y->friend_ = x;                        // weak links don't count
+        if (auto f = x->friend_.lock()) std::printf("  Tuli's friend is %s\n", f->name.c_str());
+    }
+    std::printf("a weak_ptr to something that died:\n");
+    std::weak_ptr<Person> w;
+    {
+        auto t = std::make_shared<Person>("Temp");
+        w = t;
+    }
+    std::printf("  expired: %s\n", w.expired() ? "yes" : "no");
+    std::printf("end of main:\n");
+}
+```
+
+```text
+sharing:
+  use count 2
+  use count 1 after b is gone
+a cycle of shared_ptrs:
+  (nobody was destroyed: Rina and Sami leaked)
+the same with weak_ptr:
+  Tuli's friend is Omar
+  Omar destroyed
+  Tuli destroyed
+a weak_ptr to something that died:
+  Temp destroyed
+  expired: yes
+end of main:
+  Arif destroyed
+```
+
+</Run>
+
+The use count goes to 2 while `b` exists and back to 1 after. Rina and Sami are never destroyed, not even at the end of `main`: each holds the only remaining owner of the other, so their counts never reach zero. That is a real leak, and a leak detector would report it. Tuli and Omar point to each other through `weak_ptr`s, which don't count, so both die at their closing brace. `lock()` turns a `weak_ptr` into a temporary owner only if the object still exists, which is how you safely use something you don't own and that might be gone.
+
+## <span class="sec-tag">Build it</span>An RAII wrapper for a C file handle
+
+The project wraps the C library's `FILE*` in a class, so a file can never be left open. `File::open` is a factory that returns an empty `std::optional` when `fopen` fails. The class is move-only: copying a handle would lead to two `fclose` calls, but moving it to a new owner is fine. It reads and writes lines, and the test at the end counts open files to prove that every exit path closes the file, including an early return and an exception.
+
+<Run title="8. Project: an RAII file handle" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+class File {
+public:
+    static std::optional<File> open(const char *path, const char *mode) {
+        std::FILE *f = std::fopen(path, mode);
+        if (!f) return std::nullopt;
+        return File(f);
+    }
+    ~File() { close(); }
+    File(const File &) = delete;                         // no copies: one handle, one owner
+    File &operator=(const File &) = delete;
+    File(File &&o) noexcept : f_(std::exchange(o.f_, nullptr)) {}
+    File &operator=(File &&o) noexcept {
+        if (this != &o) { close(); f_ = std::exchange(o.f_, nullptr); }
+        return *this;
+    }
+
+    bool write_line(const std::string &s) { return std::fprintf(f_, "%s\n", s.c_str()) >= 0; }
+    std::optional<std::string> read_line() {
+        std::string s;
+        int c;
+        while ((c = std::fgetc(f_)) != EOF && c != '\n') s += static_cast<char>(c);
+        if (c == EOF && s.empty()) return std::nullopt;
+        return s;
+    }
+    static int open_count() { return open_; }
+
+private:
+    explicit File(std::FILE *f) : f_(f) { ++open_; }
+    void close() {
+        if (f_) { std::fclose(f_); f_ = nullptr; --open_; }
+    }
+    std::FILE *f_;
+    static inline int open_ = 0;
+};
+
+int count_lines(const char *path, int stop_at) {          // an early return
+    auto f = File::open(path, "r");
+    if (!f) return -1;
+    int n = 0;
+    while (f->read_line()) if (++n == stop_at) return n;   // file closed here
+    return n;                                              // and here
+}
+
+void check_header(const char *path) {                     // an exception
+    auto f = File::open(path, "r");
+    auto first = f->read_line();
+    if (!first || *first != "# todo")
+        throw std::runtime_error("bad header in " + std::string(path));   // and here
+}
+
+int main() {
+    {
+        auto f = File::open("todo.txt", "w");
+        for (const char *t : {"# todo", "buy rice", "pay electricity bill", "call Nani", "fix the bike"})
+            f->write_line(t);
+        std::printf("written; files open now: %d\n", File::open_count());
+    }
+    std::printf("after the block:  files open: %d\n", File::open_count());
+
+    std::vector<std::string> lines;
+    if (auto f = File::open("todo.txt", "r")) {
+        File g = std::move(*f);                            // ownership moves to g
+        while (auto line = g.read_line()) lines.push_back(*line);
+    }
+    std::printf("read back %zu lines, the last is \"%s\"\n", lines.size(), lines.back().c_str());
+
+    std::printf("count_lines stopping at 2: %d, files open: %d\n", count_lines("todo.txt", 2), File::open_count());
+    std::printf("missing file: %s\n", File::open("nope/none.txt", "r") ? "opened" : "refused");
+
+    { auto f = File::open("other.txt", "w"); f->write_line("hello"); }
+    try {
+        check_header("other.txt");
+    } catch (const std::exception &e) {
+        std::printf("caught: %s, files open: %d\n", e.what(), File::open_count());
+    }
+    std::remove("todo.txt");
+    std::remove("other.txt");
+}
+```
+
+```text
+written; files open now: 1
+after the block:  files open: 0
+read back 5 lines, the last is "fix the bike"
+count_lines stopping at 2: 2, files open: 0
+missing file: refused
+caught: bad header in other.txt, files open: 0
+```
+
+</Run>
+
+The open count goes back to zero after every block, after the early `return` in `count_lines`, and after the exception from `check_header`, without a single `fclose` in any of those functions. The move constructor uses `std::exchange`, which sets the source's pointer to null and returns the old value in one step, so the moved-from `File` closes nothing when it dies. The move assignment closes this object's own file before taking the other one. The standard library could do most of this too: `std::unique_ptr<std::FILE, int(*)(std::FILE*)>(std::fopen(...), std::fclose)` is a one-line RAII file, which Exercise 2 uses.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What does RAII guarantee?", o:["Objects are always on the heap","A resource acquired in a constructor is released by the destructor on every way out of the scope, including exceptions","Memory is garbage collected","Destructors run in a background thread"], a:1, w:"The compiler inserts the destructor call at the end of the scope and on the unwinding path for exceptions."},
+{q:"A class holds char* p and frees it in its destructor, but has no copy constructor. What happens when an object is copied?", o:["The buffer is copied","The pointer is copied, so two objects free the same buffer: a double free","It doesn't compile","The copy is empty"], a:1, w:"That's why a class that needs a destructor usually needs copy (and move) functions too: the rule of three or five."},
+{q:"Which is the best default for a class's own resources?", o:["Raw new and delete with the rule of five","The rule of zero: members like vector, string and unique_ptr that manage themselves","shared_ptr for every member","Global variables"], a:1, w:"Then the compiler-generated special functions are correct with no code from you."},
+{q:"Why can't a unique_ptr be copied?", o:["It's too large","Two unique_ptrs owning one object would both delete it; ownership can only be moved","Copying would be too slow","It can, with std::copy"], a:1, w:"std::move transfers ownership and leaves the source null."},
+{q:"Two objects hold shared_ptrs to each other and nothing else refers to them. What happens?", o:["They are destroyed at once","They are destroyed at the end of main","Neither is ever destroyed, because each keeps the other's count above zero","The program crashes"], a:2, w:"Make one of the links a weak_ptr to break the cycle."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A scope guard that can be cancelled
+
+Write a class `ScopeGuard` that stores a `std::function<void()>` and calls it in its destructor, unless `dismiss()` was called. Use it to roll back a change to a list of bank transfers when a later step fails, and to keep the change when every step succeeds.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a scope guard for rolling back" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <vector>
+
+class ScopeGuard {
+public:
+    explicit ScopeGuard(std::function<void()> f) : f_(std::move(f)) {}
+    ~ScopeGuard() { if (active_) f_(); }
+    void dismiss() { active_ = false; }
+    ScopeGuard(const ScopeGuard &) = delete;
+    ScopeGuard &operator=(const ScopeGuard &) = delete;
+private:
+    std::function<void()> f_;
+    bool active_ = true;
+};
+
+std::vector<std::string> ledger;
+
+bool record(const std::string &entry, bool second_step_works) {
+    ledger.push_back(entry);
+    ScopeGuard undo([] { ledger.pop_back(); std::printf("  rolled back\n"); });
+    if (!second_step_works) return false;      // guard fires: the entry is removed
+    undo.dismiss();                            // success: keep the entry
+    return true;
+}
+
+int main() {
+    record("Tk 500 to Rahim", true);
+    record("Tk 900 to Karim", false);
+    record("Tk 200 to Nadia", true);
+    std::printf("ledger has %zu entries:\n", ledger.size());
+    for (const auto &e : ledger) std::printf("  %s\n", e.c_str());
+}
+```
+
+```text
+  rolled back
+ledger has 2 entries:
+  Tk 500 to Rahim
+  Tk 200 to Nadia
+```
+
+</Run>
+
+The guard is armed by default, so every path out of `record` rolls back unless the code reaches the point where it explicitly says the work succeeded. That way a new early return added later is safe automatically.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A file handle in one line
+
+Rewrite the file wrapper with no class at all, using `std::unique_ptr<std::FILE, int (*)(std::FILE *)>`, a smart pointer whose deleter is a pointer to `fclose`. Write three numbers to a file, read them back and add them up, and print `sizeof` the smart pointer.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="unique_ptr with a custom deleter" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <memory>
+
+using FilePtr = std::unique_ptr<std::FILE, int (*)(std::FILE *)>;
+
+FilePtr open(const char *path, const char *mode) { return FilePtr(std::fopen(path, mode), &std::fclose); }
+
+int main() {
+    {
+        FilePtr out = open("nums.txt", "w");
+        for (int x : {120, 45, 300}) std::fprintf(out.get(), "%d\n", x);
+    }                                           // fclose runs here
+    FilePtr in = open("nums.txt", "r");
+    int x, sum = 0;
+    while (std::fscanf(in.get(), "%d", &x) == 1) sum += x;
+    std::printf("sum = %d\n", sum);
+    std::printf("sizeof(FilePtr) = %zu (a pointer plus the function pointer to fclose)\n", sizeof(FilePtr));
+    in.reset();                                 // close early, on purpose
+    std::remove("nums.txt");
+}
+```
+
+```text
+sum = 465
+sizeof(FilePtr) = 16 (a pointer plus the function pointer to fclose)
+```
+
+</Run>
+
+`get()` hands the raw `FILE*` to C functions without giving up ownership, and `reset()` closes the file early. This version is twice the size of a raw pointer because it stores the deleter as a function pointer; a small struct deleter like the one in program 1 costs nothing.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A tree with parent links
+
+Build a small family tree where each `Node` owns its children through `std::vector<std::shared_ptr<Node>>` and points back to its parent with a `std::weak_ptr<Node>`. Print each node's path up to the root, then drop the root and show that every node is destroyed.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="owning down, weak pointers up" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct Node {
+    std::string name;
+    std::weak_ptr<Node> parent;
+    std::vector<std::shared_ptr<Node>> children;
+    explicit Node(std::string n) : name(std::move(n)) {}
+    ~Node() { std::printf("  destroy %s\n", name.c_str()); }
+};
+
+std::shared_ptr<Node> add(const std::shared_ptr<Node> &parent, const std::string &name) {
+    auto n = std::make_shared<Node>(name);
+    n->parent = parent;
+    parent->children.push_back(n);
+    return n;
+}
+
+void path(const std::shared_ptr<Node> &n) {
+    std::printf("%s", n->name.c_str());
+    for (auto p = n->parent.lock(); p; p = p->parent.lock()) std::printf(" <- %s", p->name.c_str());
+    std::printf("\n");
+}
+
+int main() {
+    auto root = std::make_shared<Node>("Grandpa");
+    auto mum = add(root, "Mum");
+    auto uncle = add(root, "Uncle");
+    auto me = add(mum, "Me");
+    add(uncle, "Cousin");
+    path(me);
+    path(uncle->children[0]);
+    mum.reset(); uncle.reset(); me.reset();     // only the tree holds them now
+    std::printf("dropping the root:\n");
+    root.reset();
+    std::printf("done\n");
+}
+```
+
+```text
+Me <- Mum <- Grandpa
+Cousin <- Uncle <- Grandpa
+dropping the root:
+  destroy Grandpa
+  destroy Mum
+  destroy Me
+  destroy Uncle
+  destroy Cousin
+done
+```
+
+</Run>
+
+Destroying the root destroys its children, which destroy theirs, all the way down. If the parent links were `shared_ptr`s, every child would keep its parent alive and the whole tree would leak.
+
+</details>
+</div>
