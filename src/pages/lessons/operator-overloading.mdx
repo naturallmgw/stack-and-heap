@@ -1,0 +1,737 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Operator overloading and value types"
+track: p
+num: 4
+module: p4
+meta: C++ · Intermediate · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "In C, adding two complex numbers means calling complex_add(a, b). In C++ you can give your own types the operators that built-in types have, so the code says a + b. Done well, this makes a type feel like it was always part of the language. This lesson covers arithmetic and comparison operators, the three-way comparison operator <=>, stream input and output, subscript and call operators, and conversions with explicit, and ends with a Fraction class that behaves like a built-in number."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Operators are function calls
+
+<Fig name="p4-operators" wide caption="Every overloaded operator is a function whose name is operator followed by the symbol. The compiler rewrites a + b into a call of operator+, either as a free function taking both operands or as a member function called on the left operand. Since C++20, one <=> gives you all four ordering comparisons, and == gives you != for free." />
+
+Three ideas carry this lesson:
+
+1. **An operator is just a function with a special name.** `a + b` is `operator+(a, b)`. Everything you know about functions applies: overloading by parameter types, passing by `const&`, returning by value. There's no new machinery, only new spelling.
+2. **Make your type behave like `int`.** The best guide to what an operator should do is what it does for built-in types. `+` shouldn't change its operands, `+=` should, `==` and `<` should be consistent with each other, and `<<` prints. A type that follows these rules is called a *value type*: you copy it, compare it and compute with it without thinking about it, and standard algorithms like `std::sort` work on it unchanged.
+3. **Write a few, get the rest.** Write `+=` and build `+` from it. Write `==` and get `!=`. Write or default `<=>` and get `<`, `<=`, `>` and `>=`. Less code means fewer chances for the operators to disagree with each other.
+
+## <span class="sec-tag">The theory</span>Which operators, and how
+
+### Member or free function?
+
+An operator can be a member function, where the left operand is `*this`, or a free function, where both operands are parameters.
+
+- Operators that change the left operand are members: `+=`, `-=`, `=`, `++`, `[]`, `()`, `->`. The last four *must* be members.
+- Symmetric operators like `+`, `-`, `*`, `==` are usually free functions (often `friend`s defined inside the class). Then a conversion applies equally to both sides: with a converting constructor from `int`, both `f + 1` and `1 + f` work, while a member `operator+` would only accept the first.
+- `<<` and `>>` for streams must be free functions, because the left operand is the stream.
+
+### The canonical arithmetic pattern
+
+```cpp
+T &operator+=(const T &rhs) { /* change *this */ return *this; }
+friend T operator+(T lhs, const T &rhs) { lhs += rhs; return lhs; }
+```
+
+`+=` does the real work and returns a reference to the object, so it can chain like the built-in one. `+` takes its left operand by value, which makes the copy that becomes the result, adds to it and returns it. The arithmetic is written once.
+
+### Comparisons and the spaceship operator
+
+Before C++20 a type that could be sorted needed six comparison operators written by hand. Now:
+
+- `bool operator==(const T&) const = default;` compares every member in order, and the compiler also gives you `!=` by rewriting `a != b` as `!(a == b)`.
+- `auto operator<=>(const T&) const = default;` compares members in declaration order, like a dictionary compares words letter by letter, and gives you `<`, `<=`, `>` and `>=`.
+
+`a <=> b` (the *three-way comparison*, nicknamed the spaceship operator) returns an ordering object that compares against `0`: less than zero means `a` comes first, zero means equivalent, greater means `a` comes later. There are three kinds:
+
+- `std::strong_ordering`: equivalent values are truly equal, as with integers.
+- `std::weak_ordering`: equivalent values may differ, as with case-insensitive strings where "Dhaka" and "DHAKA" sort as equal but aren't the same.
+- `std::partial_ordering`: some values can't be compared at all, as with floating point and `NaN`.
+
+Write `<=>` yourself when the default member-by-member order isn't what you want, such as comparing fractions by value.
+
+### Streams, subscripts and calls
+
+`std::ostream &operator<<(std::ostream &os, const T &x)` prints `x` and returns the stream so calls chain. `operator>>` reads, and should set the stream's fail state on bad input instead of leaving a half-built value. `operator[]` usually comes as a pair, a `const` version returning `const T&` and a non-`const` version returning `T&`. `operator()` makes an object callable like a function. Such objects are called *function objects* or *functors*, and unlike plain functions they can carry state; C++ 7 passes them to algorithms.
+
+### Conversions and explicit
+
+A constructor that can be called with one argument is also an *implicit conversion*: with `Fraction(int)`, the compiler will silently turn `3` into a `Fraction` wherever one is expected. That's useful for numbers and surprising for most other things. A `Buffer(size_t)` constructor would let `Buffer b = 42;` compile. Mark single-argument constructors `explicit` unless the conversion is truly harmless. The same goes for conversion operators like `operator double()`. `explicit operator bool()` is special: it still works in `if`, `while`, `&&` and `!`, but not in arithmetic, which is how the standard library's streams and smart pointers convert to `bool`.
+
+### Rules to keep
+
+- Don't change the meaning of an operator: `+` for concatenation is fine, `+` that subtracts isn't.
+- Don't overload `&&`, `||` or the comma operator: the overloaded versions lose short-circuit evaluation.
+- If you define one of a related group, define the group: `+` and `+=`, `==` and `<=>`, prefix and postfix `++`.
+
+<Callout kind="core">
+There's no run-time cost to operator overloading. <code>a + b</code> on a class is resolved at compile time to a call of a function with a mangled name such as <code>_ZplRK8FractionS1_</code> (operator plus, two <code>const Fraction&amp;</code>), and a small operator defined inside the class is inline, so with <code>-O2</code> the call disappears and you get the same instructions as hand-written arithmetic on the members. A defaulted <code>&lt;=&gt;</code> compiles to the same comparisons a careful programmer would write, stopping at the first member that differs. The ordering types are tiny structs holding one signed char, so returning one is as cheap as returning an <code>int</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Operators in practice
+
+<Run title="1. Arithmetic: += does the work, + is built from it" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+struct Vec2 {
+    double x = 0, y = 0;
+
+    Vec2 &operator+=(const Vec2 &o) { x += o.x; y += o.y; return *this; }
+    Vec2 &operator-=(const Vec2 &o) { x -= o.x; y -= o.y; return *this; }
+    Vec2 &operator*=(double k) { x *= k; y *= k; return *this; }
+
+    friend Vec2 operator+(Vec2 a, const Vec2 &b) { a += b; return a; }
+    friend Vec2 operator-(Vec2 a, const Vec2 &b) { a -= b; return a; }
+    friend Vec2 operator*(Vec2 v, double k) { v *= k; return v; }
+    friend Vec2 operator*(double k, Vec2 v) { v *= k; return v; }      // so 2 * v works too
+    Vec2 operator-() const { return {-x, -y}; }                        // unary minus
+};
+
+void print(const char *label, const Vec2 &v) { std::printf("%-22s (%g, %g)\n", label, v.x, v.y); }
+
+int main() {
+    Vec2 pos{1, 2}, vel{0.5, -1};
+    print("pos + vel", pos + vel);
+    print("2 * vel", 2 * vel);
+    print("vel * 2", vel * 2);
+    print("-pos", -pos);
+    print("pos unchanged", pos);
+    for (int step = 0; step < 4; ++step) pos += vel;
+    print("pos after 4 steps", pos);
+    Vec2 a{1, 1};
+    (a += Vec2{1, 0}) += Vec2{0, 1};                                    // chains like int
+    print("chained +=", a);
+}
+```
+
+```text
+pos + vel              (1.5, 1)
+2 * vel                (1, -2)
+vel * 2                (1, -2)
+-pos                   (-1, -2)
+pos unchanged          (1, 2)
+pos after 4 steps      (3, -2)
+chained +=             (2, 2)
+```
+
+</Run>
+
+`pos + vel` leaves `pos` alone, and `pos += vel` changes it, exactly as with numbers. Each binary operator is three tokens of real code, because the arithmetic lives in the compound assignments. Scaling needs two overloads, `v * k` and `k * v`, since the compiler won't assume multiplication commutes for your type.
+
+<Run title="2. == and <=> by default: comparing member by member" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <compare>
+#include <cstdio>
+#include <vector>
+
+struct Version {
+    int major, minor, patch;
+    bool operator==(const Version &) const = default;
+    auto operator<=>(const Version &) const = default;     // major first, then minor, then patch
+};
+
+int main() {
+    std::vector<Version> v = {{1, 10, 0}, {1, 2, 3}, {2, 0, 0}, {1, 2, 10}, {0, 9, 9}};
+    std::sort(v.begin(), v.end());                          // uses <, which comes from <=>
+    std::printf("sorted:");
+    for (auto x : v) std::printf("  %d.%d.%d", x.major, x.minor, x.patch);
+    std::printf("\n");
+
+    Version a{1, 2, 3}, b{1, 10, 0};
+    std::printf("1.2.3 <  1.10.0: %s\n", a < b ? "true" : "false");
+    std::printf("1.2.3 >= 1.10.0: %s\n", a >= b ? "true" : "false");
+    std::printf("1.2.3 != 1.2.3:  %s\n", a != Version{1, 2, 3} ? "true" : "false");
+    auto c = a <=> b;
+    std::printf("a <=> b is %s zero\n", c < 0 ? "less than" : c > 0 ? "greater than" : "equal to");
+    std::printf("newest: %d.%d.%d\n", std::max(a, b).major, std::max(a, b).minor, std::max(a, b).patch);
+}
+```
+
+```text
+sorted:  0.9.9  1.2.3  1.2.10  1.10.0  2.0.0
+1.2.3 <  1.10.0: true
+1.2.3 >= 1.10.0: false
+1.2.3 != 1.2.3:  false
+a <=> b is less than zero
+newest: 1.10.0
+```
+
+</Run>
+
+Two lines give `Version` all six comparisons, and they're correct: 1.2.3 comes before 1.10.0, which a string comparison would get wrong. The defaulted `<=>` compares `major`, then `minor`, then `patch`, stopping at the first difference, so the members' declaration order is the sort order. `std::sort` and `std::max` work immediately because they only need `<`.
+
+<Run title="3. Writing <=> yourself: a weak ordering" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cctype>
+#include <compare>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+struct CityName {
+    std::string s;
+    // Compare ignoring case: "dhaka" and "Dhaka" are equivalent, but not identical.
+    std::weak_ordering operator<=>(const CityName &o) const {
+        std::size_t n = std::min(s.size(), o.s.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            int a = std::tolower(static_cast<unsigned char>(s[i]));
+            int b = std::tolower(static_cast<unsigned char>(o.s[i]));
+            if (a != b) return a < b ? std::weak_ordering::less : std::weak_ordering::greater;
+        }
+        return s.size() <=> o.s.size();          // strong_ordering converts to weak_ordering
+    }
+    bool operator==(const CityName &o) const { return (*this <=> o) == 0; }
+};
+
+int main() {
+    std::vector<CityName> v = {{"sylhet"}, {"Dhaka"}, {"barishal"}, {"Chattogram"}, {"DHAKA"}, {"bogura"}};
+    std::stable_sort(v.begin(), v.end());
+    for (const auto &c : v) std::printf("%s ", c.s.c_str());
+    std::printf("\n");
+    std::printf("Dhaka == DHAKA: %s\n", CityName{"Dhaka"} == CityName{"DHAKA"} ? "equivalent" : "different");
+    std::printf("but the strings: %s\n", std::string("Dhaka") == "DHAKA" ? "equal" : "different");
+}
+```
+
+```text
+barishal bogura Chattogram Dhaka DHAKA sylhet 
+Dhaka == DHAKA: equivalent
+but the strings: different
+```
+
+</Run>
+
+A plain string sort would put every capitalised name before every lowercase one. This `<=>` compares letters with case ignored, and returns `std::weak_ordering` to say honestly that two names it calls equivalent may not be identical. `stable_sort` keeps equivalent elements in their original order, which is why "Dhaka" stays before "DHAKA". When you write `<=>` yourself, also write `==`, because the compiler only generates `==` from a *defaulted* `<=>`.
+
+<Run title="4. Stream operators: reading and printing" lang="cpp" stdin="3,4 -1,7.5 oops 10,0">
+
+```cpp
+#include <cmath>
+#include <iostream>
+#include <vector>
+
+struct Point { double x = 0, y = 0; };
+
+std::ostream &operator<<(std::ostream &os, const Point &p) {
+    return os << '(' << p.x << ", " << p.y << ')';
+}
+
+std::istream &operator>>(std::istream &is, Point &p) {      // format: x,y
+    double x, y;
+    char comma;
+    if (is >> x >> comma >> y && comma == ',') p = {x, y};  // only change p on success
+    else is.setstate(std::ios::failbit);
+    return is;
+}
+
+int main() {
+    std::vector<Point> pts;
+    Point p;
+    while (std::cin >> p) pts.push_back(p);
+    std::cout << "read " << pts.size() << " points before the bad input:";
+    for (const auto &q : pts) std::cout << ' ' << q;
+    std::cout << '\n';
+    double total = 0;
+    for (std::size_t i = 1; i < pts.size(); ++i)
+        total += std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    std::cout << "path length " << total << '\n';
+}
+```
+
+```text
+read 2 points before the bad input: (3, 4) (-1, 7.5)
+path length 5.31507
+```
+
+</Run>
+
+`operator<<` returns the stream, so `std::cout << ' ' << q` chains. `operator>>` reads into locals and only assigns to `p` when the whole point parsed, otherwise it sets `failbit`, which makes `while (std::cin >> p)` stop. That's the same contract as reading an `int`: on bad input the stream goes into a failed state and the loop ends, here at "oops", so the last point is never read.
+
+<Run title="5. operator[] and operator(): containers and function objects" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+class Grid {
+public:
+    Grid(int rows, int cols) : r_(rows), c_(cols), v_(static_cast<std::size_t>(rows * cols), '.') {}
+    char &operator()(int r, int c) { return v_[static_cast<std::size_t>(r * c_ + c)]; }      // write
+    char operator()(int r, int c) const { return v_[static_cast<std::size_t>(r * c_ + c)]; } // read
+    void print() const {
+        for (int r = 0; r < r_; ++r) {
+            for (int c = 0; c < c_; ++c) std::putchar((*this)(r, c));
+            std::putchar('\n');
+        }
+    }
+private:
+    int r_, c_;
+    std::vector<char> v_;
+};
+
+class Polynomial {                         // a function object with state: its coefficients
+public:
+    explicit Polynomial(std::vector<double> c) : c_(std::move(c)) {}
+    double operator()(double x) const {    // Horner's rule
+        double y = 0;
+        for (auto it = c_.rbegin(); it != c_.rend(); ++it) y = y * x + *it;
+        return y;
+    }
+    double operator[](std::size_t i) const { return i < c_.size() ? c_[i] : 0.0; }
+private:
+    std::vector<double> c_;                // c_[i] is the coefficient of x^i
+};
+
+int main() {
+    Grid g(4, 9);
+    for (int i = 0; i < 4; ++i) { g(i, i) = '\\'; g(i, 8 - i) = '/'; }
+    g.print();
+
+    Polynomial p({-6, 1, 1});              // x^2 + x - 6 = (x + 3)(x - 2)
+    std::printf("p(2) = %g, p(-3) = %g, p(0) = %g, coefficient of x^2: %g\n", p(2), p(-3), p(0), p[2]);
+    std::vector<double> xs = {-4, -3, 0, 2, 5};
+    auto roots = std::count_if(xs.begin(), xs.end(), [&p](double x) { return p(x) == 0; });
+    std::printf("%td of the test points are roots\n", roots);
+}
+```
+
+```text
+\......./
+.\...../.
+..\.../..
+...\./...
+p(2) = 0, p(-3) = 0, p(0) = -6, coefficient of x^2: 1
+2 of the test points are roots
+```
+
+</Run>
+
+`Grid` uses `operator()` with two arguments because `operator[]` took only one argument before C++23. The non-`const` version returns `char&`, so `g(i, i) = '\\'` writes into the grid; the `const` version returns a copy, so a `const Grid` can be read but not changed. `Polynomial` is a function object: once built, `p(2)` evaluates it like a function, but it carries its coefficients with it.
+
+<Run title="6. Conversions: why explicit matters" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <string>
+
+class Celsius {
+public:
+    explicit Celsius(double d) : d_(d) {}             // explicit: no silent double -> Celsius
+    explicit operator double() const { return d_; }   // explicit: no silent Celsius -> double
+    double value() const { return d_; }
+private:
+    double d_;
+};
+
+class Name {
+public:
+    Name(const char *s) : s_(s) {}                     // implicit on purpose: harmless and handy
+    const std::string &str() const { return s_; }
+private:
+    std::string s_;
+};
+
+class Connection {
+public:
+    explicit Connection(bool up) : up_(up) {}
+    explicit operator bool() const { return up_; }     // works in if, not in arithmetic
+private:
+    bool up_;
+};
+
+void set_thermostat(Celsius c) { std::printf("thermostat set to %.1f C\n", c.value()); }
+void greet(const Name &n) { std::printf("hello, %s\n", n.str().c_str()); }
+
+int main() {
+    set_thermostat(Celsius(22.5));
+    // set_thermostat(72.0);   would not compile: was that Celsius or Fahrenheit?
+    double d = static_cast<double>(Celsius(30));
+    std::printf("as a plain double: %g\n", d);
+
+    greet("Mahin");                                    // const char* -> Name, implicitly
+
+    Connection c(true), down(false);
+    if (c) std::printf("connection is up\n");
+    if (!down) std::printf("other connection is down\n");
+    // int n = c + 1;          would not compile: explicit operator bool isn't an int
+}
+```
+
+```text
+thermostat set to 22.5 C
+as a plain double: 30
+hello, Mahin
+connection is up
+other connection is down
+```
+
+</Run>
+
+The commented-out lines are the reason for `explicit`. Without it, `set_thermostat(72.0)` would compile and set the room to 72 degrees Celsius. With it, you must write `Celsius(72.0)`, and the unit is visible where the call is made. `Name` stays implicit because turning a string literal into a name can't go wrong. The `explicit operator bool` is used by `if` and `!` (C++ counts these as *contextual* conversions) but rejected in arithmetic.
+
+<Run title="7. ++ and --: prefix and postfix" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+class Weekday {
+public:
+    explicit Weekday(int d = 0) : d_(d % 7) {}
+    Weekday &operator++() { d_ = (d_ + 1) % 7; return *this; }        // prefix: ++w
+    Weekday operator++(int) { Weekday old = *this; ++*this; return old; }  // postfix: w++
+    Weekday &operator--() { d_ = (d_ + 6) % 7; return *this; }
+    const char *name() const {
+        static const char *n[] = {"Saturday", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday"};
+        return n[d_];
+    }
+    bool operator==(const Weekday &) const = default;
+private:
+    int d_;
+};
+
+int main() {
+    Weekday w(4);                                   // Wednesday
+    std::printf("today: %s\n", w.name());
+    Weekday was = w++;
+    std::printf("w++ returned %s, w is now %s\n", was.name(), w.name());
+    std::printf("++w returns %s\n", (++w).name());
+    --w; --w; --w;
+    std::printf("three days back: %s\n", w.name());
+    int count = 0;
+    Weekday start(2), d = start;
+    do { ++d; ++count; } while (d != start);
+    std::printf("a full week comes back after %d steps\n", count);
+}
+```
+
+```text
+today: Wednesday
+w++ returned Wednesday, w is now Thursday
+++w returns Friday
+three days back: Tuesday
+a full week comes back after 7 steps
+```
+
+</Run>
+
+The unused `int` parameter is just how C++ tells the two `++` apart. Prefix changes the object and returns it by reference; postfix saves a copy, increments, and returns the old copy by value. That copy is why `++it` is the better habit in loops over class types: for a heavy iterator, `it++` makes a copy nobody uses. Note `!=` works although only `==` was written.
+
+## <span class="sec-tag">Build it</span>A Fraction class that behaves like a built-in number
+
+The project is an exact rational number type. Its invariant: the denominator is always positive and the fraction is always in lowest terms, so 2/4 and 1/2 are stored identically and `==` can just compare members. It supports the four arithmetic operations, comparisons through `<=>`, printing and reading, conversion from `int` (implicit, because every integer is a fraction) and to `double` (explicit, because it loses precision). It then computes some sums exactly that `double` can only approximate.
+
+<Run title="8. Project: a Fraction class" lang="cpp" stdin="3/4 + 5/6 7/8 - 1/8 2/3 * 9/4 1/2 / 0/5 4/0 + 1/1">
+
+```cpp
+#include <compare>
+#include <cstdio>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+
+class Fraction {
+public:
+    Fraction(long n = 0, long d = 1) : n_(n), d_(d) {            // implicit from long: 3 is 3/1
+        if (d_ == 0) throw std::domain_error("zero denominator");
+        normalise();
+    }
+    long num() const { return n_; }
+    long den() const { return d_; }
+    explicit operator double() const { return static_cast<double>(n_) / static_cast<double>(d_); }
+
+    Fraction &operator+=(const Fraction &o) { return *this = Fraction(n_ * o.d_ + o.n_ * d_, d_ * o.d_); }
+    Fraction &operator-=(const Fraction &o) { return *this = Fraction(n_ * o.d_ - o.n_ * d_, d_ * o.d_); }
+    Fraction &operator*=(const Fraction &o) { return *this = Fraction(n_ * o.n_, d_ * o.d_); }
+    Fraction &operator/=(const Fraction &o) {
+        if (o.n_ == 0) throw std::domain_error("division by zero");
+        return *this = Fraction(n_ * o.d_, d_ * o.n_);
+    }
+    friend Fraction operator+(Fraction a, const Fraction &b) { return a += b; }
+    friend Fraction operator-(Fraction a, const Fraction &b) { return a -= b; }
+    friend Fraction operator*(Fraction a, const Fraction &b) { return a *= b; }
+    friend Fraction operator/(Fraction a, const Fraction &b) { return a /= b; }
+    Fraction operator-() const { return Fraction(-n_, d_); }
+
+    bool operator==(const Fraction &) const = default;          // safe: always in lowest terms
+    std::strong_ordering operator<=>(const Fraction &o) const { return n_ * o.d_ <=> o.n_ * d_; }
+
+    friend std::ostream &operator<<(std::ostream &os, const Fraction &f) {
+        os << f.n_;
+        if (f.d_ != 1) os << '/' << f.d_;
+        return os;
+    }
+    friend std::istream &operator>>(std::istream &is, Fraction &f) {    // format: n/d
+        long n, d; char slash;
+        if (is >> n >> slash >> d && slash == '/' && d != 0) f = Fraction(n, d);
+        else is.setstate(std::ios::failbit);
+        return is;
+    }
+
+private:
+    void normalise() {
+        if (d_ < 0) { n_ = -n_; d_ = -d_; }                     // the sign lives in the numerator
+        long g = std::gcd(n_, d_);
+        if (g > 1) { n_ /= g; d_ /= g; }
+    }
+    long n_, d_;
+};
+
+int main() {
+    Fraction a(6, -8);
+    std::cout << "6/-8 is stored as " << a << ", which is " << static_cast<double>(a) << '\n';
+    std::cout << "1 + a = " << 1 + a << ",  a * 4 = " << a * 4 << ",  -a = " << -a << '\n';
+    std::cout << "2/4 == 1/2: " << (Fraction(2, 4) == Fraction(1, 2) ? "yes" : "no")
+              << ",  1/3 < 0.34 as 17/50: " << (Fraction(1, 3) < Fraction(17, 50) ? "yes" : "no") << '\n';
+
+    Fraction h;                                                  // harmonic number H(10)
+    double hd = 0;
+    for (int k = 1; k <= 10; ++k) { h += Fraction(1, k); hd += 1.0 / k; }
+    std::cout << "1 + 1/2 + ... + 1/10 = " << h << " exactly, " << hd << " as a double\n";
+
+    Fraction tenth(1, 10), sum;
+    double dsum = 0;
+    for (int i = 0; i < 10; ++i) { sum += tenth; dsum += 0.1; }
+    std::cout << "ten tenths: " << sum << " (== 1: " << (sum == 1 ? "yes" : "no")
+              << "); with doubles: == 1.0 is " << (dsum == 1.0 ? "yes" : "no") << '\n';
+
+    std::cout << "calculator:\n";
+    Fraction x, y;
+    char op;
+    while (std::cin >> x >> op >> y) {
+        try {
+            Fraction r = op == '+' ? x + y : op == '-' ? x - y : op == '*' ? x * y : x / y;
+            std::cout << "  " << x << ' ' << op << ' ' << y << " = " << r << '\n';
+        } catch (const std::domain_error &e) {
+            std::cout << "  " << x << ' ' << op << ' ' << y << ": " << e.what() << '\n';
+        }
+    }
+    std::cout << "stopped at input that isn't a fraction\n";
+}
+```
+
+```text
+6/-8 is stored as -3/4, which is -0.75
+1 + a = 1/4,  a * 4 = -3,  -a = 3/4
+2/4 == 1/2: yes,  1/3 < 0.34 as 17/50: yes
+1 + 1/2 + ... + 1/10 = 7381/2520 exactly, 2.92897 as a double
+ten tenths: 1 (== 1: yes); with doubles: == 1.0 is no
+calculator:
+  3/4 + 5/6 = 19/12
+  7/8 - 1/8 = 3/4
+  2/3 * 9/4 = 3/2
+  1/2 / 0: division by zero
+stopped at input that isn't a fraction
+```
+
+</Run>
+
+Because `normalise` runs in the constructor, every `Fraction` that exists is in lowest terms with a positive denominator, so the defaulted `==` comparing `n_` and `d_` is correct and 2/4 equals 1/2. `<=>` compares by cross-multiplying, which is exact. `1 + a` works because the implicit conversion from `long` turns `1` into `1/1`, and the free `operator+` lets it convert on either side. The two sums show why exact types exist: ten tenths are exactly 1 as fractions, while ten `0.1`s as `double` are not, and the harmonic number comes out as an exact fraction. The calculator stops at `4/0`, which the reader rejects as an invalid fraction, the same way it would reject a word.
+
+## Check yourself
+
+<Quiz q={[
+{q:"How does the compiler treat a + b when a and b are objects of your class?", o:["It adds their bytes","It calls a function named operator+ with a and b","It calls a.add(b)","It is always an error"], a:1, w:"An overloaded operator is a function with a special name, resolved at compile time like any overload."},
+{q:"Why is operator+ usually a free function and operator+= a member?", o:["Free functions are faster","+= changes its left operand, so it belongs to the object; + is symmetric, and as a free function conversions work on both sides (1 + f as well as f + 1)","Members can't return values","The standard requires it"], a:1, w:"Implement += as a member, then + as a free function that copies and uses +=."},
+{q:"What does auto operator<=>(const T&) const = default; give you?", o:["Only <=>","<, <=, > and >= comparing members in declaration order","== and != only","Sorting in reverse"], a:1, w:"Default == as well (or write it) to get == and !=."},
+{q:"A class has Buffer(std::size_t n). What can go wrong without explicit?", o:["Nothing","Buffer b = 42; or passing 42 to a function taking a Buffer compiles silently, creating a 42-byte buffer","The constructor can't be called","It becomes a copy constructor"], a:1, w:"One-argument constructors are implicit conversions unless marked explicit."},
+{q:"What should operator>> do when the input is invalid?", o:["Throw a std::invalid_argument","Leave the object half-changed","Set the stream's failbit and leave the object unchanged, so loops like while (cin >> x) stop","Print an error and continue"], a:2, w:"That's the contract the built-in types follow, and code reading your type will expect it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Money that can't be mixed up with plain numbers
+
+Write a `Money` type holding paisa as a `long`, with an `explicit` constructor, `+`, `-`, `+=`, `-=`, multiplication by an integer, a defaulted `<=>`, and `operator<<` printing `Tk 12.50`. Split a bill of Tk 1000 between three people so that the shares add up exactly.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a money type with exact shares" lang="cpp">
+
+```cpp
+#include <compare>
+#include <iostream>
+#include <vector>
+
+class Money {
+public:
+    explicit Money(long paisa = 0) : p_(paisa) {}
+    long paisa() const { return p_; }
+    Money &operator+=(Money o) { p_ += o.p_; return *this; }
+    Money &operator-=(Money o) { p_ -= o.p_; return *this; }
+    friend Money operator+(Money a, Money b) { return a += b; }
+    friend Money operator-(Money a, Money b) { return a -= b; }
+    friend Money operator*(Money a, long k) { return Money(a.p_ * k); }
+    auto operator<=>(const Money &) const = default;
+    friend std::ostream &operator<<(std::ostream &os, Money m) {
+        long p = m.p_ < 0 ? -m.p_ : m.p_;
+        return os << (m.p_ < 0 ? "-" : "") << "Tk " << p / 100 << '.' << (p % 100 < 10 ? "0" : "") << p % 100;
+    }
+private:
+    long p_;
+};
+
+std::vector<Money> split(Money total, int people) {
+    std::vector<Money> shares(static_cast<std::size_t>(people), Money(total.paisa() / people));
+    long left = total.paisa() % people;                 // the paisa that don't divide evenly
+    for (long i = 0; i < left; ++i) shares[static_cast<std::size_t>(i)] += Money(1);
+    return shares;
+}
+
+int main() {
+    Money bill(100000);
+    auto shares = split(bill, 3);
+    Money check;
+    for (Money s : shares) { std::cout << s << '\n'; check += s; }
+    std::cout << "shares add up to " << check << (check == bill ? ", exactly the bill\n" : ", wrong\n");
+    std::cout << "rickshaw x4: " << Money(4550) * 4 << ", cheaper than the bill: " << (Money(4550) * 4 < bill ? "yes" : "no") << '\n';
+}
+```
+
+```text
+Tk 333.34
+Tk 333.33
+Tk 333.33
+shares add up to Tk 1000.00, exactly the bill
+rickshaw x4: Tk 182.00, cheaper than the bill: yes
+```
+
+</Run>
+
+Because the constructor is `explicit`, `bill + 5` doesn't compile: you can't add a bare number to money by accident. The split hands the leftover paisa to the first people, so the shares differ by at most one paisa and always sum to the bill.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A 2x2 matrix with multiplication and powers
+
+Write a `Mat2` holding four `long` values with `*`, `==` and `operator<<`. Write a function `power(Mat2, int)` that uses repeated squaring, and use the matrix [[1,1],[1,0]] to compute the 50th Fibonacci number.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Fibonacci by matrix powers" lang="cpp">
+
+```cpp
+#include <iostream>
+
+struct Mat2 {
+    long a, b, c, d;                       // [[a, b], [c, d]]
+    friend Mat2 operator*(const Mat2 &x, const Mat2 &y) {
+        return {x.a * y.a + x.b * y.c, x.a * y.b + x.b * y.d,
+                x.c * y.a + x.d * y.c, x.c * y.b + x.d * y.d};
+    }
+    bool operator==(const Mat2 &) const = default;
+    friend std::ostream &operator<<(std::ostream &os, const Mat2 &m) {
+        return os << "[[" << m.a << ", " << m.b << "], [" << m.c << ", " << m.d << "]]";
+    }
+};
+
+Mat2 power(Mat2 m, int n) {
+    Mat2 r{1, 0, 0, 1};                    // identity
+    while (n > 0) {
+        if (n & 1) r = r * m;
+        m = m * m;
+        n >>= 1;
+    }
+    return r;
+}
+
+int main() {
+    Mat2 f{1, 1, 1, 0};
+    std::cout << "f^5  = " << power(f, 5) << '\n';
+    std::cout << "fib(50) = " << power(f, 50).b << '\n';
+    std::cout << "f^3 * f^4 == f^7: " << (power(f, 3) * power(f, 4) == power(f, 7) ? "yes" : "no") << '\n';
+}
+```
+
+```text
+f^5  = [[8, 5], [5, 3]]
+fib(50) = 12586269025
+f^3 * f^4 == f^7: yes
+```
+
+</Run>
+
+Repeated squaring needs only about log2(50), six, squarings instead of 49 multiplications. The code reads like the maths because `*` means matrix multiplication.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A case-insensitive sorted word list
+
+Write a `Word` type wrapping a `std::string`, with a `<=>` returning `std::weak_ordering` that ignores case and a matching `==`. Read words from input, sort them, and print each distinct word once (case ignored) with how many times it appeared.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="counting words ignoring case" lang="cpp" stdin="the cat and The dog and THE bird Cat">
+
+```cpp
+#include <algorithm>
+#include <cctype>
+#include <compare>
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct Word {
+    std::string s;
+    std::weak_ordering operator<=>(const Word &o) const {
+        return std::lexicographical_compare_three_way(s.begin(), s.end(), o.s.begin(), o.s.end(),
+            [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) <=> std::tolower(static_cast<unsigned char>(b));
+            });
+    }
+    bool operator==(const Word &o) const { return (*this <=> o) == 0; }
+};
+
+int main() {
+    std::vector<Word> w;
+    for (std::string s; std::cin >> s;) w.push_back({s});
+    std::sort(w.begin(), w.end());
+    for (std::size_t i = 0; i < w.size();) {
+        std::size_t j = i;
+        while (j < w.size() && w[j] == w[i]) ++j;
+        std::cout << w[i].s << ' ' << j - i << '\n';
+        i = j;
+    }
+}
+```
+
+```text
+and 2
+bird 1
+cat 2
+dog 1
+the 3
+```
+
+</Run>
+
+`std::lexicographical_compare_three_way` walks both strings and returns the first non-equal comparison, the same algorithm a defaulted `<=>` uses for members. The printed spelling of each word is whichever form sorted first in its group.
+
+</details>
+</div>
