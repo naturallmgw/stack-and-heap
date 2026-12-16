@@ -1,0 +1,1069 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Performance"
+track: p
+num: 15
+module: p15
+meta: C++ · Advanced · about 110 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Fast C++ is rarely about clever tricks. It comes from measuring before changing anything, choosing the right algorithm, keeping data close together so the CPU's caches can do their job, not asking the allocator for memory in a hot loop, and writing branches the CPU can predict. This lesson covers benchmarking without fooling yourself, profilers such as perf, VTune and Valgrind, caches and data-oriented design, allocation and the small buffer optimisation, branch prediction, and ends by making a particle simulation several times faster and proving it."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Where the time goes
+
+<Fig name="p15-cache" wide caption="Top: roughly how many CPU cycles a read waits, depending on where the data is. Bottom: the same 64 bytes of memory holding particles two ways. When a loop only needs x, the struct-of-arrays layout makes every byte the CPU fetches useful." />
+
+Three ideas carry this lesson:
+
+1. **Measure, then change, then measure again.** Intuition about speed is wrong surprisingly often. A profiler tells you where the time actually goes, and a careful benchmark tells you whether a change helped. Optimising code that isn't on the hot path makes it harder to read for no gain.
+2. **Memory is the bottleneck more often than arithmetic.** A modern CPU can do dozens of additions in the time one read from main memory takes. Code that walks through memory in order, and keeps the data it uses together, lets the caches and the prefetcher hide that wait.
+3. **The cheapest work is the work you don't do.** A better algorithm beats any amount of tuning; after that come avoiding allocations, copies and unpredictable branches in the loops that run millions of times.
+
+## <span class="sec-tag">The theory</span>How to make C++ fast
+
+### Measure first
+
+*Amdahl's law* says that speeding up a part of the program that takes a fraction p of the time by a factor s gives an overall speed-up of 1 / ((1 − p) + p / s). Make a function that takes 10% of the time infinitely fast and the program is only 11% faster. So find the hot spots first:
+
+- **perf** (Linux): `perf stat ./app` counts cycles, instructions, cache misses and branch misses for the whole run; `perf record -g ./app` then `perf report` shows which functions, and which lines, the time was spent in. Flame graphs draw the same data as stacked call chains.
+- **Intel VTune** and **AMD uProf** do the same with more detail about the hardware, on Linux and Windows; Visual Studio has its own profiler; **Instruments** does the job on macOS.
+- **Valgrind's cachegrind and callgrind** simulate the caches and count every instruction. They run the program about 50 times slower but give exact, repeatable numbers, which makes them good for comparing two versions.
+
+Build what you profile with optimisation on (`-O2`) and debug information (`-g`), so the profile reflects the real program and can still name lines.
+
+### Benchmarking without fooling yourself
+
+A *micro-benchmark* times one small piece of code. They're easy to get wrong:
+
+- The optimiser deletes work whose result is never used, and computes things at compile time if it can. Feed the benchmark data it can't predict, and use the result, for example with a `do_not_optimize` barrier.
+- Timings vary from run to run because of other programs, CPU frequency changes and cache state. Repeat each measurement and report the minimum or the median, not a single run.
+- The first run pays for page faults, cold caches and lazy initialisation. Warm up first, or measure it separately if start-up time is what matters.
+- Measure with realistic sizes. Code that wins with 1,000 items in cache can lose with 10 million items in main memory.
+
+**Google Benchmark** handles repetitions, warm-up and statistics for you: `static void BM_Sort(benchmark::State &s) { for (auto _ : s) { ... } }` then `BENCHMARK(BM_Sort)->Range(8, 8 << 10);`. Catch2 has `BENCHMARK` blocks too.
+
+### Caches and locality
+
+Memory is read in *cache lines* of 64 bytes. Each core has small, fast L1 and L2 caches, and the cores share a larger L3. A read that finds its line in L1 takes about 4 cycles; one that goes to main memory takes a few hundred. Two habits make code cache-friendly:
+
+- *Spatial locality*: use all the bytes of each line you fetch. Walk arrays in the order they're stored, and keep together the fields that are used together.
+- *Temporal locality*: reuse data while it's still in cache. Process a block of data completely before moving on (*loop tiling* or *blocking*) instead of making several passes over a huge array.
+
+The hardware *prefetcher* notices sequential and fixed-stride access and fetches lines before you ask for them. It can't predict pointer chasing through a linked list or a tree whose nodes are scattered over the heap, which is why `std::vector` usually beats `std::list` even for insertions in the middle.
+
+### Data-oriented design
+
+Object-oriented code groups data by *thing*: one `Particle` object holds a position, a velocity, a name and a colour. Data-oriented design groups data by *how it's used*:
+
+- **Struct of arrays (SoA)** instead of an array of structs (AoS): one array of all x coordinates, one of all y coordinates, and so on. A loop that updates positions streams through exactly the data it needs, and the compiler can process several elements per instruction with SIMD.
+- **Hot/cold splitting**: move rarely used fields (names, debug info, statistics) out of the struct the hot loop touches, so more of the useful data fits in each line.
+- **Process in bulk**: one function that updates all particles is easier to make fast than a virtual `update()` called on each object, which costs an indirect call per object and hides the loop from the optimiser.
+
+### Avoiding allocations
+
+`new` and `malloc` cost tens to hundreds of nanoseconds, may take a lock, and scatter objects around memory. In hot code:
+
+- `reserve` a vector's final size when you know it.
+- Reuse buffers: `clear()` keeps a vector's or string's capacity, so a buffer that lives outside the loop allocates once.
+- Pass `std::string_view` and `std::span` instead of building temporary strings and vectors.
+- Use an arena: C 11 built one by hand; C++17's `std::pmr` gives you `monotonic_buffer_resource` and pool resources that containers can allocate from.
+
+### The small buffer optimisation
+
+Many types keep small contents inside the object itself and only allocate when they grow. libstdc++'s `std::string` holds up to 15 characters inline (the *small string optimisation*); `std::function` stores small, simple callables inline; libraries offer `small_vector<T, N>` types that hold N elements before allocating. The trade-off is a bigger object and a branch on every access to check where the data is.
+
+### Branches, inlining and vectorisation
+
+The CPU guesses which way each branch goes and runs ahead; a wrong guess throws away about 15 to 20 cycles of work. Branches that follow a pattern are almost free; branches on random data are expensive. A *branchless* version computes both outcomes and selects one with arithmetic. The optimiser also inlines small functions, which removes call overhead and lets it optimise across the call, and *vectorises* simple loops so that one instruction handles 4, 8 or 16 values. Simple loops over contiguous arrays, with no aliasing doubts and no calls, are what it vectorises best.
+
+<Callout kind="core">
+How does <code>perf record</code> know where the time goes without slowing the program much? The CPU has a <em>performance monitoring unit</em> with hardware counters for cycles, instructions retired, cache misses and branch mispredictions. perf programs a counter to raise an interrupt every few million cycles; on each interrupt the kernel records the instruction pointer, and with <code>-g</code> the call stack too. Functions that run for longer are interrupted more often, so the samples form a statistical picture of where the time is spent, at a cost of a few percent. The same counters explain <em>why</em> code is slow: <code>perf stat</code> divides instructions by cycles to give IPC. A tight loop on cached data reaches 3 or 4 instructions per cycle; code that waits on main memory can fall below 0.5, which means most of the CPU's time is spent waiting.
+</Callout>
+
+## <span class="sec-tag">The code</span>Measuring and speeding up
+
+The programs that time something print different numbers on every machine and every run, including when you run them here on Compiler Explorer's shared servers. The output shown with them is one run on an ordinary 4-core Linux machine; the comparisons, rather than the exact numbers, are what to look at.
+
+<Run title="1. A benchmark harness, and how benchmarks lie (your times will differ)" lang="cpp" check="skip">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+#include <vector>
+
+// An empty piece of assembly that claims to read the value: the optimiser must compute it.
+template <typename T>
+inline void do_not_optimize(const T &value) { asm volatile("" : : "r,m"(value) : "memory"); }
+
+template <typename F>
+void bench(const char *name, F f, int reps = 9) {
+    std::vector<double> ms;
+    for (int i = 0; i < reps; ++i) {
+        auto start = std::chrono::steady_clock::now();
+        f();
+        auto stop = std::chrono::steady_clock::now();
+        ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("%-30s min %7.3f   median %7.3f   max %7.3f ms\n", name, ms.front(), ms[ms.size() / 2], ms.back());
+}
+
+int main() {
+    std::vector<double> data(4'000'000);
+    std::iota(data.begin(), data.end(), 0.0);
+    double s1 = 0, s2 = 0;
+
+    bench("result never used", [&] {           // the optimiser may delete the whole loop
+        double s = 0;
+        for (double x : data) s += x * x;
+        (void)s;
+    });
+    bench("one running sum", [&] {
+        double s = 0;
+        for (double x : data) s += x * x;
+        do_not_optimize(s);
+        s1 = s;
+    });
+    bench("four running sums", [&] {            // four independent chains of additions
+        double a = 0, b = 0, c = 0, d = 0;
+        for (std::size_t i = 0; i < data.size(); i += 4) {
+            a += data[i] * data[i];
+            b += data[i + 1] * data[i + 1];
+            c += data[i + 2] * data[i + 2];
+            d += data[i + 3] * data[i + 3];
+        }
+        double s = (a + b) + (c + d);
+        do_not_optimize(s);
+        s2 = s;
+    });
+    std::printf("sums: %.6e and %.6e\n", s1, s2);
+}
+```
+
+```text
+result never used              min   0.000   median   0.000   max   0.000 ms
+one running sum                min  10.700   median  11.600   max  13.172 ms
+four running sums              min   1.629   median   1.826   max   2.649 ms
+sums: 2.133333e+19 and 2.133333e+19
+```
+
+</Run>
+
+The first line is a lie: the loop's result is thrown away, so the optimiser deleted it and the benchmark timed nothing. `do_not_optimize` stops that by pretending to read the value in assembly the compiler can't see into. The other two lines show something real. In "one running sum", every addition must wait for the previous one to finish, about 4 cycles each, because floating-point addition isn't associative and the compiler won't reorder it. Four independent sums let the CPU work on several additions at once, and the compiler can now also pack pairs of them into single SIMD instructions; together that makes it several times faster here, for the same work. The two sums agree to the 7 digits printed but not in the last bits, because the additions happen in a different order. The spread between min and max is why a single timing is never enough.
+
+<Run title="2. Caches, simulated: why order matters" lang="cpp">
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <list>
+#include <vector>
+
+// A model of a typical L1 data cache: 32 KB in 64-byte lines, 64 sets of 8 ways,
+// least-recently-used replacement. Real caches are similar, with more levels.
+class Cache {
+public:
+    void access(std::uintptr_t address) {
+        std::uintptr_t line = address / 64;
+        auto &set = sets_[line % 64];                  // each line can only live in one set
+        for (auto it = set.begin(); it != set.end(); ++it)
+            if (*it == line) { set.splice(set.begin(), set, it); ++hits_; return; }
+        ++misses_;
+        set.push_front(line);
+        if (set.size() > 8) set.pop_back();            // evict the least recently used line
+    }
+    void report(const char *name) const {
+        long total = hits_ + misses_;
+        std::printf("%-36s %7ld reads %7ld misses  %5.1f%% hits\n", name, total, misses_, 100.0 * hits_ / total);
+    }
+private:
+    std::vector<std::list<std::uintptr_t>> sets_ = std::vector<std::list<std::uintptr_t>>(64);
+    long hits_ = 0, misses_ = 0;
+};
+
+int main() {
+    const std::uintptr_t n = 512;                      // a 512 x 512 matrix of 4-byte ints
+
+    Cache rows;
+    for (std::uintptr_t i = 0; i < n; ++i)
+        for (std::uintptr_t j = 0; j < n; ++j) rows.access((i * n + j) * 4);
+    rows.report("matrix, row by row");
+
+    Cache cols;
+    for (std::uintptr_t j = 0; j < n; ++j)
+        for (std::uintptr_t i = 0; i < n; ++i) cols.access((i * n + j) * 4);
+    cols.report("matrix, column by column");
+
+    Cache padded;                                      // rows padded from 512 to 528 ints
+    const std::uintptr_t stride = 528;
+    for (std::uintptr_t j = 0; j < n; ++j)
+        for (std::uintptr_t i = 0; i < n; ++i) padded.access((i * stride + j) * 4);
+    padded.report("column by column, rows padded");
+
+    const std::uintptr_t particles = 100'000;
+    Cache aos, soa;
+    for (std::uintptr_t p = 0; p < particles; ++p) aos.access(p * 32);   // x in a 32-byte struct
+    for (std::uintptr_t p = 0; p < particles; ++p) soa.access(p * 4);    // x in its own array
+    aos.report("sum of x, array of 32-byte structs");
+    soa.report("sum of x, array of floats");
+
+    Cache list;                                        // the same 100,000 nodes, visited in a scattered order
+    std::uint32_t s = 1;
+    for (std::uintptr_t p = 0; p < particles; ++p) {
+        s = s * 1664525u + 1013904223u;
+        list.access((s % particles) * 32);
+    }
+    list.report("linked list, nodes scattered");
+}
+```
+
+```text
+matrix, row by row                    262144 reads   16384 misses   93.8% hits
+matrix, column by column              262144 reads  262144 misses    0.0% hits
+column by column, rows padded         262144 reads   16384 misses   93.8% hits
+sum of x, array of 32-byte structs    100000 reads   50000 misses   50.0% hits
+sum of x, array of floats             100000 reads    6250 misses   93.8% hits
+linked list, nodes scattered          100000 reads   98986 misses    1.0% hits
+```
+
+</Run>
+
+Row by row, each 64-byte line holds 16 ints, so one read in 16 misses. Column by column, every read is in a different line, and since a row is exactly 2048 bytes, all the lines of one column fall into just 2 of the 64 sets: the cache holds only 16 of them, and every single read misses. Padding each row by 16 ints (64 bytes) spreads a column's lines across every set, and the column walk becomes as cache-friendly as the row walk. That's a *conflict miss*, fixed without changing the loop. The particle lines show the AoS-versus-SoA picture from the figure: 8 times fewer misses when x values sit together. The scattered linked list is the worst case, because no two consecutive nodes share a line.
+
+<Run title="3. The same effects in real time (your times will differ)" lang="cpp" check="skip">
+
+```cpp
+#include <chrono>
+#include <cstdio>
+#include <vector>
+
+template <typename F>
+double best_ms(F f) {
+    double best = 1e9;
+    for (int r = 0; r < 5; ++r) {
+        auto a = std::chrono::steady_clock::now();
+        f();
+        auto b = std::chrono::steady_clock::now();
+        best = std::min(best, std::chrono::duration<double, std::milli>(b - a).count());
+    }
+    return best;
+}
+
+struct Particle { float x, y, z, vx, vy, vz, mass; int id; };   // 32 bytes
+
+int main() {
+    const std::size_t n = 2048;                         // 16 MB of ints: bigger than the caches
+    std::vector<int> m(n * n, 1), padded(n * (n + 16), 1);
+    long sum = 0;
+    double row = best_ms([&] { for (std::size_t i = 0; i < n; ++i) for (std::size_t j = 0; j < n; ++j) sum += m[i * n + j]; });
+    double col = best_ms([&] { for (std::size_t j = 0; j < n; ++j) for (std::size_t i = 0; i < n; ++i) sum += m[i * n + j]; });
+    double pad = best_ms([&] { for (std::size_t j = 0; j < n; ++j) for (std::size_t i = 0; i < n; ++i) sum += padded[i * (n + 16) + j]; });
+    std::printf("matrix row by row       %7.2f ms\n", row);
+    std::printf("matrix column by column %7.2f ms  (%.1fx slower)\n", col, col / row);
+    std::printf("column, padded rows     %7.2f ms  (%.1fx slower)\n", pad, pad / row);
+
+    const std::size_t count = 4'000'000;
+    std::vector<Particle> aos(count, Particle{1, 2, 3, 0, 0, 0, 1, 0});
+    std::vector<float> xs(count, 1.0f);
+    float fx = 0;
+    double t_aos = best_ms([&] { for (const auto &p : aos) fx += p.x; });
+    double t_soa = best_ms([&] { for (float x : xs) fx += x; });
+    std::printf("sum of x, array of structs %6.2f ms\n", t_aos);
+    std::printf("sum of x, array of floats  %6.2f ms  (%.1fx faster)\n", t_soa, t_aos / t_soa);
+    std::printf("(checks: %ld %.0f)\n", sum, static_cast<double>(fx));
+}
+```
+
+```text
+matrix row by row          1.25 ms
+matrix column by column   38.18 ms  (30.7x slower)
+column, padded rows       18.22 ms  (14.6x slower)
+sum of x, array of structs  10.47 ms
+sum of x, array of floats    4.51 ms  (2.3x faster)
+(checks: 62914560 16777216)
+```
+
+</Run>
+
+Real hardware agrees with the model. Walking down the columns is many times slower than walking along the rows, even though both read exactly the same 4 million ints, and padding each row by 64 bytes recovers part of the loss. (The prefetcher can follow a fixed stride, which is why the padded version isn't as bad as the model's pure miss count suggests, and why it can't match the row walk either: every read still needs a different line.) The struct-of-arrays sum reads 16 MB instead of 128 MB, and it shows. The "checks" line uses the sums so that the optimiser can't delete the loops.
+
+<Run title="4. Counting allocations" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <format>
+#include <iterator>
+#include <map>
+#include <memory_resource>
+#include <new>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Replacing the global operator new lets us count every heap allocation in the program.
+static long g_allocs = 0;
+void *operator new(std::size_t n) {
+    ++g_allocs;
+    if (void *p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+
+volatile std::size_t sink;                              // results go here, so nothing is optimised away
+
+template <typename F>
+void count(const char *name, F f) {
+    long before = g_allocs;
+    f();
+    long n = g_allocs - before;
+    std::printf("%-46s %5ld allocation%s\n", name, n, n == 1 ? "" : "s");
+}
+
+int main() {
+    count("push_back 1000 ints", [] {
+        std::vector<int> v;
+        for (int i = 0; i < 1000; ++i) v.push_back(i);
+        sink = v.size();
+    });
+    count("reserve(1000), then push_back 1000 ints", [] {
+        std::vector<int> v;
+        v.reserve(1000);
+        for (int i = 0; i < 1000; ++i) v.push_back(i);
+        sink = v.size();
+    });
+    count("1000 formatted lines kept in a vector", [] {
+        std::vector<std::string> lines;
+        for (int i = 0; i < 1000; ++i) lines.push_back(std::format("customer-number-{:06}", i));
+        sink = lines.size();
+    });
+    count("1000 lines through one reused buffer", [] {
+        std::string line;
+        std::size_t total = 0;
+        for (int i = 0; i < 1000; ++i) {
+            line.clear();                               // keeps the capacity
+            std::format_to(std::back_inserter(line), "customer-number-{:06}", i);
+            total += line.size();
+        }
+        sink = total;
+    });
+    count("std::map with 1000 entries", [] {
+        std::map<int, int> m;
+        for (int i = 0; i < 1000; ++i) m[i] = i * i;
+        sink = m.size();
+    });
+    count("sorted vector of 1000 pairs, reserved", [] {
+        std::vector<std::pair<int, int>> v;
+        v.reserve(1000);
+        for (int i = 0; i < 1000; ++i) v.emplace_back(i, i * i);
+        sink = v.size();
+    });
+    count("pmr::vector of 1000 ints in a stack buffer", [] {
+        std::byte buffer[16384];
+        std::pmr::monotonic_buffer_resource arena(buffer, sizeof buffer, std::pmr::null_memory_resource());
+        std::pmr::vector<int> v(&arena);
+        for (int i = 0; i < 1000; ++i) v.push_back(i);
+        sink = v.size();
+    });
+}
+```
+
+```text
+push_back 1000 ints                               11 allocations
+reserve(1000), then push_back 1000 ints            1 allocation
+1000 formatted lines kept in a vector           1011 allocations
+1000 lines through one reused buffer               1 allocation
+std::map with 1000 entries                      1000 allocations
+sorted vector of 1000 pairs, reserved              1 allocation
+pmr::vector of 1000 ints in a stack buffer         0 allocations
+```
+
+</Run>
+
+A vector that grows one element at a time reallocates each time it doubles: 1, 2, 4 and so on up to 1024, which is 11 allocations and 10 copies of everything so far. `reserve` makes it one. Each 22-character line is too long for the small string optimisation, so storing 1000 of them costs 1000 allocations plus the vector's own growth; if you only need each line briefly, one reused buffer costs a single allocation in total. A `std::map` allocates a node per entry, which is also why iterating over it chases pointers. The last line allocates nothing on the heap: the `pmr::vector` takes its memory from a 16 KB array on the stack, and `null_memory_resource` makes it throw rather than quietly fall back to `new` if the buffer runs out.
+
+<Run title="5. The small buffer optimisation" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <new>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+static long g_allocs = 0;
+void *operator new(std::size_t n) {
+    ++g_allocs;
+    if (void *p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+volatile std::size_t sink;
+
+// Holds up to N elements inside the object; only allocates when it grows past N.
+template <typename T, std::size_t N>
+class SmallVector {
+    static_assert(std::is_trivially_copyable_v<T>, "this simple version handles plain types only");
+public:
+    void push_back(const T &v) {
+        if (size_ < N) { inline_[size_++] = v; return; }
+        if (size_ == N) {                                  // first overflow: move everything to the heap
+            heap_.reserve(2 * N);
+            heap_.assign(inline_.begin(), inline_.end());
+        }
+        heap_.push_back(v);
+        ++size_;
+    }
+    const T &operator[](std::size_t i) const { return size_ <= N ? inline_[i] : heap_[i]; }
+    std::size_t size() const { return size_; }
+private:
+    std::array<T, N> inline_{};
+    std::vector<T> heap_;
+    std::size_t size_ = 0;
+};
+
+int main() {
+    std::printf("sizeof(std::string) = %zu, an empty string can hold %zu characters\n",
+                sizeof(std::string), std::string().capacity());
+    for (std::size_t len : {7, 15, 16, 40}) {
+        long before = g_allocs;
+        std::string s(len, 'a');
+        sink = s.size();
+        std::printf("  a string of %2zu characters: %ld allocation(s)\n", len, g_allocs - before);
+    }
+
+    std::printf("sizeof(SmallVector<int, 8>) = %zu\n", sizeof(SmallVector<int, 8>));
+    for (int count : {8, 9, 16, 17}) {
+        long before = g_allocs;
+        SmallVector<int, 8> v;
+        for (int i = 0; i < count; ++i) v.push_back(i * i);
+        sink = v[v.size() - 1];
+        std::printf("  %2d elements: %ld allocation(s)\n", count, g_allocs - before);
+    }
+
+    int counter = 0;
+    std::array<char, 64> table{};
+    long before = g_allocs;
+    std::function<void()> small = [&counter] { ++counter; };              // one pointer: stored inline
+    long after_small = g_allocs;
+    std::function<void()> big = [table, &counter] { counter += table[0]; }; // 72 bytes: on the heap
+    std::printf("std::function holding a lambda with one reference: %ld allocation(s)\n", after_small - before);
+    std::printf("std::function holding a lambda with a 64-byte copy: %ld allocation(s)\n", g_allocs - after_small);
+    small();
+    big();
+    sink = static_cast<std::size_t>(counter);
+}
+```
+
+```text
+sizeof(std::string) = 32, an empty string can hold 15 characters
+  a string of  7 characters: 0 allocation(s)
+  a string of 15 characters: 0 allocation(s)
+  a string of 16 characters: 1 allocation(s)
+  a string of 40 characters: 1 allocation(s)
+sizeof(SmallVector<int, 8>) = 64
+   8 elements: 0 allocation(s)
+   9 elements: 1 allocation(s)
+  16 elements: 1 allocation(s)
+  17 elements: 2 allocation(s)
+std::function holding a lambda with one reference: 0 allocation(s)
+std::function holding a lambda with a 64-byte copy: 1 allocation(s)
+```
+
+</Run>
+
+A `std::string` object is 32 bytes on 64-bit Linux, and when the text fits in 15 characters plus the terminating `'\0'`, it's stored in those bytes and never touches the heap. One more character and it allocates. Most strings in real programs, such as names, keys and short labels, are small, so this optimisation saves a large share of all allocations. `SmallVector<int, 8>` makes the same trade explicitly: it's 64 bytes instead of a `std::vector`'s 24, and up to 8 elements cost nothing. The `std::function` lines show that type erasure (C++ 14) has the same optimisation: a lambda holding one reference fits inside, while one that copies a 64-byte array needs the heap.
+
+<Run title="6. Branches the CPU can't predict (your times will differ)" lang="cpp" check="skip">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+// Copy the bytes that are at least 128 into out, and return how many there were.
+std::size_t keep_big(const std::vector<std::uint8_t> &in, std::vector<std::uint8_t> &out) {
+    std::size_t n = 0;
+    for (auto x : in)
+        if (x >= 128) out[n++] = x;                 // a branch the CPU has to guess
+    return n;
+}
+
+std::size_t keep_big_branchless(const std::vector<std::uint8_t> &in, std::vector<std::uint8_t> &out) {
+    std::size_t n = 0;
+    for (auto x : in) {
+        out[n] = x;                                 // always write...
+        n += (x >= 128);                            // ...but only advance when it counts
+    }
+    return n;
+}
+
+template <typename F>
+void bench(const char *name, F f, const std::vector<std::uint8_t> &in, std::vector<std::uint8_t> &out) {
+    double best = 1e9;
+    std::size_t kept = 0;
+    for (int r = 0; r < 5; ++r) {
+        auto a = std::chrono::steady_clock::now();
+        kept = f(in, out);
+        auto b = std::chrono::steady_clock::now();
+        best = std::min(best, std::chrono::duration<double, std::milli>(b - a).count());
+    }
+    std::printf("%-30s kept %8zu   %7.2f ms\n", name, kept, best);
+}
+
+int main() {
+    std::vector<std::uint8_t> data(1 << 24), out(data.size());
+    std::mt19937 rng(42);
+    for (auto &x : data) x = static_cast<std::uint8_t>(rng());
+
+    bench("random data, branch", keep_big, data, out);
+    bench("random data, branchless", keep_big_branchless, data, out);
+    std::sort(data.begin(), data.end());
+    bench("sorted data, branch", keep_big, data, out);
+    bench("sorted data, branchless", keep_big_branchless, data, out);
+}
+```
+
+```text
+random data, branch            kept  8388577     68.96 ms
+random data, branchless        kept  8388577      6.33 ms
+sorted data, branch            kept  8388577      6.09 ms
+sorted data, branchless        kept  8388577      6.07 ms
+```
+
+</Run>
+
+With random bytes the branch goes each way half the time with no pattern, so the CPU guesses wrong about every other time and throws away work each time. Sort the same data and the branch goes one way for the first half and the other way for the second; the predictor gets nearly every guess right and the loop runs many times faster, doing exactly the same work. The branchless version doesn't care about the order: it always writes and advances the count by 0 or 1, turning a guess into arithmetic. Don't do this everywhere. Most branches are predictable, the compiler already turns simple ones into conditional moves, and a branchless rewrite can be slower when it does more work than the branch it replaces. Measure.
+
+<Run title="7. The algorithm comes first" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <unordered_map>
+#include <vector>
+
+std::vector<std::uint32_t> make_ids(std::size_t n) {
+    std::vector<std::uint32_t> ids(n);
+    std::uint32_t s = 12345;
+    for (auto &id : ids) { s = s * 1664525u + 1013904223u; id = s % 1'000'000u; }   // some ids repeat
+    return ids;
+}
+
+int main() {
+    const auto ids = make_ids(20'000);
+
+    // 1. Compare every pair: n(n-1)/2 comparisons
+    long long work1 = 0, pairs1 = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        for (std::size_t j = i + 1; j < ids.size(); ++j) { ++work1; pairs1 += ids[i] == ids[j]; }
+
+    // 2. Sort a copy, then equal ids are next to each other
+    long long work2 = 0, pairs2 = 0;
+    auto sorted = ids;
+    std::sort(sorted.begin(), sorted.end(), [&](auto a, auto b) { ++work2; return a < b; });
+    for (std::size_t i = 0; i < sorted.size();) {
+        std::size_t j = i;
+        while (j < sorted.size() && sorted[j] == sorted[i]) { ++j; ++work2; }
+        long long run = static_cast<long long>(j - i);
+        pairs2 += run * (run - 1) / 2;
+        i = j;
+    }
+
+    // 3. Count with a hash table: one lookup per id
+    long long work3 = 0, pairs3 = 0;
+    std::unordered_map<std::uint32_t, long long> seen;
+    seen.reserve(ids.size());
+    for (auto id : ids) { ++work3; pairs3 += seen[id]++; }
+
+    std::printf("pairs with the same id: %lld, %lld, %lld\n", pairs1, pairs2, pairs3);
+    std::printf("every pair:      %11lld comparisons\n", work1);
+    std::printf("sort, then scan: %11lld comparisons  (%.0fx less work)\n", work2, double(work1) / double(work2));
+    std::printf("hash table:      %11lld lookups      (%.0fx less work)\n", work3, double(work1) / double(work3));
+}
+```
+
+```text
+pairs with the same id: 184, 184, 184
+every pair:        199990000 comparisons
+sort, then scan:      373897 comparisons  (535x less work)
+hash table:            20000 lookups      (10000x less work)
+```
+
+</Run>
+
+All three find the same pairs, but the nested loop does about 200 million comparisons, sorting does a few hundred thousand, and the hash table does 20,000 lookups. No amount of cache tuning makes 200 million operations competitive with 370,000; this is the "better algorithm" in the three ideas. Counting operations, as here, is also a measurement that doesn't vary between machines. Notice too that the hash table isn't automatically the winner: each lookup costs more than a comparison and jumps around memory, so for some sizes sort-then-scan is faster in practice. That's exercise 3's kind of question, and a benchmark answers it.
+
+## <span class="sec-tag">Build it</span>Speed up a particle simulation, and prove it
+
+The project starts from a first draft that looks reasonable in object-oriented style: each particle is a heap-allocated object holding its physics data next to a name and tags, and each step first collects the live particles into a fresh vector. Then it's rewritten twice, once as a plain vector of structs and once as a struct of arrays holding only the hot data. All three versions must produce exactly the same result, which the checksum proves; the benchmark then shows what each change bought.
+
+<Run title="8. Project: three versions of a particle simulation (your times will differ)" lang="cpp" check="skip">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <format>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+constexpr int N = 200'000;
+constexpr int STEPS = 50;
+constexpr float DT = 0.01f;
+
+struct Start { float x, y, z, vx, vy, vz; };
+
+std::vector<Start> make_start() {                    // the same starting state for every version
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> pos(0.f, 100.f), vel(-5.f, 5.f);
+    std::vector<Start> s(N);
+    for (auto &p : s) p = {pos(rng), pos(rng), pos(rng), vel(rng), vel(rng), vel(rng)};
+    return s;
+}
+
+// The physics, written once so every version does exactly the same arithmetic
+inline void step_one(float &x, float &y, float &z, float vx, float &vy, float vz) {
+    vy -= 9.81f * DT;
+    x += vx * DT;
+    y += vy * DT;
+    z += vz * DT;
+    if (y < 0.f) { y = -y; vy = -vy * 0.8f; }       // bounce off the floor, losing some energy
+}
+
+// ---------- version 1: objects on the heap, hot and cold data mixed ----------
+struct Particle {
+    std::string name;
+    float x, y, z, vx, vy, vz;
+    float mass = 1.f;
+    bool alive = true;
+    std::vector<std::string> tags;
+};
+
+struct World1 {
+    std::vector<std::unique_ptr<Particle>> ps;
+    explicit World1(const std::vector<Start> &s) : ps(N) {
+        std::vector<int> order(N);
+        std::iota(order.begin(), order.end(), 0);
+        std::shuffle(order.begin(), order.end(), std::mt19937(7));   // objects end up scattered in memory
+        for (int i : order) {
+            const auto &p = s[static_cast<std::size_t>(i)];
+            ps[static_cast<std::size_t>(i)] = std::make_unique<Particle>(
+                Particle{std::format("dust-particle-{:06}", i), p.x, p.y, p.z, p.vx, p.vy, p.vz, 1.f, true, {}});
+        }
+    }
+    void step() {
+        std::vector<Particle *> live;                 // a new vector every step
+        for (auto &p : ps) if (p->alive) live.push_back(p.get());
+        for (Particle *p : live) step_one(p->x, p->y, p->z, p->vx, p->vy, p->vz);
+    }
+    double checksum() const { double c = 0; for (auto &p : ps) c += p->x + p->y + p->z; return c; }
+};
+
+// ---------- version 2: one contiguous vector of the same structs ----------
+struct World2 {
+    std::vector<Particle> ps;
+    explicit World2(const std::vector<Start> &s) {
+        ps.reserve(N);
+        for (int i = 0; i < N; ++i) {
+            const auto &p = s[static_cast<std::size_t>(i)];
+            ps.push_back(Particle{std::format("dust-particle-{:06}", i), p.x, p.y, p.z, p.vx, p.vy, p.vz, 1.f, true, {}});
+        }
+    }
+    void step() { for (auto &p : ps) if (p.alive) step_one(p.x, p.y, p.z, p.vx, p.vy, p.vz); }
+    double checksum() const { double c = 0; for (auto &p : ps) c += p.x + p.y + p.z; return c; }
+};
+
+// ---------- version 3: struct of arrays, hot data only ----------
+struct World3 {
+    std::vector<float> x, y, z, vx, vy, vz;           // what the step touches
+    std::vector<std::string> names;                   // cold data lives elsewhere
+    explicit World3(const std::vector<Start> &s) {
+        for (auto *v : {&x, &y, &z, &vx, &vy, &vz}) v->resize(N);
+        names.reserve(N);
+        for (std::size_t i = 0; i < N; ++i) {
+            x[i] = s[i].x; y[i] = s[i].y; z[i] = s[i].z;
+            vx[i] = s[i].vx; vy[i] = s[i].vy; vz[i] = s[i].vz;
+            names.push_back(std::format("dust-particle-{:06}", i));
+        }
+    }
+    void step() { for (std::size_t i = 0; i < N; ++i) step_one(x[i], y[i], z[i], vx[i], vy[i], vz[i]); }
+    double checksum() const { double c = 0; for (std::size_t i = 0; i < N; ++i) c += x[i] + y[i] + z[i]; return c; }
+};
+
+template <typename World>
+std::pair<double, double> run(const std::vector<Start> &start) {
+    std::vector<double> ms;
+    double check = 0;
+    for (int rep = 0; rep < 5; ++rep) {
+        World w(start);                               // setup isn't timed
+        auto a = std::chrono::steady_clock::now();
+        for (int s = 0; s < STEPS; ++s) w.step();
+        auto b = std::chrono::steady_clock::now();
+        ms.push_back(std::chrono::duration<double, std::milli>(b - a).count());
+        check = w.checksum();
+    }
+    std::sort(ms.begin(), ms.end());
+    return {ms[ms.size() / 2], check};
+}
+
+int main() {
+    const auto start = make_start();
+    auto [t1, c1] = run<World1>(start);
+    auto [t2, c2] = run<World2>(start);
+    auto [t3, c3] = run<World3>(start);
+
+    std::printf("%d particles, %d steps, median of 5 runs\n\n", N, STEPS);
+    std::printf("version                          ms   speed-up   checksum\n");
+    std::printf("1. heap objects, scattered  %7.1f   %6.1fx   %.4f\n", t1, 1.0, c1);
+    std::printf("2. vector of structs        %7.1f   %6.1fx   %.4f\n", t2, t1 / t2, c2);
+    std::printf("3. struct of arrays         %7.1f   %6.1fx   %.4f\n", t3, t1 / t3, c3);
+    std::printf("\nidentical results: %s\n", (c1 == c2 && c2 == c3) ? "yes" : "NO");
+    std::printf("bytes per particle the step walks through: %zu, %zu, %zu\n",
+                sizeof(Particle) + sizeof(void *), sizeof(Particle), 6 * sizeof(float));
+}
+```
+
+```text
+200000 particles, 50 steps, median of 5 runs
+
+version                          ms   speed-up   checksum
+1. heap objects, scattered    140.5      1.0x   29751390.5970
+2. vector of structs           43.9      3.2x   29751390.5970
+3. struct of arrays            18.0      7.8x   29751390.5970
+
+identical results: yes
+bytes per particle the step walks through: 96, 88, 24
+```
+
+</Run>
+
+The three checksums are identical to the last digit, so the rewrites changed nothing about the physics, only how fast it runs. Version 1 is slow for three reasons that compound: every particle is a separate allocation in a scattered order, so the step chases pointers all over the heap; each step allocates and fills a vector of 200,000 pointers; and each 88-byte object brings a name and an empty tag list into the cache along with the 24 bytes that the physics needs. Version 2 removes the pointer chasing and the per-step allocation. Version 3 streams through six float arrays and nothing else, so it touches about a quarter of version 2's memory and the compiler can vectorise the loop.
+
+To find problems like these in your own code, profile before rewriting. On Linux, build with `-O2 -g` and start with the whole-program counters:
+
+```text
+perf stat -e task-clock,cycles,instructions,cache-misses,branch-misses ./particles
+perf record -g ./particles
+perf report
+```
+
+`perf stat` gives the instructions per cycle and the number of cache misses; a low IPC with many cache misses points at memory layout, as in version 1. `perf report` lists functions by the share of samples they received and lets you drill into the annotated assembly of the hottest one. Without perf, Valgrind's cache simulator gives exact counts for any program, at the cost of running it much more slowly:
+
+```text
+valgrind --tool=cachegrind ./particles
+cg_annotate cachegrind.out.<pid>
+```
+
+For a benchmark you keep in the repository, Google Benchmark does the repetitions and statistics, and its `DoNotOptimize` is the barrier from program 1:
+
+```cpp
+#include <benchmark/benchmark.h>
+
+static void BM_StepSoA(benchmark::State &state) {
+    World3 w(make_start());
+    for (auto _ : state) {
+        w.step();
+        benchmark::DoNotOptimize(w.y.data());
+    }
+    state.SetItemsProcessed(state.iterations() * N);   // reports particles per second
+}
+BENCHMARK(BM_StepSoA)->Unit(benchmark::kMillisecond);
+BENCHMARK_MAIN();
+```
+
+Things to notice:
+
+- **Correctness is checked before speed.** A faster version that gives a different answer is a bug, so every version computes the same checksum, and the program says whether they match.
+- **Setup is outside the timed region.** Building the world allocates 200,000 strings in every version; including it would hide the difference in the step itself.
+- **The biggest win wasn't clever.** Version 2 is just "store the objects in a vector and don't build a new list every step". Version 3's layout is the data-oriented step, and it's worth it only because this loop is the hot spot.
+- **The numbers are evidence, not decoration.** "SoA is faster" is a claim; "the median of 5 runs went from this to that on this machine, with identical output" is a result someone else can check.
+
+## Check yourself
+
+<Quiz q={[
+{q:"A function takes 20% of a program's run time. You make it 4 times faster. Roughly how much faster is the whole program?", o:["4 times","About 1.18 times","About 1.8 times","Exactly 1.2 times"], a:1, w:"Amdahl's law: 1 / (0.8 + 0.2 / 4) = 1 / 0.85, about 1.18. The other 80% didn't change."},
+{q:"Your benchmark reports that a loop over 10 million elements takes 0.000 ms. What is the most likely explanation?", o:["The CPU is extremely fast","The loop's result is never used, so the optimiser removed the loop","The clock is broken","The data fit in L1 cache"], a:1, w:"Use the result, for example with a do_not_optimize barrier, so the compiler has to do the work."},
+{q:"Why does summing the x field of an array of 32-byte structs read more memory than summing an array of floats?", o:["Structs are stored in a slower kind of memory","Memory is fetched in 64-byte lines, and each line of structs holds only 2 x values instead of 16","The compiler can't add struct fields","Floats are smaller than ints"], a:1, w:"The other 28 bytes of each struct come along in the same lines whether the loop needs them or not."},
+{q:"Which change avoids heap allocations when building many short-lived formatted strings in a loop?", o:["Using std::list instead of std::vector","Reusing one std::string buffer: clear() it each time, which keeps its capacity","Calling shrink_to_fit after each string","Making the strings const"], a:1, w:"After the first iteration the buffer is already big enough, so later iterations don't allocate at all."},
+{q:"Filtering random bytes with an if statement is slow, but the same code on sorted data is several times faster. Why?", o:["Sorted data uses less memory","The branch becomes predictable, so the CPU stops throwing away work on wrong guesses","Sorting removes half the data","The compiler skips sorted data"], a:1, w:"On sorted data the branch goes one way for a long stretch, then the other way, so the predictor is almost always right."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Hot/cold splitting, counted
+
+A `Customer` record holds an id, a balance, a 64-character name, a 96-character address and some flags. A nightly job sums every customer's balance. Split the record into a hot part (id and balance) and a cold part, and count how many 64-byte cache lines the job touches for 100,000 customers in each layout. Check that both give the same total.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Lines touched before and after splitting" lang="cpp">
+
+```cpp
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+struct Customer {                                   // everything together
+    std::uint64_t id;
+    double balance;
+    char name[64];
+    char address[96];
+    std::uint32_t flags;
+};
+
+struct CustomerHot { std::uint64_t id; double balance; };          // what the nightly job reads
+struct CustomerCold { char name[64]; char address[96]; std::uint32_t flags; };
+
+// Count the distinct 64-byte lines a pass touches when it reads one field of each record
+long lines_touched(std::size_t records, std::size_t record_size, std::size_t field_offset, std::size_t field_size) {
+    long lines = 0;
+    std::size_t last = SIZE_MAX;
+    for (std::size_t i = 0; i < records; ++i) {
+        std::size_t first_byte = i * record_size + field_offset;
+        for (std::size_t line = first_byte / 64; line <= (first_byte + field_size - 1) / 64; ++line)
+            if (line != last) { ++lines; last = line; }
+    }
+    return lines;
+}
+
+int main() {
+    const std::size_t n = 100'000;
+    std::vector<Customer> all(n);
+    std::vector<CustomerHot> hot(n);
+    std::vector<CustomerCold> cold(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        double b = static_cast<double>((i * 37) % 5000);
+        all[i] = Customer{i, b, {}, {}, 0};
+        hot[i] = CustomerHot{i, b};
+    }
+
+    double t1 = 0, t2 = 0;
+    for (const auto &c : all) t1 += c.balance;
+    for (const auto &c : hot) t2 += c.balance;
+
+    long l1 = lines_touched(n, sizeof(Customer), offsetof(Customer, balance), sizeof(double));
+    long l2 = lines_touched(n, sizeof(CustomerHot), offsetof(CustomerHot, balance), sizeof(double));
+    std::printf("sizeof(Customer) = %zu, sizeof(CustomerHot) = %zu, sizeof(CustomerCold) = %zu\n",
+                sizeof(Customer), sizeof(CustomerHot), sizeof(CustomerCold));
+    std::printf("all in one:  total %.0f, %ld lines = %.1f MB read\n", t1, l1, l1 * 64 / 1e6);
+    std::printf("hot only:    total %.0f, %ld lines = %.1f MB read\n", t2, l2, l2 * 64 / 1e6);
+    std::printf("the split layout reads %.1fx less memory\n", double(l1) / double(l2));
+    std::printf("(cold data kept separately: %zu records)\n", cold.size());
+}
+```
+
+```text
+sizeof(Customer) = 184, sizeof(CustomerHot) = 16, sizeof(CustomerCold) = 164
+all in one:  total 249950000, 100000 lines = 6.4 MB read
+hot only:    total 249950000, 25000 lines = 1.6 MB read
+the split layout reads 4.0x less memory
+(cold data kept separately: 100000 records)
+```
+
+</Run>
+
+Each `Customer` is 184 bytes, so every balance is in a different line and the job drags in 6.4 MB of names and addresses it never looks at. The hot records are 16 bytes, four to a line, so the same job touches 25,000 lines instead of 100,000. Keeping the cold part in a parallel array indexed the same way keeps the data together in the program's logic while separating it in memory.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A linked list with fewer allocations
+
+`std::list` allocates every node separately. Build a list of 10,000 ints three ways: a plain `std::list`, a `std::pmr::list` using a `monotonic_buffer_resource`, and one using an `unsynchronized_pool_resource`. Count the global allocations of each with the counting `operator new` from program 4, and check that the three lists hold the same sum.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Counting the allocations of three lists" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <list>
+#include <memory_resource>
+#include <new>
+#include <numeric>
+
+static long g_allocs = 0;
+void *operator new(std::size_t n) {
+    ++g_allocs;
+    if (void *p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+void *operator new(std::size_t n, std::align_val_t al) {      // memory resources ask for aligned memory
+    ++g_allocs;
+    auto a = static_cast<std::size_t>(al);
+    if (void *p = std::aligned_alloc(a, (n + a - 1) / a * a)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void *p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+
+template <typename List>
+long long fill(List &l) {
+    for (int i = 1; i <= 10'000; ++i) l.push_back(i);
+    return std::accumulate(l.begin(), l.end(), 0LL);
+}
+
+int main() {
+    long before = g_allocs;
+    long long s1;
+    { std::list<int> l; s1 = fill(l); }
+    long plain = g_allocs - before;
+
+    before = g_allocs;
+    long long s2;
+    {
+        std::pmr::monotonic_buffer_resource arena;          // grows in ever-bigger blocks from new
+        std::pmr::list<int> l(&arena);
+        s2 = fill(l);
+    }
+    long mono = g_allocs - before;
+
+    before = g_allocs;
+    long long s3;
+    {
+        std::pmr::unsynchronized_pool_resource pool;        // reuses freed nodes, single thread only
+        std::pmr::list<int> l(&pool);
+        s3 = fill(l);
+    }
+    long pooled = g_allocs - before;
+
+    std::printf("sums: %lld %lld %lld\n", s1, s2, s3);
+    std::printf("std::list:                         %5ld allocations\n", plain);
+    std::printf("pmr::list, monotonic buffer:       %5ld allocations\n", mono);
+    std::printf("pmr::list, unsynchronized pool:    %5ld allocations\n", pooled);
+}
+```
+
+```text
+sums: 50005000 50005000 50005000
+std::list:                         10000 allocations
+pmr::list, monotonic buffer:          12 allocations
+pmr::list, unsynchronized pool:       10 allocations
+```
+
+</Run>
+
+The plain list calls `operator new` once per node. The monotonic resource asks for a block, carves nodes out of it, and asks for a bigger block when it runs out, so about a dozen calls cover all 10,000 nodes and they end up next to each other in memory, which also helps the traversal. It never frees anything until the resource is destroyed, which is ideal for data built up and thrown away together. The pool resource keeps free lists of fixed-size chunks, so it also suits containers whose elements come and go. Neither is thread-safe; `synchronized_pool_resource` is the version with a lock.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Which lookup structure is fastest?
+
+Look up 1 million random keys among 100,000 stored keys using `std::map`, `std::unordered_map`, and a sorted `std::vector` searched with `std::lower_bound`. Benchmark each fairly: the same keys, the same queries, a checksum to prove they agree, and the median of several runs. Then try 1,000 stored keys instead and see whether the ranking changes.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Map, hash table or sorted vector? (your times will differ)" lang="cpp" check="skip">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <random>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+template <typename F>
+std::pair<double, long long> bench(F f) {
+    std::vector<double> ms;
+    long long check = 0;
+    for (int r = 0; r < 7; ++r) {
+        auto a = std::chrono::steady_clock::now();
+        check = f();
+        auto b = std::chrono::steady_clock::now();
+        ms.push_back(std::chrono::duration<double, std::milli>(b - a).count());
+    }
+    std::sort(ms.begin(), ms.end());
+    return {ms[ms.size() / 2], check};
+}
+
+void compare(std::size_t stored) {
+    std::mt19937 rng(99);
+    std::vector<std::uint32_t> keys(stored);
+    for (auto &k : keys) k = rng() % (stored * 4);
+    std::vector<std::uint32_t> queries(1'000'000);
+    for (auto &q : queries) q = rng() % (stored * 4);    // about a quarter of them are found
+
+    std::map<std::uint32_t, int> tree;
+    std::unordered_map<std::uint32_t, int> hash;
+    std::vector<std::pair<std::uint32_t, int>> flat;
+    for (auto k : keys) { tree[k] = static_cast<int>(k % 100); hash[k] = static_cast<int>(k % 100); }
+    flat.assign(tree.begin(), tree.end());              // already sorted, duplicates removed
+
+    auto [t1, c1] = bench([&] { long long s = 0; for (auto q : queries) if (auto it = tree.find(q); it != tree.end()) s += it->second; return s; });
+    auto [t2, c2] = bench([&] { long long s = 0; for (auto q : queries) if (auto it = hash.find(q); it != hash.end()) s += it->second; return s; });
+    auto [t3, c3] = bench([&] {
+        long long s = 0;
+        for (auto q : queries) {
+            auto it = std::lower_bound(flat.begin(), flat.end(), q, [](const auto &e, std::uint32_t v) { return e.first < v; });
+            if (it != flat.end() && it->first == q) s += it->second;
+        }
+        return s;
+    });
+    std::printf("%zu stored keys, 1,000,000 lookups (checksums %s)\n", stored, (c1 == c2 && c2 == c3) ? "agree" : "DIFFER");
+    std::printf("  std::map            %7.2f ms\n", t1);
+    std::printf("  std::unordered_map  %7.2f ms\n", t2);
+    std::printf("  sorted vector       %7.2f ms\n", t3);
+}
+
+int main() {
+    compare(100'000);
+    compare(1'000);
+}
+```
+
+```text
+100000 stored keys, 1,000,000 lookups (checksums agree)
+  std::map             360.33 ms
+  std::unordered_map    26.43 ms
+  sorted vector        114.39 ms
+1000 stored keys, 1,000,000 lookups (checksums agree)
+  std::map              56.70 ms
+  std::unordered_map    15.91 ms
+  sorted vector         57.72 ms
+```
+
+</Run>
+
+With 100,000 keys, the hash table usually wins clearly: one hash and one or two memory reads per lookup, against about 17 steps down a tree whose nodes are scattered over the heap. The sorted vector does the same 17 comparisons as the map, but in one contiguous array, so it typically lands well ahead of the map. With 1,000 keys everything fits in the L1 and L2 caches, so the map no longer pays for scattered nodes and draws level with the sorted vector, and every gap shrinks; on this machine the hash table still won. That is the general lesson of this module: the answer depends on the sizes and the hardware, so measure the case you actually have, and keep the checksum so a fast wrong answer can't sneak in.
+
+</details>
+</div>
