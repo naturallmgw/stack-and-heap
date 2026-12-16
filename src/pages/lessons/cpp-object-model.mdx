@@ -1,0 +1,946 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The C++ object model"
+track: k
+num: 8
+module: k8
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "A C++ class looks like a lot of machinery: constructors, virtual functions, base classes, dynamic_cast. Underneath, an object is still just bytes laid out like a C struct, plus a few hidden pointers and some tables the compiler builds for you. This lesson opens objects up: how members are laid out and padded, why an empty class still takes a byte, where the vptr lives, what a vtable holds, what a virtual call compiles to, how RTTI and dynamic_cast work, and how multiple inheritance shifts pointers. Every program measures real objects, so you see the layout GCC actually chose."
+next:
+  href: lessons/lifetimes-and-exceptions-underneath/
+  label: "Next: lifetimes and exceptions underneath"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>An object is a struct with hidden parts
+
+<Fig name="k8-object-model" wide caption="A Widget that inherits from two classes with virtual functions holds two subobjects, each starting with its own vptr. Each vptr points into a table of function pointers, just past two entries that record the subobject's offset and its type. Calling through the second base goes through a thunk that moves this back to the start of the Widget before running the real function." />
+
+Three ideas carry this lesson:
+
+1. **Layout is C layout.** Members sit in declaration order, each aligned to its own requirement, with padding between them and at the end. Base classes come first, as subobjects. A class with no virtual functions has no hidden members at all.
+2. **Virtual functions add one pointer per object and one table per class.** The vptr, at the start of the object, points at the class's vtable, an array of function pointers that every object of that class shares. A virtual call is two loads and an indirect call.
+3. **Conversions between base and derived can move pointers.** With one base the pointer stays put. With two or more, a pointer to a later base points into the middle of the object, so the compiler adds or subtracts an offset, and the vtable carries thunks to undo it.
+
+## <span class="sec-tag">The theory</span>How GCC lays out C++ objects
+
+### The ABI decides
+
+The C++ standard says very little about layout: members with the same access appear in declaration order, and that's nearly all. The rest comes from the platform's ABI, the agreement that lets code from different compilers link together. GCC and Clang on Linux, macOS, the BSDs and most other systems use the **Itanium C++ ABI**, named after the processor it was first written for. Microsoft's compiler uses its own ABI, and the details below differ there. Everything this lesson measures is Itanium, which is what runs on Compiler Explorer.
+
+### Members, alignment and padding
+
+Each type has a size and an alignment: an `int` is 4 bytes aligned to 4, a `double` 8 aligned to 8, a `char` 1 aligned to 1. The compiler places each member at the next offset that is a multiple of its alignment, leaving gaps, and rounds the whole size up to a multiple of the largest alignment, so that every element of an array is aligned too. Program 1 shows a struct that wastes half its bytes this way, and the same members reordered from largest to smallest. Adding non-virtual member functions, static members or constructors changes nothing: functions live in the code, not in the object.
+
+### Empty classes and the empty base optimisation
+
+A class with no data still has size 1, because two distinct objects must have distinct addresses. As a member it costs that byte plus padding. As a base class it can cost nothing: the **empty base optimisation** lets an empty base share an address with the derived object's first member. Standard library types depend on this: implementations store `std::unique_ptr`'s deleter with this trick or, since C++20, as a member marked `[[no_unique_address]]`, so a `unique_ptr` with the default deleter is exactly one pointer.
+
+### The vptr and the vtable
+
+As soon as a class declares a virtual function, each object gets a hidden pointer, the **vptr**, placed first. It points into the class's **vtable**, a read-only array that the compiler emits once per class. The entries are function pointers in declaration order, starting with two for a virtual destructor: one that only destroys, and one that destroys and then frees the memory, which is what `delete p` calls. Just before the address the vptr points at sit two more fields: the **offset-to-top**, the distance from this subobject back to the start of the whole object, and a pointer to the class's **type_info**.
+
+A derived class gets its own vtable. It copies the base's layout, replaces the entries it overrides, and appends its new virtual functions at the end. That is why a slot number is fixed for the whole hierarchy: `area` is slot 2 in `Shape`'s table and in every derived table.
+
+### What a virtual call compiles to
+
+`p->area()` where `area` is virtual becomes:
+
+```asm
+mov rax, QWORD PTR [rdi]        ; load the vptr from the object (p is in rdi)
+jmp QWORD PTR [rax + 16]        ; load slot 2 and jump to it: this stays in rdi
+```
+
+That's a tail call; when the result is used afterwards it's a `call` instead. Two loads and an indirect branch cost little when the branch predictor guesses the target, which it does when the same type keeps coming through. The bigger cost is that the compiler can't inline through it. When GCC can prove the dynamic type, because the object is a local or the class is `final`, it **devirtualises** the call into a direct one and can then inline it.
+
+### Constructors set the vptr, step by step
+
+A constructor runs the base constructors first, and each one stores its own class's vtable into the vptr before its body runs. So while `Base()` runs, the object really is a `Base` as far as virtual calls go, and calling a virtual function there reaches `Base`'s version. `Derived()` then overwrites the vptr with `Derived`'s table. Destructors run the same steps backwards. This is deliberate: during `Base()` the `Derived` members haven't been built yet, and calling a `Derived` override would read garbage. Program 4 shows the switch.
+
+### RTTI and dynamic_cast
+
+`typeid(*p)` reads the type_info pointer stored next to the vtable, so it reports the dynamic type, but only for classes that have a vtable; for others it gives the static type. `dynamic_cast<Dog*>(p)` uses the same data: it finds the whole object with offset-to-top, then searches the type_info records, which list each class's bases, for a path to `Dog`. It returns a null pointer if there is none, or throws `std::bad_cast` for a reference. That search is why `dynamic_cast` is much slower than `static_cast`, which just adds a constant. Building with `-fno-rtti` removes the type_info data and turns both off.
+
+### Multiple inheritance and thunks
+
+With two bases, both with virtual functions, an object holds two subobjects, each with its own vptr, one after the other. Converting `Button*` to `Drawable*`, the first base, changes nothing. Converting to `Clickable*`, the second, adds the offset of that subobject, 16 in program 6. Converting a null pointer must leave it null, so the compiler tests for null first, which is one reason `static_cast` down a hierarchy is not free.
+
+The second subobject's vptr points at a second vtable. Its entries can't point straight at `Button::click`, because that function expects `this` to point at the start of the `Button`, and a call through `Clickable*` passes a pointer 16 bytes in. So the entries point at **thunks**: two instructions that subtract 16 from `this` and jump to the real function. The offset-to-top in that table is -16 for the same reason.
+
+<Callout kind="core">
+
+Every C++ object is a C struct the compiler writes for you. Members go in order with padding. Base classes are members at the front. A class with virtual functions gets a hidden first member, a pointer to a table of function pointers shared by the whole class, and the table also records the type and where the whole object starts. Everything else follows: a virtual call is a load and an indirect call, dynamic_cast walks the type records, and a pointer to a second base is just the address of the second hidden struct.
+
+</Callout>
+
+### Virtual inheritance
+
+The diamond, where `Bottom` inherits from `Left` and `Right` and both inherit from `Top`, normally gives `Bottom` two `Top` subobjects. Declaring the inheritance `virtual` makes them share one. Its offset then depends on the most derived class, so `Left` can't know where its `Top` is at compile time; the vtable stores a **virtual base offset**, and every access to a virtual base goes through it. Exercise 3 measures both forms. Virtual inheritance is rare outside `std::iostream`, but it explains why some objects are larger than their members add up to.
+
+### Pointers to members
+
+`int Point::*` is not an address but an offset into the object, and `&Point::y` holds 4. A pointer to a member function takes two words: the function's address, or for a virtual function its vtable offset plus one, so the low bit tells the two apart, and an adjustment to add to `this`. That is why `sizeof` of a member function pointer is 16 on x86-64, and why you can't convert one to `void*`. Program 7 opens both up.
+
+## <span class="sec-tag">The code</span>Measuring real objects
+
+Each program measures objects with `sizeof`, `alignof`, `offsetof` and pointer differences, so the numbers come from what GCC actually built. Reading the vptr directly, as programs 3 and 8 do, relies on the Itanium ABI and is for learning only.
+
+<Run title="1. Layout, alignment and padding" lang="cpp">
+
+```cpp
+#include <cstddef>
+#include <cstdio>
+
+// A class with no virtual functions is laid out like a C struct: members in
+// declaration order, each at an offset that is a multiple of its alignment,
+// with padding where needed and at the end so arrays stay aligned.
+struct Bad  { char a; double b; char c; int d; short e; };   // order as written
+struct Good { double b; int d; short e; char a; char c; };   // biggest first
+
+struct Counter {
+    int value = 0;
+    static int instances;       // static data lives elsewhere, once per program
+    void bump() { ++value; }    // member functions take no space in the object
+};
+int Counter::instances = 0;
+
+struct Empty {};
+
+#define SHOW(T, m) std::printf("  %-8s at offset %2zu, size %zu\n", #m, offsetof(T, m), sizeof(T::m))
+
+int main() {
+    std::printf("Bad: sizeof %zu, alignof %zu\n", sizeof(Bad), alignof(Bad));
+    SHOW(Bad, a); SHOW(Bad, b); SHOW(Bad, c); SHOW(Bad, d); SHOW(Bad, e);
+    std::printf("Good: sizeof %zu, alignof %zu\n", sizeof(Good), alignof(Good));
+    SHOW(Good, b); SHOW(Good, d); SHOW(Good, e); SHOW(Good, a); SHOW(Good, c);
+
+    std::printf("\nsizeof(Counter) = %zu (just the int)\n", sizeof(Counter));
+    std::printf("sizeof(Empty)   = %zu (never 0: distinct objects need distinct addresses)\n", sizeof(Empty));
+    Empty e1, e2;
+    std::printf("two Empty objects have different addresses: %s\n", &e1 != &e2 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+Bad: sizeof 32, alignof 8
+  a        at offset  0, size 1
+  b        at offset  8, size 8
+  c        at offset 16, size 1
+  d        at offset 20, size 4
+  e        at offset 24, size 2
+Good: sizeof 16, alignof 8
+  b        at offset  0, size 8
+  d        at offset  8, size 4
+  e        at offset 12, size 2
+  a        at offset 14, size 1
+  c        at offset 15, size 1
+
+sizeof(Counter) = 4 (just the int)
+sizeof(Empty)   = 1 (never 0: distinct objects need distinct addresses)
+two Empty objects have different addresses: yes
+```
+
+</Run>
+
+`Bad` mixes small and large members, so each `double`, `int` and `short` waits for an aligned offset: 16 bytes of data take 32. `Good` holds the same members largest first and takes 16, with no padding at all. `Counter` shows that member functions and static members cost nothing per object, and `Empty` shows the one byte an empty class must have.
+
+<Run title="2. The empty base optimisation" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <memory>
+
+// An empty class still takes 1 byte as a member, and padding can make that 8.
+// As a base class it can take 0 bytes: the empty base optimisation (EBO).
+// C++20's [[no_unique_address]] gives members the same treatment.
+struct Less { bool operator()(int a, int b) const { return a < b; } };   // stateless
+
+struct AsMember     { Less cmp; int* data; };
+struct AsBase : Less { int* data; };
+struct Tagged       { [[no_unique_address]] Less cmp; int* data; };
+
+// The standard library relies on this. unique_ptr with the default deleter,
+// or with a stateless lambda, is exactly one pointer.
+int main() {
+    std::printf("sizeof(Less)      = %zu\n", sizeof(Less));
+    std::printf("Less as a member  : sizeof %zu (1 byte + 7 padding + 8)\n", sizeof(AsMember));
+    std::printf("Less as a base    : sizeof %zu (the base takes no space)\n", sizeof(AsBase));
+    std::printf("no_unique_address : sizeof %zu\n\n", sizeof(Tagged));
+
+    auto closer = [](int* p) { delete p; };
+    std::printf("unique_ptr<int>                 : %zu bytes\n", sizeof(std::unique_ptr<int>));
+    std::printf("unique_ptr<int, lambda>         : %zu bytes\n", sizeof(std::unique_ptr<int, decltype(closer)>));
+    std::printf("unique_ptr<int, void(*)(int*)>  : %zu bytes (the deleter is a pointer it must store)\n",
+                sizeof(std::unique_ptr<int, void (*)(int*)>));
+
+    AsBase b{ {}, nullptr };
+    std::printf("\nAsBase still works as a comparator: 3 < 5 is %s\n", b(3, 5) ? "true" : "false");
+    return 0;
+}
+```
+
+```text
+sizeof(Less)      = 1
+Less as a member  : sizeof 16 (1 byte + 7 padding + 8)
+Less as a base    : sizeof 8 (the base takes no space)
+no_unique_address : sizeof 8
+
+unique_ptr<int>                 : 8 bytes
+unique_ptr<int, lambda>         : 8 bytes
+unique_ptr<int, void(*)(int*)>  : 16 bytes (the deleter is a pointer it must store)
+
+AsBase still works as a comparator: 3 < 5 is true
+```
+
+</Run>
+
+As a member, the empty `Less` costs a byte and then 7 bytes of padding before the `long`. As a base it costs nothing. `[[no_unique_address]]` gets the same result for a member. The same trick keeps `unique_ptr` with a captureless lambda deleter at 8 bytes, while a function-pointer deleter has to be stored, which doubles it.
+
+<Run title="3. The vptr and a virtual call done by hand" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstring>
+
+// One virtual function adds a hidden pointer, the vptr, to every object.
+// It points at the class's vtable: one shared array of function pointers.
+// A virtual call loads the vptr, loads an entry from the table, and calls it.
+struct Plain  { int id; void hello() const {} };
+struct Shape  { int id; virtual ~Shape() = default; virtual double area() const { return 0; } virtual const char* name() const { return "shape"; } };
+struct Square : Shape { double side = 2; double area() const override { return side * side; } const char* name() const override { return "square"; } };
+struct Circle : Shape { double r = 1;    double area() const override { return 3.14159 * r * r; } const char* name() const override { return "circle"; } };
+
+// Under the Itanium C++ ABI (GCC and Clang everywhere but Windows), the vptr is
+// the first 8 bytes of the object. Reading it like this is for illustration only.
+static const void* vptr_of(const void* obj) { const void* p; std::memcpy(&p, obj, sizeof p); return p; }
+
+int main() {
+    std::printf("sizeof(Plain)  = %zu\n", sizeof(Plain));
+    std::printf("sizeof(Shape)  = %zu (8-byte vptr first, then id, then padding)\n", sizeof(Shape));
+    std::printf("sizeof(Square) = %zu (Shape's 16, then side)\n\n", sizeof(Square));
+
+    Square s1, s2; Circle c1;
+    std::printf("s1 and s2 share one vtable:   %s\n", vptr_of(&s1) == vptr_of(&s2) ? "yes" : "no");
+    std::printf("s1 and c1 have different ones: %s\n\n", vptr_of(&s1) != vptr_of(&c1) ? "yes" : "no");
+
+    // What shape->area() compiles to, done by hand. In Square's vtable the
+    // entries are: [0] complete-object destructor, [1] deleting destructor,
+    // [2] area, [3] name. Each takes the object as a hidden first argument.
+    using AreaFn = double (*)(const Shape*);
+    using NameFn = const char* (*)(const Shape*);
+    const Shape* shapes[] = { &s1, &c1 };
+    for (const Shape* sh : shapes) {
+        void* const* table = static_cast<void* const*>(vptr_of(sh));
+        auto area = reinterpret_cast<AreaFn>(table[2]);
+        auto name = reinterpret_cast<NameFn>(table[3]);
+        std::printf("by hand: %-6s area %.3f   normal call: %-6s area %.3f\n",
+                    name(sh), area(sh), sh->name(), sh->area());
+    }
+    return 0;
+}
+```
+
+```text
+sizeof(Plain)  = 4
+sizeof(Shape)  = 16 (8-byte vptr first, then id, then padding)
+sizeof(Square) = 24 (Shape's 16, then side)
+
+s1 and s2 share one vtable:   yes
+s1 and c1 have different ones: yes
+
+by hand: square area 4.000   normal call: square area 4.000
+by hand: circle area 3.142   normal call: circle area 3.142
+```
+
+</Run>
+
+Adding virtual functions turns 4 bytes into 16: an 8-byte vptr, the `int`, and padding to keep the size a multiple of 8. All `Square`s share one vtable and `Circle`s have another. The program then makes a virtual call the way the compiler does, loading the vptr, indexing the table and passing the object as the first argument, and gets the same answers as the normal call.
+
+<Run title="4. Virtual calls during construction and destruction" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// During construction and destruction, an object's dynamic type is the class
+// whose constructor or destructor is running. The compiler implements that by
+// rewriting the vptr: Base's constructor sets it to Base's vtable, then
+// Derived's constructor sets it to Derived's. A virtual call from a
+// constructor therefore never reaches a derived override.
+struct Base {
+    Base()          { std::printf("  Base()     calls describe(): %s\n", describe()); }
+    virtual ~Base() { std::printf("  ~Base()    calls describe(): %s\n", describe()); }
+    virtual const char* describe() const { return "Base::describe"; }
+    void show() const { std::printf("  show()     calls describe(): %s\n", describe()); }
+};
+
+struct Derived : Base {
+    const char* label;
+    Derived() : label("ready") { std::printf("  Derived()  calls describe(): %s\n", describe()); }
+    ~Derived() override        { std::printf("  ~Derived() calls describe(): %s\n", describe()); }
+    // If Base() could call this, label would not be set yet.
+    const char* describe() const override { return label; }
+};
+
+int main() {
+    std::puts("constructing a Derived:");
+    {
+        Derived d;
+        std::puts("fully constructed:");
+        d.show();
+        std::puts("leaving scope:");
+    }
+    return 0;
+}
+```
+
+```text
+constructing a Derived:
+  Base()     calls describe(): Base::describe
+  Derived()  calls describe(): ready
+fully constructed:
+  show()     calls describe(): ready
+leaving scope:
+  ~Derived() calls describe(): ready
+  ~Base()    calls describe(): Base::describe
+```
+
+</Run>
+
+While `Base()` runs, the vptr still points at `Base`'s vtable, so `describe()` reaches `Base::describe` even though the object will be a `Derived`. Once `Derived()` starts, the vptr has been switched. The destructors undo this in reverse order, so `~Base()` again sees only `Base`. Calling a pure virtual function at that point would crash with "pure virtual method called".
+
+<Run title="5. RTTI: typeid and dynamic_cast" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <cxxabi.h>
+#include <typeinfo>
+
+// RTTI: each polymorphic class gets a type_info object, and its vtable points
+// at it. typeid on a polymorphic object reads it through the vptr, so it gives
+// the dynamic type. dynamic_cast walks the same information to check a cast.
+struct Animal { virtual ~Animal() = default; };
+struct Dog : Animal {};
+struct Puppy : Dog {};
+struct Cat : Animal {};
+struct NoVirtual {};
+struct Plain : NoVirtual {};
+
+static void show_name(const std::type_info& t) {
+    int status = 0;
+    char* nice = abi::__cxa_demangle(t.name(), nullptr, nullptr, &status);
+    std::printf("  name() = %-11s demangled: %s\n", t.name(), status == 0 ? nice : "?");
+    std::free(nice);
+}
+
+int main() {
+    Puppy p;
+    Animal& a = p;
+    std::puts("typeid through an Animal& that refers to a Puppy:");
+    show_name(typeid(a));                              // dynamic type: Puppy
+
+    Plain pl;
+    NoVirtual& nv = pl;
+    std::puts("typeid through a NoVirtual& (no vtable, so only the static type):");
+    show_name(typeid(nv));
+
+    std::puts("\ndynamic_cast from an Animal* that points at a Puppy:");
+    Animal* ap = &p;
+    std::printf("  to Dog*   : %s\n", dynamic_cast<Dog*>(ap)   ? "succeeds" : "nullptr");
+    std::printf("  to Puppy* : %s\n", dynamic_cast<Puppy*>(ap) ? "succeeds" : "nullptr");
+    std::printf("  to Cat*   : %s\n", dynamic_cast<Cat*>(ap)   ? "succeeds" : "nullptr");
+
+    try {
+        Cat& c = dynamic_cast<Cat&>(a);                // a reference can't be null...
+        (void)c;
+    } catch (const std::bad_cast& e) {                 // ...so a failed cast throws
+        std::printf("  to Cat&   : throws std::bad_cast\n");
+    }
+    return 0;
+}
+```
+
+```text
+typeid through an Animal& that refers to a Puppy:
+  name() = 5Puppy      demangled: Puppy
+typeid through a NoVirtual& (no vtable, so only the static type):
+  name() = 9NoVirtual  demangled: NoVirtual
+
+dynamic_cast from an Animal* that points at a Puppy:
+  to Dog*   : succeeds
+  to Puppy* : succeeds
+  to Cat*   : nullptr
+  to Cat&   : throws std::bad_cast
+```
+
+</Run>
+
+`typeid` on an `Animal&` that refers to a `Puppy` reports `Puppy`, because it reads the type_info pointer next to the vtable. `name()` returns the mangled name, and `abi::__cxa_demangle` turns it back into C++. `NoVirtual` has no vtable, so `typeid` can only report the static type. `dynamic_cast` succeeds for `Puppy` and for its base `Dog`, and fails for `Cat`: with a null pointer for a pointer cast and with `std::bad_cast` for a reference.
+
+<Run title="6. Multiple inheritance moves pointers" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdint>
+
+// With multiple inheritance, an object contains one subobject per base, one
+// after another. A pointer to the second base must point at that subobject,
+// so converting Button* to Clickable* adds an offset. Each base with virtual
+// functions brings its own vptr.
+struct Drawable  { virtual ~Drawable() = default;  virtual void draw() const  { std::puts("Drawable::draw"); }  int z = 0; };
+struct Clickable { virtual ~Clickable() = default; virtual void click() const { std::puts("Clickable::click"); } int hits = 0; };
+
+struct Button : Drawable, Clickable {
+    const char* label = "OK";
+    void draw() const override  { std::printf("  Button::draw   this is %td bytes into the Button\n", (const char*)this - (const char*)origin); }
+    void click() const override { std::printf("  Button::click  this is %td bytes into the Button\n", (const char*)this - (const char*)origin); }
+    static inline const Button* origin = nullptr;
+};
+
+static std::ptrdiff_t offset(const void* inner, const void* outer) { return (const char*)inner - (const char*)outer; }
+
+int main() {
+    Button b;
+    Button::origin = &b;
+    std::printf("sizeof(Drawable) = %zu, sizeof(Clickable) = %zu, sizeof(Button) = %zu\n\n",
+                sizeof(Drawable), sizeof(Clickable), sizeof(Button));
+
+    const Drawable*  d = &b;   // first base: same address, no adjustment
+    const Clickable* c = &b;   // second base: the compiler adds 16
+    std::printf("Drawable  subobject at offset %td\n", offset(d, &b));
+    std::printf("Clickable subobject at offset %td\n", offset(c, &b));
+    std::printf("label               at offset %td\n\n", offset(&b.label, &b));
+
+    // Comparing pointers of different types converts one first, so they still
+    // compare equal even though the raw addresses differ.
+    std::printf("c == &b: %s (the compiler adjusts before comparing)\n", c == &b ? "true" : "false");
+    std::printf("raw addresses equal: %s\n\n", (const void*)c == (const void*)&b ? "true" : "false");
+
+    // Calling through either base reaches Button's override. Through c, the
+    // vtable entry is a thunk: a few instructions that subtract 16 from this
+    // and jump to Button::click, which expects this to point at the Button.
+    std::puts("call through Drawable*:");
+    d->draw();
+    std::puts("call through Clickable*:");
+    c->click();
+
+    // Going back down needs the same offset in reverse.
+    const Button* back = static_cast<const Button*>(c);
+    std::printf("\nstatic_cast back to Button*: offset %td from the Button\n", offset(back, &b));
+    const Clickable* none = nullptr;
+    std::printf("static_cast of a null Clickable*: %s (null stays null, no -16)\n",
+                static_cast<const Button*>(none) == nullptr ? "null" : "not null");
+    return 0;
+}
+```
+
+```text
+sizeof(Drawable) = 16, sizeof(Clickable) = 16, sizeof(Button) = 40
+
+Drawable  subobject at offset 0
+Clickable subobject at offset 16
+label               at offset 32
+
+c == &b: true (the compiler adjusts before comparing)
+raw addresses equal: false
+
+call through Drawable*:
+  Button::draw   this is 0 bytes into the Button
+call through Clickable*:
+  Button::click  this is 0 bytes into the Button
+
+static_cast back to Button*: offset 0 from the Button
+static_cast of a null Clickable*: null (null stays null, no -16)
+```
+
+</Run>
+
+The `Clickable` subobject starts 16 bytes into the `Button`, so converting to `Clickable*` adds 16. Comparing `c == &b` converts `&b` the same way first, so they compare equal, though the raw addresses differ. Inside `Button::click`, `this` is back at the start: the vtable entry for a call through `Clickable*` is a thunk that subtracted 16. A null `Clickable*` cast back to `Button*` stays null rather than becoming -16, because the compiler checks first.
+
+<Run title="7. Pointers to members" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+
+// Pointers to members are not addresses. A pointer to a data member holds the
+// member's offset inside the object. A pointer to a member function holds two
+// words: the function (or, for a virtual one, its vtable slot) and an
+// adjustment to apply to this, needed for multiple inheritance.
+struct Point { int x = 0; int y = 0; double weight = 1.0; };
+
+struct Animal {
+    virtual ~Animal() = default;
+    virtual const char* sound() const { return "..."; }
+    const char* kind() const { return "animal"; }
+};
+struct Dog : Animal { const char* sound() const override { return "woof"; } };
+
+int main() {
+    int Point::*px = &Point::x;
+    int Point::*py = &Point::y;
+    double Point::*pw = &Point::weight;
+
+    // The bits inside a data-member pointer are the offset (Itanium ABI).
+    std::ptrdiff_t raw;
+    std::memcpy(&raw, &py, sizeof raw);
+    std::printf("sizeof(int Point::*) = %zu, &Point::y holds %td\n", sizeof py, raw);
+    std::memcpy(&raw, &pw, sizeof raw);
+    std::printf("&Point::weight holds %td\n\n", raw);
+
+    Point p{3, 4, 2.5};
+    std::printf("p.*px = %d, p.*py = %d, p.*pw = %.1f\n\n", p.*px, p.*py, p.*pw);
+
+    using SoundFn = const char* (Animal::*)() const;
+    SoundFn s = &Animal::sound;   // virtual
+    SoundFn k = &Animal::kind;    // not virtual
+    std::printf("sizeof(member function pointer) = %zu (two words)\n", sizeof s);
+
+    // The first word: for a non-virtual function, its address; for a virtual
+    // one, 1 + its byte offset in the vtable, so the odd value marks it virtual.
+    std::uintptr_t w[2];
+    std::memcpy(w, &s, sizeof w);
+    std::printf("&Animal::sound: first word %lu (odd: a vtable slot), adjustment %lu\n",
+                (unsigned long)w[0], (unsigned long)w[1]);
+    std::memcpy(w, &k, sizeof w);
+    std::printf("&Animal::kind:  first word is %s, adjustment %lu\n\n",
+                (w[0] & 1) ? "odd" : "even (a code address)", (unsigned long)w[1]);
+
+    Animal a; Dog d;
+    const Animal* both[] = { &a, &d };
+    for (const Animal* x : both)
+        std::printf("(x->*s)() = %-5s  (x->*k)() = %s\n", (x->*s)(), (x->*k)());
+    return 0;
+}
+```
+
+```text
+sizeof(int Point::*) = 8, &Point::y holds 4
+&Point::weight holds 8
+
+p.*px = 3, p.*py = 4, p.*pw = 2.5
+
+sizeof(member function pointer) = 16 (two words)
+&Animal::sound: first word 17 (odd: a vtable slot), adjustment 0
+&Animal::kind:  first word is even (a code address), adjustment 0
+
+(x->*s)() = ...    (x->*k)() = animal
+(x->*s)() = woof   (x->*k)() = animal
+```
+
+</Run>
+
+A data member pointer is the member's offset: 4 for `y`, 8 for `weight`. A member function pointer is two words. For the virtual `sound` the first word is 17, which is 1 plus 16, the byte offset of slot 2 in the vtable; the odd value marks it virtual, so calling through it does a virtual call and reaches `Dog::sound` for a `Dog`. For the non-virtual `kind` the first word is an even code address, and the call always reaches `Animal::kind`.
+
+## <span class="sec-tag">Build it</span>A class hierarchy, drawn in memory
+
+The project asks you to draw a class hierarchy in memory. This program does it for a `Widget` with two polymorphic bases and a `Slider` derived from it, measuring every part and printing a byte map with the padding filled in.
+
+<Run title="Memory maps of Widget and Slider" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstring>
+#include <cstddef>
+#include <vector>
+#include <algorithm>
+#include <string>
+
+// Project: draw a class hierarchy in memory. We describe every part of an
+// object by its offset and size, measured from real pointers, then print a
+// byte-by-byte map that shows vptrs, base subobjects, members and padding.
+struct Drawable  { virtual ~Drawable() = default;  virtual void draw() const {}  short layer = 0; };
+struct Clickable { virtual ~Clickable() = default; virtual void click() const {} bool enabled = true; };
+struct Widget : Drawable, Clickable {
+    char  hotkey = 'w';
+    int   id = 7;
+    double opacity = 1.0;
+    void draw() const override {}
+    void click() const override {}
+};
+struct Slider : Widget { float value = 0.5f; char unit = '%'; };
+
+struct Part { std::string name; std::ptrdiff_t off; std::size_t size; };
+
+static std::ptrdiff_t at(const void* inner, const void* outer) { return (const char*)inner - (const char*)outer; }
+
+static void draw_map(const char* title, std::size_t total, std::vector<Part> parts) {
+    std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.off < b.off; });
+    std::printf("%s: %zu bytes\n", title, total);
+    std::size_t used = 0, pos = 0;
+    for (const Part& p : parts) {
+        if ((std::size_t)p.off > pos)
+            std::printf("  %3zu..%-3zu  %-30s %zu byte%s\n", pos, (std::size_t)p.off - 1, "(padding)",
+                        (std::size_t)p.off - pos, (std::size_t)p.off - pos == 1 ? "" : "s");
+        std::printf("  %3td..%-3zu  %-30s %zu byte%s\n", p.off, p.off + p.size - 1, p.name.c_str(),
+                    p.size, p.size == 1 ? "" : "s");
+        pos = p.off + p.size; used += p.size;
+    }
+    if (pos < total)
+        std::printf("  %3zu..%-3zu  %-30s %zu byte%s\n", pos, total - 1, "(tail padding)", total - pos,
+                    total - pos == 1 ? "" : "s");
+    std::printf("  data %zu of %zu bytes, %zu padding\n\n", used, total, total - used);
+}
+
+static const void* vptr_of(const void* p) { const void* v; std::memcpy(&v, p, sizeof v); return v; }
+
+int main() {
+    Widget w;
+    const Drawable* d = &w; const Clickable* c = &w;
+    draw_map("Widget", sizeof(Widget), {
+        {"vptr  (Drawable part)",  at(d, &w), sizeof(void*)},
+        {"Drawable::layer  short",  at(&w.layer, &w), sizeof w.layer},
+        {"vptr  (Clickable part)", at(c, &w), sizeof(void*)},
+        {"Clickable::enabled  bool", at(&w.enabled, &w), sizeof w.enabled},
+        {"Widget::hotkey  char",    at(&w.hotkey, &w), sizeof w.hotkey},
+        {"Widget::id  int",         at(&w.id, &w), sizeof w.id},
+        {"Widget::opacity  double", at(&w.opacity, &w), sizeof w.opacity},
+    });
+
+    Slider s;
+    const Drawable* sd = &s; const Clickable* sc = &s;
+    draw_map("Slider", sizeof(Slider), {
+        {"vptr  (Drawable part)",  at(sd, &s), sizeof(void*)},
+        {"Drawable::layer  short",  at(&s.layer, &s), sizeof s.layer},
+        {"vptr  (Clickable part)", at(sc, &s), sizeof(void*)},
+        {"Clickable::enabled  bool", at(&s.enabled, &s), sizeof s.enabled},
+        {"Widget::hotkey  char",    at(&s.hotkey, &s), sizeof s.hotkey},
+        {"Widget::id  int",         at(&s.id, &s), sizeof s.id},
+        {"Widget::opacity  double", at(&s.opacity, &s), sizeof s.opacity},
+        {"Slider::value  float",    at(&s.value, &s), sizeof s.value},
+        {"Slider::unit  char",      at(&s.unit, &s), sizeof s.unit},
+    });
+
+    // Each vptr points into its class's own vtables: the two vptrs in one
+    // object differ, and Slider's differ from Widget's.
+    Drawable plain_d; Clickable plain_c;
+    std::printf("%-52s %s\n", "Widget's two vptrs differ:", vptr_of(d) != vptr_of(c) ? "yes" : "no");
+    std::printf("%-52s %s\n", "Widget's Clickable vptr differs from a plain one's:", vptr_of(c) != vptr_of(&plain_c) ? "yes" : "no");
+    std::printf("%-52s %s\n", "Slider's Drawable vptr differs from Widget's:", vptr_of(sd) != vptr_of(d) ? "yes" : "no");
+    std::printf("%-52s %s\n", "a plain Drawable's vptr differs from Widget's:", vptr_of(&plain_d) != vptr_of(d) ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+Widget: 40 bytes
+    0..7    vptr  (Drawable part)          8 bytes
+    8..9    Drawable::layer  short         2 bytes
+   10..15   (padding)                      6 bytes
+   16..23   vptr  (Clickable part)         8 bytes
+   24..24   Clickable::enabled  bool       1 byte
+   25..25   Widget::hotkey  char           1 byte
+   26..27   (padding)                      2 bytes
+   28..31   Widget::id  int                4 bytes
+   32..39   Widget::opacity  double        8 bytes
+  data 32 of 40 bytes, 8 padding
+
+Slider: 48 bytes
+    0..7    vptr  (Drawable part)          8 bytes
+    8..9    Drawable::layer  short         2 bytes
+   10..15   (padding)                      6 bytes
+   16..23   vptr  (Clickable part)         8 bytes
+   24..24   Clickable::enabled  bool       1 byte
+   25..25   Widget::hotkey  char           1 byte
+   26..27   (padding)                      2 bytes
+   28..31   Widget::id  int                4 bytes
+   32..39   Widget::opacity  double        8 bytes
+   40..43   Slider::value  float           4 bytes
+   44..44   Slider::unit  char             1 byte
+   45..47   (tail padding)                 3 bytes
+  data 37 of 48 bytes, 11 padding
+
+Widget's two vptrs differ:                           yes
+Widget's Clickable vptr differs from a plain one's:  yes
+Slider's Drawable vptr differs from Widget's:        yes
+a plain Drawable's vptr differs from Widget's:       yes
+```
+
+</Run>
+
+Things to notice:
+
+- Each polymorphic base brings its own vptr: one at offset 0 for `Drawable` and one at offset 16 for `Clickable`. The figure at the top of the lesson is this map.
+- `Widget::hotkey` sits at offset 25, inside what would have been padding at the end of the `Clickable` subobject. The Itanium ABI lets a derived class reuse a base's tail padding when the base isn't a plain C-style struct, so the order of members across the hierarchy matters for size.
+- `Slider` adds its members after `Widget`'s, and its two vptrs point at new vtables of its own, even though it overrides nothing: the type_info in them now says `Slider`.
+- There are 8 bytes of padding in a 40-byte `Widget`. Moving `layer` from `Drawable` into `Widget` would save 8 of them: `Drawable` would shrink to its vptr alone, and `layer` could fill the gap after `hotkey`. Each base is laid out on its own before the derived members, so a derived class can only reuse padding at the very end of a base.
+
+To check a map like this in a debugger, build with `-g`, stop where the object exists, and use `p sizeof(w)`, `p &w.id` and `x/5gx &w` in GDB to see the five 8-byte words; `info vtbl w` prints both vtables.
+
+## Check yourself
+
+<Quiz q={[
+  {q: "struct S has members char a; double b; char c; in that order. What is sizeof(S) on x86-64?", o: ["10", "16", "24", "17"], a: 2, w: "a at 0, then 7 bytes of padding so b is at 8, then c at 16, and the size rounds up to 24 so arrays stay aligned. Ordering the members b, a, c gives 16."},
+  {q: "What does adding one virtual function to a class with a single int member change?", o: ["Nothing: functions are not stored in objects", "Each object gains a hidden pointer to the class's vtable, so the size goes from 4 to 16", "Each object gains a copy of the function's address", "The int moves to the end of the object"], a: 1, w: "The vptr is 8 bytes and goes first. The int follows at offset 8, and the size rounds up to 16. The vtable itself exists once per class, not per object."},
+  {q: "A base class constructor calls a virtual function that the derived class overrides. Which version runs?", o: ["The derived version", "The base version", "Neither: it's a compile error", "Whichever was called last"], a: 1, w: "Each constructor sets the vptr to its own class's vtable before its body runs, so during the base constructor the object behaves as a base. The derived members don't exist yet, so this protects you from using them."},
+  {q: "class Button : public Drawable, public Clickable, and both bases have virtual functions. What happens when a Button* is converted to Clickable*?", o: ["Nothing: all base pointers equal the object's address", "The compiler adds the offset of the Clickable subobject, after checking for null", "A new Clickable is copied out of the Button", "It needs dynamic_cast"], a: 1, w: "The Clickable part is a subobject partway into the Button, so the pointer must move to it. A null pointer stays null, so the compiler tests for it before adding the offset."},
+  {q: "Why is dynamic_cast slower than static_cast?", o: ["It always allocates memory", "It reads the object's type_info at run time and searches the hierarchy, where static_cast adds a constant chosen at compile time", "It makes a virtual call to the destructor", "It is not slower; they compile to the same code"], a: 1, w: "dynamic_cast finds the whole object through offset-to-top, then walks the type_info records looking for the target class. static_cast trusts you and adds or subtracts a fixed offset."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Shrink a struct
+
+`Record` has a `bool`, a `double`, a `char`, an `int`, another `bool`, an `int64_t` and a `short`, in that order. Print its size and each member's offset with `offsetof`, then reorder the members to make it as small as possible and print the new layout. How much memory does the change save for a million records?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reordering members" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstddef>
+#include <cstdint>
+
+// Each member is aligned to its own size, and the struct's size is rounded up
+// to its largest alignment. Ordering members from largest to smallest removes
+// almost all the padding.
+struct Record {           // as first written
+    bool     active;      // 1, then 7 padding
+    double   balance;     // 8
+    char     grade;       // 1, then 3 padding
+    int      id;          // 4
+    bool     flagged;     // 1, then 7 padding
+    int64_t  created;     // 8
+    short    region;      // 2, then 6 tail padding
+};
+
+struct RecordPacked {     // the same members, largest first
+    double   balance;
+    int64_t  created;
+    int      id;
+    short    region;
+    char     grade;
+    bool     active;
+    bool     flagged;     // 1, then 7 tail padding
+};
+
+#define SHOW(T, m) std::printf("  %-8s offset %2zu size %zu\n", #m, offsetof(T, m), sizeof(((T*)0)->m))
+
+int main() {
+    std::printf("Record: %zu bytes\n", sizeof(Record));
+    SHOW(Record, active); SHOW(Record, balance); SHOW(Record, grade); SHOW(Record, id);
+    SHOW(Record, flagged); SHOW(Record, created); SHOW(Record, region);
+
+    std::printf("\nRecordPacked: %zu bytes\n", sizeof(RecordPacked));
+    SHOW(RecordPacked, balance); SHOW(RecordPacked, created); SHOW(RecordPacked, id);
+    SHOW(RecordPacked, region); SHOW(RecordPacked, grade); SHOW(RecordPacked, active);
+    SHOW(RecordPacked, flagged);
+
+    std::size_t data = 8 + 8 + 4 + 2 + 1 + 1 + 1;
+    std::printf("\ndata in each: %zu bytes\n", data);
+    std::printf("a million Records:       %zu MB\n", sizeof(Record) * 1000000 / 1000000);
+    std::printf("a million RecordPackeds: %zu MB\n", sizeof(RecordPacked) * 1000000 / 1000000);
+    return 0;
+}
+```
+
+```text
+Record: 48 bytes
+  active   offset  0 size 1
+  balance  offset  8 size 8
+  grade    offset 16 size 1
+  id       offset 20 size 4
+  flagged  offset 24 size 1
+  created  offset 32 size 8
+  region   offset 40 size 2
+
+RecordPacked: 32 bytes
+  balance  offset  0 size 8
+  created  offset  8 size 8
+  id       offset 16 size 4
+  region   offset 20 size 2
+  grade    offset 22 size 1
+  active   offset 23 size 1
+  flagged  offset 24 size 1
+
+data in each: 25 bytes
+a million Records:       48 MB
+a million RecordPackeds: 32 MB
+```
+
+</Run>
+
+The first order puts small members before large ones three times, so 25 bytes of data take 48. Largest first, every member lands on an aligned offset without gaps, and only the 7 bytes of tail padding remain: 32 bytes. That's a third less memory and a third fewer cache lines to read when you walk an array of them. `-Wpadded` makes GCC warn about every gap it inserts.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A vtable in C style
+
+Without the `virtual` keyword, build two shapes, `Rect` and `Circle`, that dispatch `area`, `name` and `scale` through a table of function pointers. Each shape should start with a pointer to its table, and a "constructor" should set it. Call all three through a `Shape*`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Hand-written vtables" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// Virtual dispatch built by hand, the way a C program (or the compiler) does
+// it: each "class" has one static table of function pointers, and each object
+// starts with a pointer to its class's table.
+struct Shape;
+struct ShapeVTable {
+    double      (*area)(const Shape*);
+    const char* (*name)(const Shape*);
+    void        (*scale)(Shape*, double);
+};
+struct Shape { const ShapeVTable* vptr; };
+
+struct Rect   { Shape base; double w, h; };    // base first, so a Rect* is a Shape*
+struct Circle { Shape base; double r; };
+
+static double      rect_area(const Shape* s)   { auto r = (const Rect*)s; return r->w * r->h; }
+static const char* rect_name(const Shape*)     { return "rect"; }
+static void        rect_scale(Shape* s, double k) { auto r = (Rect*)s; r->w *= k; r->h *= k; }
+static double      circle_area(const Shape* s) { auto c = (const Circle*)s; return 3.14159265 * c->r * c->r; }
+static const char* circle_name(const Shape*)   { return "circle"; }
+static void        circle_scale(Shape* s, double k) { ((Circle*)s)->r *= k; }
+
+static const ShapeVTable rect_vtable   = { rect_area,   rect_name,   rect_scale };
+static const ShapeVTable circle_vtable = { circle_area, circle_name, circle_scale };
+
+// The "constructors" set the vptr, just as a C++ constructor does.
+static Rect   make_rect(double w, double h) { return Rect{ { &rect_vtable }, w, h }; }
+static Circle make_circle(double r)         { return Circle{ { &circle_vtable }, r }; }
+
+// A "virtual call": load the table from the object, then call through it.
+static double area(const Shape* s)      { return s->vptr->area(s); }
+static const char* name(const Shape* s) { return s->vptr->name(s); }
+static void scale(Shape* s, double k)   { s->vptr->scale(s, k); }
+
+int main() {
+    Rect r = make_rect(3, 4);
+    Circle c = make_circle(1);
+    Shape* shapes[] = { &r.base, &c.base };
+
+    for (Shape* s : shapes) std::printf("%-6s area %7.3f\n", name(s), area(s));
+    for (Shape* s : shapes) scale(s, 2);
+    std::puts("after scale(2):");
+    for (Shape* s : shapes) std::printf("%-6s area %7.3f\n", name(s), area(s));
+
+    std::printf("\nsizeof(Rect) = %zu: an 8-byte vptr and two doubles\n", sizeof(Rect));
+    std::printf("both rects share one table: %s\n",
+                make_rect(1, 1).base.vptr == r.base.vptr ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+rect   area  12.000
+circle area   3.142
+after scale(2):
+rect   area  48.000
+circle area  12.566
+
+sizeof(Rect) = 24: an 8-byte vptr and two doubles
+both rects share one table: yes
+```
+
+</Run>
+
+This is what the compiler does for you. Each class has one `static const` table, each object starts with a pointer to it, and a call loads the table from the object and then the function from the table, passing the object as the first argument. Putting `Shape base` first in each struct makes a `Rect*` and its `Shape*` the same address, the same rule that keeps a single base at offset 0. The Linux kernel's operations structs and GTK's classes are built the same way, in C.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>The diamond, with and without virtual
+
+Build the diamond `Top`, `Left : Top`, `Right : Top`, `Bottom : Left, Right` twice: once with ordinary inheritance and once with `Left` and `Right` inheriting `virtual Top`. For each, print `sizeof(Bottom)` and the offset of the `Top` reached through `Left` and through `Right`, and say how many `Top`s there are.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Two Tops or one" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// The diamond: Bottom inherits from Left and Right, which both inherit from Top.
+// Without virtual inheritance there are two Top subobjects in every Bottom.
+// With it, there is one, shared, and each path finds it through an offset
+// stored in the vtable.
+namespace plain {
+    struct Top    { int t = 0; };
+    struct Left   : Top { int l = 1; };
+    struct Right  : Top { int r = 2; };
+    struct Bottom : Left, Right { int b = 3; };
+}
+namespace shared {
+    struct Top    { int t = 0; };
+    struct Left   : virtual Top { int l = 1; };
+    struct Right  : virtual Top { int r = 2; };
+    struct Bottom : Left, Right { int b = 3; };
+}
+
+template <class B, class T, class L, class R>
+void report(const char* title) {
+    B obj;
+    const char* base = (const char*)&obj;
+    const T* via_left  = static_cast<const L*>(&obj);
+    const T* via_right = static_cast<const R*>(&obj);
+    std::printf("%s\n", title);
+    std::printf("  sizeof(Bottom) = %zu\n", sizeof(B));
+    std::printf("  Top via Left  at offset %td\n", (const char*)via_left - base);
+    std::printf("  Top via Right at offset %td\n", (const char*)via_right - base);
+    std::printf("  number of Top subobjects: %d\n\n", via_left == via_right ? 1 : 2);
+}
+
+int main() {
+    report<plain::Bottom, plain::Top, plain::Left, plain::Right>("ordinary inheritance:");
+    report<shared::Bottom, shared::Top, shared::Left, shared::Right>("virtual inheritance:");
+
+    // With two Tops, "the" Top is ambiguous: you must name a path.
+    plain::Bottom p;
+    p.Left::t = 10; p.Right::t = 20;
+    std::printf("plain:  Left's t = %d, Right's t = %d\n", p.Left::t, p.Right::t);
+
+    shared::Bottom s;
+    s.t = 10;                               // one Top, so no ambiguity
+    shared::Left& l = s; shared::Right& r = s;
+    r.t = 20;                               // writes the same int that l sees
+    std::printf("shared: Left's t = %d, Right's t = %d\n", l.t, r.t);
+    return 0;
+}
+```
+
+```text
+ordinary inheritance:
+  sizeof(Bottom) = 20
+  Top via Left  at offset 0
+  Top via Right at offset 8
+  number of Top subobjects: 2
+
+virtual inheritance:
+  sizeof(Bottom) = 40
+  Top via Left  at offset 32
+  Top via Right at offset 32
+  number of Top subobjects: 1
+
+plain:  Left's t = 10, Right's t = 20
+shared: Left's t = 20, Right's t = 20
+```
+
+</Run>
+
+With ordinary inheritance, each path has its own `Top`, at offsets 0 and 8, so `Bottom` holds two copies of `t` and you must say which one you mean. With virtual inheritance there is one `Top`, placed at the end, and both paths reach the same address. The price is size: `Left` and `Right` each gain a vptr to find their shared base, so 20 bytes become 40, and every access to `t` through a `Left&` loads the offset from the vtable first.
+
+</details>
+
+</div>

@@ -11,7 +11,10 @@ for name, bits, col in rows:
     w = W * bits / 64
     f.rect(X0 + W - w, y, w, 26, fill=col, stroke=col, op=.16, r=4)
     f.text(X0 + W - w + 8, y + 18, name, size=12, weight=700)
-    f.text(X0 + W - 8, y + 18, f'{bits} bits', size=11, anchor='end', fill='mute')
+    if w < 120:
+        f.text(X0 + W - w - 8, y + 18, f'{bits} bits', size=11, anchor='end', fill='mute')
+    else:
+        f.text(X0 + W - 8, y + 18, f'{bits} bits', size=11, anchor='end', fill='mute')
     y += 32
 f.text(20, 220, 'Writing eax clears the top 32 bits of rax.', size=11, fill='mute')
 f.text(20, 236, 'Writing ax or al leaves the rest alone.', size=11, fill='mute')
@@ -45,12 +48,12 @@ f.text(20, 386, 'reads the 4 bytes at address rdi + rcx*4 + 8 into eax: for an i
 
 # --- row 3: flags and jumps
 f.text(20, 428, 'Compares set flags; jumps, cmov and set read them', size=13, weight=700, mono=False)
-f.box(20, 446, 190, 80, 'cmp rax, rdx', col='k', size=13, sub='computes rax - rdx, keeps flags')
-f.arrow(212, 486, 248, 486)
-f.box(250, 446, 170, 80, 'flags', col='f', size=13, sub='ZF  SF  CF  OF')
-f.arrow(422, 486, 458, 486)
+f.box(20, 446, 236, 80, 'cmp rax, rdx', col='k', size=13, sub='computes rax - rdx, keeps flags')
+f.arrow(258, 486, 282, 486)
+f.box(284, 446, 150, 80, 'flags', col='f', size=13, sub='ZF  SF  CF  OF')
+f.arrow(436, 486, 458, 486)
 f.rect(460, 446, 440, 80, fill='p', stroke='p', op=.10, r=6)
 f.text(476, 470, 'signed:    jl  jle  jg  jge   cmovl  setg', size=12)
 f.text(476, 492, 'unsigned:  jb  jbe  ja  jae   cmovb  seta', size=12)
-f.text(476, 514, 'equality:  je  jne             cmove  sete', size=12)
+f.text(476, 514, 'equality:  je  jne            cmove  sete', size=12)
 f.save('k7-asm')
