@@ -301,7 +301,7 @@ function runner(el){
       const r=await fetch(`https://godbolt.org/api/compiler/${cfg.id}/compile`,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},
         body:JSON.stringify({source:src(),lang:cfg.lang,allowStoreCodeDebug:false,options:{userArguments:flags(),executeParameters:{args:[],stdin:el.dataset.stdin||''},compilerOptions:{executorRequest:true},filters:{execute:true},tools:[],libraries:[]}})});
       if(!r.ok)throw new Error('HTTP '+r.status);
-      const j=await r.json(),t=a=>(a||[]).map(x=>x.text).join('\n');
+      const j=await r.json(),t=a=>(a||[]).map(x=>x.text).join('\n').replace(/\x1b\[[0-9;]*[A-Za-z]/g,'').replace(/<source>/g,'example.c');
       const build=j.buildResult||{},bErr=t(build.stderr);
       let text='';
       if(j.didExecute===false||(build.code&&build.code!==0)){text=bErr||t(j.stderr)||'The program did not build.';out.classList.add('err');st.textContent='It did not compile. The messages are below.'}
