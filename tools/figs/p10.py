@@ -1,0 +1,33 @@
+from svg import Fig
+f = Fig(920, 410)
+f.text(20, 26, 'Packs hold any number of arguments; concepts say which types are allowed in', size=14, weight=700, mono=False)
+f.text(20, 64, 'template <typename... Ts>', size=13, fill='p', weight=700)
+f.text(20, 86, 'auto sum(Ts... xs) { return (xs + ...); }', size=13)
+f.text(20, 126, 'sum(1, 2.5, 3)', size=13, weight=700, fill='c')
+f.text(160, 126, '->  Ts = {int, double, int}', size=13, fill='mute')
+f.box(20, 144, 60, 34, '1', 'c', size=13)
+f.text(92, 167, '+ (', size=14)
+f.box(124, 144, 60, 34, '2.5', 'c', size=13)
+f.text(196, 167, '+', size=14)
+f.box(216, 144, 60, 34, '3', 'c', size=13)
+f.text(286, 167, ')   = 6.5', size=14)
+f.text(20, 208, 'the fold expression expands at compile time,', size=12, fill='mute', mono=False)
+f.text(20, 226, 'one + per argument, no loop and no array', size=12, fill='mute', mono=False)
+# concepts
+f.text(500, 64, 'template <Number T>', size=13, fill='p', weight=700)
+f.text(500, 86, 'T average(std::span<const T> xs);', size=13)
+f.rect(500, 106, 400, 130, fill='k', stroke='k', op=.06)
+f.text(520, 132, 'concept Number =', size=12.5, fill='k', weight=700)
+f.text(536, 152, 'std::integral<T> || std::floating_point<T>', size=12)
+rows = [('int', 'ok', 'passes'), ('double', 'ok', 'passes'), ('std::string', 'bad', 'rejected at the call')]
+for i, (t, col, msg) in enumerate(rows):
+    y = 176 + i * 20
+    f.text(536, y, t, size=12, fill=col, weight=700)
+    f.text(660, y, msg, size=12, fill=col, mono=False)
+f.line(20, 262, 900, 262)
+f.text(20, 292, 'Before concepts, a bad type failed deep inside the template body, with pages of errors.', size=12.5, mono=False)
+f.text(20, 312, 'With a concept, the error names the rule that wasn\'t met, at the line that called the function:', size=12.5, mono=False)
+f.rect(20, 326, 880, 56, fill='bad', stroke='bad', op=.06)
+f.text(36, 350, "error: no matching function for call to 'average(std::vector<std::string>&)'", size=12)
+f.text(36, 370, "note: the required expression 'std::integral<T> || std::floating_point<T>' is not satisfied", size=12)
+f.save('p10-packs-concepts')
