@@ -1,0 +1,1951 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "C++ capstone: build a key-value store"
+track: p
+num: 16
+module: p16
+meta: C++ · Capstone · about 3 hours · 8 programs · 5-question quiz · 3 exercises (two are other capstones)
+lede: "Time to put the whole C++ track to work on one real program. You'll build a small key-value store, the kind of thing at the bottom of Redis, LevelDB and every database: a clean interface, a command parser that reports errors as values, a write-ahead log with checksums that survives a crash at any byte, compaction, safe sharing between threads, and tests that compare it against a simple model across thousands of random runs and crashes. The exercises offer the other two capstones: a ray tracer and a game loop with a fixed timestep."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A store you can trust after a crash
+
+<Fig name="p16-kvstore" wide caption="Top: the path one command takes, through layers that each do one job and can be tested alone. Bottom: the bytes of one record in the write-ahead log. The length and checksum let recovery tell a complete record from a half-written one." />
+
+Three ideas carry this lesson:
+
+1. **Design the interface and the rules first.** Before any code, write down what the program must do, what it won't do, and the invariants it must never break. For this store the main one is: after any crash, the data is exactly what it was after some sequence of completed writes, never a mixture.
+2. **Grow it in small layers, each tested on its own.** A parser with no I/O, a store that only knows a `Storage` interface, an engine that returns strings instead of printing them. Small pieces with clear edges are what make the tests, the crash simulation and the later changes cheap.
+3. **Prove it, don't hope.** Exhaustive tests where the space is small (a crash at every byte), random tests against a simple model where it isn't, sanitizers on everything, and numbers for every claim about speed.
+
+## <span class="sec-tag">The theory</span>How to build something real in C++
+
+### Choosing and scoping the project
+
+The track suggests three capstones: a game engine loop, a ray tracer and a key-value store. This lesson builds the key-value store in full, because it uses the most of what the track taught: classes and value semantics, templates, `std::expected`, RAII, polymorphism behind an interface, threads, and careful work with bytes. The exercises build the other two at a smaller size.
+
+Write the scope down before writing code. This store keeps string keys and values, supports `SET`, `GET`, `DEL`, range `SCAN` and `COUNT`, survives crashes, and can shrink its log. It deliberately does not do networking, transactions across many keys, or data bigger than memory. Saying no early is how a project gets finished.
+
+### The interface and its invariants
+
+The public interface of the store is five functions: `put`, `get`, `erase`, `scan` and `size`. Keys are passed as `std::string_view`, so callers can pass literals, `std::string` or parts of a buffer without copies, and the map uses the transparent comparator `std::less<>` so lookups don't build a temporary string. `get` returns `std::optional<std::string>`: a copy, because a reference into the map would dangle as soon as another write changed it, which matters the moment threads arrive.
+
+The invariants are written down and tested:
+
+- **Log before memory.** A write is appended to the log before it changes the in-memory map, so nothing a reader has seen can be missing after a restart.
+- **Recovery produces a real past state.** After a crash, the store equals the state after the first *n* writes for some *n*. Never half of a write, never a mixture.
+- **Keys are at most 64 characters**, checked once, at the edge, by the parser.
+
+### Errors: values for the expected, exceptions for the broken
+
+A user typing `FLY away` is not exceptional; it happens all the time. So `parse()` returns `std::expected<Command, ParseError>`, and the caller has to look at the result before using it. A disk that refuses a write is different: nothing sensible can happen locally, so the storage layer throws `std::system_error` with the operating system's error code, and the top of the program catches it, reports it and stops. Mixing the two this way keeps the common paths simple and makes the rare failures impossible to ignore.
+
+### Durability: the write-ahead log
+
+The map lives in memory, so a crash loses it. The fix used by nearly every database is a *write-ahead log*: before changing the map, append a record describing the change to a file, and only then apply it. After a crash, start with an empty map and replay the log from the beginning.
+
+Two things can go wrong at the end of the log. The program can die halfway through writing a record (a *torn write*), and a disk can return garbage for a sector it was writing when the power went. So each record starts with its length and a CRC-32 checksum of the rest. Recovery stops at the first record that is incomplete or whose checksum doesn't match, and cuts the file back to the last good byte. Because the log is append-only, damage can only be at the end, so stopping there loses only writes that were never confirmed.
+
+Numbers in the log are written byte by byte in a fixed order (little-endian), never by copying a struct's memory. That makes the file format independent of the compiler's padding and the machine's byte order, so a log written on one machine can be read on another.
+
+### Compaction
+
+The log only grows: a counter updated a thousand times leaves a thousand records, and deleted keys leave records behind. *Compaction* writes a new log containing one record per live key and swaps it in. The swap must be atomic: write the new file under a temporary name, flush it to the disk, then `rename` it over the old one. A crash before the rename leaves the old log; after it, the new one. This is the same idea, at a small scale, as the compaction in LevelDB and RocksDB.
+
+### Sharing between threads
+
+A `std::shared_mutex` lets many threads read at once while a writer waits for exclusive access. Every public function takes the lock itself, so a caller can't forget it. Two rules matter beyond that. Functions return copies made while the lock is held, never references or iterators into the map. And an invariant that spans several keys, such as "the two balances always add up to 1000", needs one critical section for the whole change: two separately locked `put` calls would let a reader see the money missing in between.
+
+### Testing at three levels
+
+- **Unit tests** check each piece in isolation: the parser, the map wrapper, the record encoding.
+- **Exhaustive tests** cover a whole small space. A log of 96 bytes can be cut by a crash at 97 places, so test all 97.
+- **Model-based random tests** run thousands of random operations against both the real store and an obviously correct model (a plain `std::map`), with crashes and compactions mixed in, and compare them after every step. A fixed seed makes any failure reproducible. This kind of test finds the bugs nobody thought to write a test for.
+
+Run them all under AddressSanitizer and UndefinedBehaviorSanitizer, and the threaded parts under ThreadSanitizer.
+
+### Shipping it
+
+A finished project has the shape from C++ 14: headers for the public interface in `include/`, implementation in `src/`, tests in `tests/`, a `CMakeLists.txt` that builds the library, the command-line tool and the tests, CI that runs everything with sanitizers on every push, and a README that says what it does, what it doesn't, and how to run it. Benchmarks, as in C++ 15, back any claim about speed.
+
+<Callout kind="core">
+What does "on the disk" actually mean? When <code>write()</code> returns, the bytes are only in the operating system's page cache in memory; the kernel writes them to the device later. <code>fsync(fd)</code> blocks until the file's data and size have reached the device and the device reports them stored, which is why every append in the file version calls it, and why databases batch many writes into one <code>fsync</code> (group commit) to go faster. <code>rename()</code> is atomic on POSIX file systems: another process sees either the old file or the new one under the name, never a mixture. But the rename is a change to the directory, so it is only durable once the directory itself has been <code>fsync</code>ed too. Even then a device can tear a sector in half during a power cut, which is the reason every record carries a checksum rather than trusting the length alone.
+</Callout>
+
+## <span class="sec-tag">The code</span>Building the store one layer at a time
+
+Each program below is complete on its own, so you can run and change it here. That means the log code from program 3 appears again in programs 4, 5, 7 and 8; in a real project it would live in one header.
+
+<Run title="1. The interface, and tests for it" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// The whole store, version 1. The public interface is deliberately small:
+// everything later in the lesson (the log, recovery, locking) hides behind it.
+class Store {
+public:
+    void put(std::string_view key, std::string_view value) {
+        data_.insert_or_assign(std::string(key), std::string(value));
+    }
+    std::optional<std::string> get(std::string_view key) const {
+        auto it = data_.find(key);   // std::less<> lets find() take a string_view: no temporary string
+        if (it == data_.end()) return std::nullopt;
+        return it->second;
+    }
+    bool erase(std::string_view key) {
+        auto it = data_.find(key);
+        if (it == data_.end()) return false;
+        data_.erase(it);
+        return true;
+    }
+    // Every pair with from <= key < to, in key order.
+    std::vector<std::pair<std::string, std::string>> scan(std::string_view from, std::string_view to) const {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (auto it = data_.lower_bound(from); it != data_.end() && it->first < to; ++it)
+            out.emplace_back(it->first, it->second);
+        return out;
+    }
+    std::size_t size() const { return data_.size(); }
+
+private:
+    std::map<std::string, std::string, std::less<>> data_;
+};
+
+// A tiny test harness: a named test is a function, a failed CHECK prints its line.
+int g_failed = 0;
+#define CHECK(cond) \
+    do { if (!(cond)) { std::printf("    FAILED line %d: %s\n", __LINE__, #cond); ++g_failed; } } while (0)
+
+void run(const char *name, void (*test)()) {
+    int before = g_failed;
+    test();
+    std::printf("%-40s %s\n", name, g_failed == before ? "ok" : "FAILED");
+}
+
+int main() {
+    run("a missing key gives nothing", [] {
+        Store s;
+        CHECK(!s.get("nope"));
+        CHECK(s.size() == 0);
+    });
+    run("put then get", [] {
+        Store s;
+        s.put("city", "Dhaka");
+        CHECK(s.get("city") == "Dhaka");
+    });
+    run("put on an existing key overwrites it", [] {
+        Store s;
+        s.put("city", "Dhaka");
+        s.put("city", "Sylhet");
+        CHECK(s.get("city") == "Sylhet");
+        CHECK(s.size() == 1);
+    });
+    run("erase reports whether the key existed", [] {
+        Store s;
+        s.put("k", "v");
+        CHECK(s.erase("k"));
+        CHECK(!s.erase("k"));
+        CHECK(!s.get("k"));
+    });
+    run("scan is half-open and sorted", [] {
+        Store s;
+        for (auto k : {"d", "a", "c", "b", "e"}) s.put(k, std::string(k) + k);
+        auto r = s.scan("b", "d");
+        CHECK(r.size() == 2);
+        CHECK(r.size() == 2 && r[0].first == "b" && r[1].first == "c");
+        CHECK(r.size() == 2 && r[1].second == "cc");
+    });
+    run("empty keys and values are allowed", [] {
+        Store s;
+        s.put("", "");
+        CHECK(s.get("") == "");
+        CHECK(s.size() == 1);
+    });
+    std::printf("%s\n", g_failed == 0 ? "all tests passed" : "some tests failed");
+    return g_failed == 0 ? 0 : 1;
+}
+```
+
+```text
+a missing key gives nothing              ok
+put then get                             ok
+put on an existing key overwrites it     ok
+erase reports whether the key existed    ok
+scan is half-open and sorted             ok
+empty keys and values are allowed        ok
+all tests passed
+```
+
+</Run>
+
+The tests come with the class from the start. Each one checks one behaviour and has a name that says which; a failure prints the line, and the program's exit code says whether everything passed, which is what a CI system looks at. Note the half-open range in `scan`: `scan("b", "d")` returns b and c but not d, the same convention as iterators, so ranges join up without gaps or overlaps.
+
+<Run title="2. A command parser that returns errors as values" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <expected>
+#include <string>
+#include <string_view>
+
+enum class Op { Set, Get, Del, Scan, Count };
+enum class ParseError { Empty, UnknownCommand, MissingArgument, TooManyArguments, KeyTooLong };
+
+struct Command {
+    Op op;
+    std::string key;    // SCAN: the start key
+    std::string value;  // SET: the value (may hold spaces); SCAN: the end key
+};
+
+constexpr std::size_t max_key = 64;
+
+std::string_view describe(ParseError e) {
+    switch (e) {
+    case ParseError::Empty:            return "empty line";
+    case ParseError::UnknownCommand:   return "unknown command";
+    case ParseError::MissingArgument:  return "missing argument";
+    case ParseError::TooManyArguments: return "too many arguments";
+    case ParseError::KeyTooLong:       return "key longer than 64 characters";
+    }
+    return "?";
+}
+
+// Remove leading spaces, then cut off and return the first word.
+std::string_view next_word(std::string_view &rest) {
+    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+    std::size_t n = 0;
+    while (n < rest.size() && !std::isspace(static_cast<unsigned char>(rest[n]))) ++n;
+    std::string_view word = rest.substr(0, n);
+    rest.remove_prefix(n);
+    return word;
+}
+
+bool same_word(std::string_view a, std::string_view b) {   // case-insensitive
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (std::toupper(static_cast<unsigned char>(a[i])) != b[i]) return false;
+    return true;
+}
+
+// Parse one line. Bad input is an expected outcome here, not an exceptional one,
+// so the error travels in the return value and the caller has to look at it.
+std::expected<Command, ParseError> parse(std::string_view line) {
+    std::string_view rest = line;
+    std::string_view word = next_word(rest);
+    if (word.empty()) return std::unexpected(ParseError::Empty);
+
+    Op op;
+    int args;                                   // how many key arguments follow
+    if      (same_word(word, "SET"))   { op = Op::Set;   args = 1; }
+    else if (same_word(word, "GET"))   { op = Op::Get;   args = 1; }
+    else if (same_word(word, "DEL"))   { op = Op::Del;   args = 1; }
+    else if (same_word(word, "SCAN"))  { op = Op::Scan;  args = 2; }
+    else if (same_word(word, "COUNT")) { op = Op::Count; args = 0; }
+    else return std::unexpected(ParseError::UnknownCommand);
+
+    Command cmd{op, "", ""};
+    for (int i = 0; i < args; ++i) {
+        std::string_view k = next_word(rest);
+        if (k.empty()) return std::unexpected(ParseError::MissingArgument);
+        if (k.size() > max_key) return std::unexpected(ParseError::KeyTooLong);
+        (i == 0 ? cmd.key : cmd.value) = k;
+    }
+    if (op == Op::Set) {                        // the value is the rest of the line
+        while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+        if (rest.empty()) return std::unexpected(ParseError::MissingArgument);
+        cmd.value = rest;
+    } else if (!next_word(rest).empty()) {
+        return std::unexpected(ParseError::TooManyArguments);
+    }
+    return cmd;
+}
+
+std::string show(const Command &c) {
+    switch (c.op) {
+    case Op::Set:   return "SET   key=" + c.key + " value=\"" + c.value + "\"";
+    case Op::Get:   return "GET   key=" + c.key;
+    case Op::Del:   return "DEL   key=" + c.key;
+    case Op::Scan:  return "SCAN  from=" + c.key + " to=" + c.value;
+    case Op::Count: return "COUNT";
+    }
+    return "?";
+}
+
+int main() {
+    const std::string long_key = "GET " + std::string(70, 'x');
+    const std::string_view lines[] = {
+        "SET city Dhaka", "set greeting hello, world", "  GET   city  ", "SCAN a m", "count",
+        "", "FLY away", "GET", "SET lonely", "DEL a b", long_key,
+    };
+    for (std::string_view line : lines) {
+        auto cmd = parse(line);
+        std::string shown = line.size() > 30 ? std::string(line.substr(0, 27)) + "..." : std::string(line);
+        if (cmd) std::printf("%-32s -> %s\n", ("\"" + shown + "\"").c_str(), show(*cmd).c_str());
+        else     std::printf("%-32s -> error: %s\n", ("\"" + shown + "\"").c_str(), describe(cmd.error()).data());
+    }
+}
+```
+
+```text
+"SET city Dhaka"                 -> SET   key=city value="Dhaka"
+"set greeting hello, world"      -> SET   key=greeting value="hello, world"
+"  GET   city  "                 -> GET   key=city
+"SCAN a m"                       -> SCAN  from=a to=m
+"count"                          -> COUNT
+""                               -> error: empty line
+"FLY away"                       -> error: unknown command
+"GET"                            -> error: missing argument
+"SET lonely"                     -> error: missing argument
+"DEL a b"                        -> error: too many arguments
+"GET xxxxxxxxxxxxxxxxxxxxxxx..." -> error: key longer than 64 characters
+```
+
+</Run>
+
+`parse()` never prints and never throws. It turns a line into a `Command` or a `ParseError`, and `std::unexpected` marks the error path. Because the function has no I/O, it can be tested with a list of strings, as here. `next_word` works on a `string_view` and only moves its start, so splitting a line copies nothing until a `Command` is built.
+
+<Run title="3. Log records with a length and a checksum" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <string_view>
+
+// ---- CRC-32 (the same checksum zip and PNG use) ----
+std::uint32_t crc32(std::string_view data) {
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : data) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+// ---- log records: [length u32][crc u32][payload], payload = [type u8][klen u32][key][vlen u32][value] ----
+enum class RecType : std::uint8_t { Put = 1, Erase = 2 };
+struct Record { RecType type; std::string key, value; };
+
+void put_u32(std::string &out, std::uint32_t v) {          // little-endian, whatever the machine
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+bool get_u32(std::string_view &in, std::uint32_t &v) {
+    if (in.size() < 4) return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i) v |= std::uint32_t(static_cast<unsigned char>(in[i])) << (8 * i);
+    in.remove_prefix(4);
+    return true;
+}
+
+std::string encode(const Record &r) {
+    std::string payload;
+    payload.push_back(static_cast<char>(r.type));
+    put_u32(payload, static_cast<std::uint32_t>(r.key.size()));
+    payload += r.key;
+    put_u32(payload, static_cast<std::uint32_t>(r.value.size()));
+    payload += r.value;
+    std::string out;
+    put_u32(out, static_cast<std::uint32_t>(payload.size()));
+    put_u32(out, crc32(payload));
+    return out + payload;
+}
+
+struct Replay {
+    std::size_t records = 0;   // how many complete, valid records were applied
+    std::size_t good_bytes = 0;// where the valid part of the log ends
+    std::string problem;       // empty if the whole log was valid
+};
+
+// Read records until the log ends or something is wrong. A crash can only damage the
+// end of an append-only log, so stopping at the first bad record is the right recovery.
+template <typename Apply>
+Replay replay(std::string_view log, Apply apply) {
+    Replay r;
+    std::string_view in = log;
+    while (!in.empty()) {
+        std::uint32_t len, crc;
+        if (!get_u32(in, len) || !get_u32(in, crc) || in.size() < len) { r.problem = "torn record at the end"; break; }
+        std::string_view payload = in.substr(0, len);
+        if (crc32(payload) != crc) { r.problem = "checksum mismatch"; break; }
+        in.remove_prefix(len);
+        std::uint32_t klen, vlen;
+        Record rec;
+        rec.type = static_cast<RecType>(payload.empty() ? 0 : payload[0]);
+        payload.remove_prefix(payload.empty() ? 0 : 1);
+        if (!get_u32(payload, klen) || payload.size() < klen) { r.problem = "malformed record"; break; }
+        rec.key = payload.substr(0, klen);
+        payload.remove_prefix(klen);
+        if (!get_u32(payload, vlen) || payload.size() != vlen) { r.problem = "malformed record"; break; }
+        rec.value = payload;
+        apply(rec);
+        ++r.records;
+        r.good_bytes = log.size() - in.size();
+    }
+    return r;
+}
+
+using Map = std::map<std::string, std::string, std::less<>>;
+
+void apply_to(Map &m, const Record &r) {
+    if (r.type == RecType::Put) m.insert_or_assign(r.key, r.value);
+    else m.erase(r.key);
+}
+
+void dump(std::string_view bytes) {
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+        std::printf("%02x%s", static_cast<unsigned char>(bytes[i]), i == 3 || i == 7 || i == 8 ? " | " : " ");
+    std::printf("\n");
+}
+
+int main() {
+    std::printf("crc32(\"123456789\") = %08x (the standard check value is cbf43926)\n\n", crc32("123456789"));
+
+    std::string first = encode({RecType::Put, "city", "Dhaka"});
+    std::printf("PUT city=Dhaka is %zu bytes: length | crc | type | key length, key, value length, value\n", first.size());
+    dump(first);
+
+    std::string log = first + encode({RecType::Put, "lang", "C++"}) + encode({RecType::Erase, "city", ""}) +
+                      encode({RecType::Put, "year", "2026"});
+    std::printf("\nthe log holds 4 records in %zu bytes\n", log.size());
+
+    Map m;
+    Replay r = replay(log, [&](const Record &rec) { apply_to(m, rec); });
+    std::printf("replay: %zu records, problem: %s\n", r.records, r.problem.empty() ? "none" : r.problem.c_str());
+    for (auto &[k, v] : m) std::printf("  %s = %s\n", k.c_str(), v.c_str());
+
+    std::string damaged = log;
+    damaged[first.size() + 13] ^= 0x20;             // flip one bit inside record 2's key
+    Map m2;
+    Replay r2 = replay(damaged, [&](const Record &rec) { apply_to(m2, rec); });
+    std::printf("\none bit flipped in record 2: %zu record applied, stopped at byte %zu: %s\n",
+                r2.records, r2.good_bytes, r2.problem.c_str());
+
+    std::string torn = log.substr(0, log.size() - 3);   // the last write was cut short
+    Map m3;
+    Replay r3 = replay(torn, [&](const Record &rec) { apply_to(m3, rec); });
+    std::printf("last 3 bytes missing:          %zu records applied, stopped at byte %zu: %s\n",
+                r3.records, r3.good_bytes, r3.problem.c_str());
+}
+```
+
+```text
+crc32("123456789") = cbf43926 (the standard check value is cbf43926)
+
+PUT city=Dhaka is 26 bytes: length | crc | type | key length, key, value length, value
+12 00 00 00 | d6 17 fb 55 | 01 | 04 00 00 00 63 69 74 79 05 00 00 00 44 68 61 6b 61 
+
+the log holds 4 records in 96 bytes
+replay: 4 records, problem: none
+  lang = C++
+  year = 2026
+
+one bit flipped in record 2: 1 record applied, stopped at byte 26: checksum mismatch
+last 3 bytes missing:          3 records applied, stopped at byte 71: torn record at the end
+```
+
+</Run>
+
+The first line checks the CRC-32 code against the standard check value, which is the quickest way to know a checksum is implemented right. The hex dump shows the record format from the figure: 18 bytes of payload, its checksum, then the payload itself. Replaying a log with one flipped bit stops at the damaged record, and a log with its last 3 bytes missing stops at the torn one. In both cases everything before it is kept.
+
+<Run title="4. A crash at every byte" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// ---- CRC-32 (the same checksum zip and PNG use) ----
+std::uint32_t crc32(std::string_view data) {
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : data) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+// ---- log records: [length u32][crc u32][payload], payload = [type u8][klen u32][key][vlen u32][value] ----
+enum class RecType : std::uint8_t { Put = 1, Erase = 2 };
+struct Record { RecType type; std::string key, value; };
+
+void put_u32(std::string &out, std::uint32_t v) {          // little-endian, whatever the machine
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+bool get_u32(std::string_view &in, std::uint32_t &v) {
+    if (in.size() < 4) return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i) v |= std::uint32_t(static_cast<unsigned char>(in[i])) << (8 * i);
+    in.remove_prefix(4);
+    return true;
+}
+
+std::string encode(const Record &r) {
+    std::string payload;
+    payload.push_back(static_cast<char>(r.type));
+    put_u32(payload, static_cast<std::uint32_t>(r.key.size()));
+    payload += r.key;
+    put_u32(payload, static_cast<std::uint32_t>(r.value.size()));
+    payload += r.value;
+    std::string out;
+    put_u32(out, static_cast<std::uint32_t>(payload.size()));
+    put_u32(out, crc32(payload));
+    return out + payload;
+}
+
+struct Replay {
+    std::size_t records = 0;   // how many complete, valid records were applied
+    std::size_t good_bytes = 0;// where the valid part of the log ends
+    std::string problem;       // empty if the whole log was valid
+};
+
+// Read records until the log ends or something is wrong. A crash can only damage the
+// end of an append-only log, so stopping at the first bad record is the right recovery.
+template <typename Apply>
+Replay replay(std::string_view log, Apply apply) {
+    Replay r;
+    std::string_view in = log;
+    while (!in.empty()) {
+        std::uint32_t len, crc;
+        if (!get_u32(in, len) || !get_u32(in, crc) || in.size() < len) { r.problem = "torn record at the end"; break; }
+        std::string_view payload = in.substr(0, len);
+        if (crc32(payload) != crc) { r.problem = "checksum mismatch"; break; }
+        in.remove_prefix(len);
+        std::uint32_t klen, vlen;
+        Record rec;
+        rec.type = static_cast<RecType>(payload.empty() ? 0 : payload[0]);
+        payload.remove_prefix(payload.empty() ? 0 : 1);
+        if (!get_u32(payload, klen) || payload.size() < klen) { r.problem = "malformed record"; break; }
+        rec.key = payload.substr(0, klen);
+        payload.remove_prefix(klen);
+        if (!get_u32(payload, vlen) || payload.size() != vlen) { r.problem = "malformed record"; break; }
+        rec.value = payload;
+        apply(rec);
+        ++r.records;
+        r.good_bytes = log.size() - in.size();
+    }
+    return r;
+}
+
+using Map = std::map<std::string, std::string, std::less<>>;
+
+void apply_to(Map &m, const Record &r) {
+    if (r.type == RecType::Put) m.insert_or_assign(r.key, r.value);
+    else m.erase(r.key);
+}
+
+int main() {
+    const std::vector<Record> ops = {
+        {RecType::Put, "a", "1"}, {RecType::Put, "b", "2"}, {RecType::Erase, "a", ""},
+        {RecType::Put, "b", "two"}, {RecType::Put, "c", "3"},
+    };
+    // The state after each prefix of the operations: what recovery is allowed to produce.
+    std::vector<Map> after(ops.size() + 1);
+    std::string log;
+    std::vector<std::size_t> ends;                  // where each record ends in the log
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        after[i + 1] = after[i];
+        apply_to(after[i + 1], ops[i]);
+        log += encode(ops[i]);
+        ends.push_back(log.size());
+    }
+    std::printf("%zu records, %zu bytes; a crash can cut the log at any of %zu points\n\n",
+                ops.size(), log.size(), log.size() + 1);
+
+    // Crash after every possible number of bytes reached the disk, then recover.
+    std::size_t torn = 0, wrong = 0;
+    std::vector<std::size_t> first_cut(ops.size() + 1, SIZE_MAX), last_cut(ops.size() + 1, 0);
+    for (std::size_t cut = 0; cut <= log.size(); ++cut) {
+        Map m;
+        Replay r = replay(std::string_view(log).substr(0, cut), [&](const Record &rec) { apply_to(m, rec); });
+        if (!r.problem.empty()) ++torn;
+        if (m != after[r.records]) ++wrong;                 // must equal some committed prefix
+        if (r.good_bytes != (r.records ? ends[r.records - 1] : 0)) ++wrong;
+        first_cut[r.records] = std::min(first_cut[r.records], cut);
+        last_cut[r.records] = std::max(last_cut[r.records], cut);
+    }
+    for (std::size_t k = 0; k <= ops.size(); ++k)
+        std::printf("cut at bytes %3zu to %3zu -> recovers %zu of %zu operations\n", first_cut[k], last_cut[k], k, ops.size());
+    std::printf("\ncuts that left a torn record: %zu (recovery dropped it each time)\n", torn);
+    std::printf("recoveries that produced a state that never existed: %zu\n", wrong);
+}
+```
+
+```text
+5 records, 96 bytes; a crash can cut the log at any of 97 points
+
+cut at bytes   0 to  18 -> recovers 0 of 5 operations
+cut at bytes  19 to  37 -> recovers 1 of 5 operations
+cut at bytes  38 to  55 -> recovers 2 of 5 operations
+cut at bytes  56 to  76 -> recovers 3 of 5 operations
+cut at bytes  77 to  95 -> recovers 4 of 5 operations
+cut at bytes  96 to  96 -> recovers 5 of 5 operations
+
+cuts that left a torn record: 91 (recovery dropped it each time)
+recoveries that produced a state that never existed: 0
+```
+
+</Run>
+
+This is the second invariant, tested exhaustively. Every one of the 97 possible crash points recovers exactly the operations whose records were complete, and none produces a state that never existed. Cuts in the middle of a record leave a torn tail, which replay detects and drops. Tests like this are cheap when the code is built from small functions that take bytes and return results.
+
+<Run title="5. Storage behind an interface, and compaction" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+
+// ---- CRC-32 (the same checksum zip and PNG use) ----
+std::uint32_t crc32(std::string_view data) {
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : data) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+// ---- log records: [length u32][crc u32][payload], payload = [type u8][klen u32][key][vlen u32][value] ----
+enum class RecType : std::uint8_t { Put = 1, Erase = 2 };
+struct Record { RecType type; std::string key, value; };
+
+void put_u32(std::string &out, std::uint32_t v) {          // little-endian, whatever the machine
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+bool get_u32(std::string_view &in, std::uint32_t &v) {
+    if (in.size() < 4) return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i) v |= std::uint32_t(static_cast<unsigned char>(in[i])) << (8 * i);
+    in.remove_prefix(4);
+    return true;
+}
+
+std::string encode(const Record &r) {
+    std::string payload;
+    payload.push_back(static_cast<char>(r.type));
+    put_u32(payload, static_cast<std::uint32_t>(r.key.size()));
+    payload += r.key;
+    put_u32(payload, static_cast<std::uint32_t>(r.value.size()));
+    payload += r.value;
+    std::string out;
+    put_u32(out, static_cast<std::uint32_t>(payload.size()));
+    put_u32(out, crc32(payload));
+    return out + payload;
+}
+
+struct Replay {
+    std::size_t records = 0;   // how many complete, valid records were applied
+    std::size_t good_bytes = 0;// where the valid part of the log ends
+    std::string problem;       // empty if the whole log was valid
+};
+
+// Read records until the log ends or something is wrong. A crash can only damage the
+// end of an append-only log, so stopping at the first bad record is the right recovery.
+template <typename Apply>
+Replay replay(std::string_view log, Apply apply) {
+    Replay r;
+    std::string_view in = log;
+    while (!in.empty()) {
+        std::uint32_t len, crc;
+        if (!get_u32(in, len) || !get_u32(in, crc) || in.size() < len) { r.problem = "torn record at the end"; break; }
+        std::string_view payload = in.substr(0, len);
+        if (crc32(payload) != crc) { r.problem = "checksum mismatch"; break; }
+        in.remove_prefix(len);
+        std::uint32_t klen, vlen;
+        Record rec;
+        rec.type = static_cast<RecType>(payload.empty() ? 0 : payload[0]);
+        payload.remove_prefix(payload.empty() ? 0 : 1);
+        if (!get_u32(payload, klen) || payload.size() < klen) { r.problem = "malformed record"; break; }
+        rec.key = payload.substr(0, klen);
+        payload.remove_prefix(klen);
+        if (!get_u32(payload, vlen) || payload.size() != vlen) { r.problem = "malformed record"; break; }
+        rec.value = payload;
+        apply(rec);
+        ++r.records;
+        r.good_bytes = log.size() - in.size();
+    }
+    return r;
+}
+
+// Where the bytes live. The store only knows this interface, so tests can use memory
+// and the real program a file (see the file version after the project).
+class Storage {
+public:
+    virtual ~Storage() = default;
+    virtual void append(std::string_view bytes) = 0;
+    virtual std::string read_all() const = 0;
+    virtual void replace_all(std::string_view bytes) = 0;   // must be atomic: old or new, never half
+    virtual std::size_t size() const = 0;
+};
+
+class MemoryStorage : public Storage {
+public:
+    void append(std::string_view b) override { bytes_ += b; }
+    std::string read_all() const override { return bytes_; }
+    void replace_all(std::string_view b) override { bytes_ = b; }
+    std::size_t size() const override { return bytes_.size(); }
+private:
+    std::string bytes_;
+};
+
+class KV {
+public:
+    explicit KV(Storage &disk) : disk_(disk) {
+        Replay r = replay(disk_.read_all(), [this](const Record &rec) { apply(rec); });
+        if (!r.problem.empty()) disk_.replace_all(disk_.read_all().substr(0, r.good_bytes)); // drop a torn tail
+    }
+    void put(std::string_view k, std::string_view v) { write({RecType::Put, std::string(k), std::string(v)}); }
+    void erase(std::string_view k) { write({RecType::Erase, std::string(k), ""}); }
+    const auto &data() const { return data_; }
+
+    // Rewrite the log as one PUT per live key. Old values and erased keys disappear.
+    void compact() {
+        std::string fresh;
+        for (auto &[k, v] : data_) fresh += encode({RecType::Put, k, v});
+        disk_.replace_all(fresh);
+    }
+
+private:
+    void write(const Record &rec) {
+        disk_.append(encode(rec));   // log first...
+        apply(rec);                  // ...then memory, so memory never holds what the disk lacks
+    }
+    void apply(const Record &rec) {
+        if (rec.type == RecType::Put) data_.insert_or_assign(rec.key, rec.value);
+        else data_.erase(rec.key);
+    }
+    Storage &disk_;
+    std::map<std::string, std::string, std::less<>> data_;
+};
+
+int main() {
+    MemoryStorage disk;
+    {
+        KV kv(disk);
+        for (int round = 0; round < 1000; ++round)              // 10 counters, each updated 100 times
+            kv.put("counter" + std::to_string(round % 10), std::to_string(round));
+        for (int i = 0; i < 20; ++i) kv.put("temp" + std::to_string(i), std::string(100, 't'));
+        for (int i = 0; i < 20; ++i) kv.erase("temp" + std::to_string(i));
+        std::printf("live keys: %zu, log: %zu bytes\n", kv.data().size(), disk.size());
+
+        auto before = kv.data();
+        kv.compact();
+        std::printf("after compaction: %zu bytes\n", disk.size());
+        KV reopened(disk);
+        std::printf("reopened from the compacted log, same contents: %s\n", reopened.data() == before ? "yes" : "no");
+    }   // the store "shuts down" here
+
+    // A crash in the middle of a write: append half a record, then reopen.
+    std::string half = encode({RecType::Put, "counter0", "lost"});
+    disk.append(std::string_view(half).substr(0, half.size() / 2));
+    std::printf("\nhalf a record appended, log: %zu bytes\n", disk.size());
+    KV recovered(disk);
+    std::printf("reopened: %zu keys, counter0 = %s, log trimmed back to %zu bytes\n",
+                recovered.data().size(), recovered.data().at("counter0").c_str(), disk.size());
+}
+```
+
+```text
+live keys: 10, log: 30790 bytes
+after compaction: 280 bytes
+reopened from the compacted log, same contents: yes
+
+half a record appended, log: 294 bytes
+reopened: 10 keys, counter0 = 990, log trimmed back to 280 bytes
+```
+
+</Run>
+
+`KV` only knows the abstract `Storage`, so this program, the tests and the real tool can all use it with different storage. A thousand updates to ten counters left 30,790 bytes of history; compaction rewrote that as 280 bytes with the same contents. The constructor is the recovery: it replays the log and, if the end is torn, cuts the file back so new records aren't appended after garbage.
+
+<Run title="6. Many readers, one writer" lang="cpp" flags="-pthread">
+
+```cpp
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+// Many readers at once, or one writer alone. Every public function takes the lock,
+// so callers can't forget, and no reference into the map ever escapes the lock.
+class SharedStore {
+public:
+    std::optional<std::string> get(std::string_view key) const {
+        std::shared_lock lock(mu_);
+        auto it = data_.find(key);
+        if (it == data_.end()) return std::nullopt;
+        return it->second;                       // a copy, made while the lock is held
+    }
+    void put(std::string_view key, std::string_view value) {
+        std::unique_lock lock(mu_);
+        data_.insert_or_assign(std::string(key), std::string(value));
+    }
+    // A change to two keys that must look like one: done in a single exclusive section.
+    void transfer(std::string_view from, std::string_view to, long amount) {
+        std::unique_lock lock(mu_);
+        long a = std::stol(data_.at(std::string(from)));
+        long b = std::stol(data_.at(std::string(to)));
+        data_.insert_or_assign(std::string(from), std::to_string(a - amount));
+        data_.insert_or_assign(std::string(to), std::to_string(b + amount));
+    }
+    long total(std::string_view k1, std::string_view k2) const {
+        std::shared_lock lock(mu_);
+        return std::stol(data_.find(k1)->second) + std::stol(data_.find(k2)->second);
+    }
+    std::size_t size() const {
+        std::shared_lock lock(mu_);
+        return data_.size();
+    }
+
+private:
+    mutable std::shared_mutex mu_;
+    std::map<std::string, std::string, std::less<>> data_;
+};
+
+int main() {
+    SharedStore s;
+    s.put("alice", "500");
+    s.put("bob", "500");
+
+    std::vector<std::thread> threads;
+    std::vector<long> bad(4, 0), reads(4, 0);
+
+    for (int w = 0; w < 2; ++w)                      // writers: their own keys, plus transfers
+        threads.emplace_back([&s, w] {
+            for (int i = 0; i < 20000; ++i) {
+                std::string key = "w" + std::to_string(w) + ":" + std::to_string(i % 100);
+                s.put(key, key + "#" + std::to_string(i));
+                s.transfer(w == 0 ? "alice" : "bob", w == 0 ? "bob" : "alice", i % 7);
+            }
+        });
+    for (int r = 0; r < 4; ++r)                      // readers: check what they see is never half-done
+        threads.emplace_back([&s, &bad, &reads, r] {
+            for (int i = 0; i < 20000; ++i) {
+                std::string key = "w" + std::to_string(i % 2) + ":" + std::to_string((i * 7 + r) % 100);
+                if (auto v = s.get(key); v && v->rfind(key + "#", 0) != 0) ++bad[r];
+                if (s.total("alice", "bob") != 1000) ++bad[r];
+                reads[r] += 2;
+            }
+        });
+    for (auto &t : threads) t.join();
+
+    long all_reads = 0, all_bad = 0;
+    for (int r = 0; r < 4; ++r) { all_reads += reads[r]; all_bad += bad[r]; }
+    std::printf("2 writers x 20000 puts and transfers, 4 readers x 20000 checks\n");
+    std::printf("reads: %ld, reads that saw a half-finished change: %ld\n", all_reads, all_bad);
+    std::printf("keys at the end: %zu (2 + 2 x 100)\n", s.size());
+    std::printf("alice + bob = %ld, last value of w1:99 = %s\n", s.total("alice", "bob"), s.get("w1:99")->c_str());
+}
+```
+
+```text
+2 writers x 20000 puts and transfers, 4 readers x 20000 checks
+reads: 160000, reads that saw a half-finished change: 0
+keys at the end: 202 (2 + 2 x 100)
+alice + bob = 1000, last value of w1:99 = w1:99#19999
+```
+
+</Run>
+
+160,000 reads ran alongside 80,000 writes and never saw a value from one key under another key's name, or the two balances mid-transfer. Run it as many times as you like; the counts at the end are always the same, because the locking makes every operation appear to happen at one instant. To see why `transfer` needs its own function, imagine it written as two `put` calls: between them, a reader taking the shared lock would find 1000 minus the amount. ThreadSanitizer (`-fsanitize=thread`) reports no races in this program.
+
+<Run title="7. Random tests against a model, with crashes" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// ---- CRC-32 (the same checksum zip and PNG use) ----
+std::uint32_t crc32(std::string_view data) {
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : data) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+// ---- log records: [length u32][crc u32][payload], payload = [type u8][klen u32][key][vlen u32][value] ----
+enum class RecType : std::uint8_t { Put = 1, Erase = 2 };
+struct Record { RecType type; std::string key, value; };
+
+void put_u32(std::string &out, std::uint32_t v) {          // little-endian, whatever the machine
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+bool get_u32(std::string_view &in, std::uint32_t &v) {
+    if (in.size() < 4) return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i) v |= std::uint32_t(static_cast<unsigned char>(in[i])) << (8 * i);
+    in.remove_prefix(4);
+    return true;
+}
+
+std::string encode(const Record &r) {
+    std::string payload;
+    payload.push_back(static_cast<char>(r.type));
+    put_u32(payload, static_cast<std::uint32_t>(r.key.size()));
+    payload += r.key;
+    put_u32(payload, static_cast<std::uint32_t>(r.value.size()));
+    payload += r.value;
+    std::string out;
+    put_u32(out, static_cast<std::uint32_t>(payload.size()));
+    put_u32(out, crc32(payload));
+    return out + payload;
+}
+
+struct Replay {
+    std::size_t records = 0;   // how many complete, valid records were applied
+    std::size_t good_bytes = 0;// where the valid part of the log ends
+    std::string problem;       // empty if the whole log was valid
+};
+
+// Read records until the log ends or something is wrong. A crash can only damage the
+// end of an append-only log, so stopping at the first bad record is the right recovery.
+template <typename Apply>
+Replay replay(std::string_view log, Apply apply) {
+    Replay r;
+    std::string_view in = log;
+    while (!in.empty()) {
+        std::uint32_t len, crc;
+        if (!get_u32(in, len) || !get_u32(in, crc) || in.size() < len) { r.problem = "torn record at the end"; break; }
+        std::string_view payload = in.substr(0, len);
+        if (crc32(payload) != crc) { r.problem = "checksum mismatch"; break; }
+        in.remove_prefix(len);
+        std::uint32_t klen, vlen;
+        Record rec;
+        rec.type = static_cast<RecType>(payload.empty() ? 0 : payload[0]);
+        payload.remove_prefix(payload.empty() ? 0 : 1);
+        if (!get_u32(payload, klen) || payload.size() < klen) { r.problem = "malformed record"; break; }
+        rec.key = payload.substr(0, klen);
+        payload.remove_prefix(klen);
+        if (!get_u32(payload, vlen) || payload.size() != vlen) { r.problem = "malformed record"; break; }
+        rec.value = payload;
+        apply(rec);
+        ++r.records;
+        r.good_bytes = log.size() - in.size();
+    }
+    return r;
+}
+
+// Where the bytes live. The store only knows this interface, so tests can use memory
+// and the real program a file (see the file version after the project).
+class Storage {
+public:
+    virtual ~Storage() = default;
+    virtual void append(std::string_view bytes) = 0;
+    virtual std::string read_all() const = 0;
+    virtual void replace_all(std::string_view bytes) = 0;   // must be atomic: old or new, never half
+    virtual std::size_t size() const = 0;
+};
+
+class MemoryStorage : public Storage {
+public:
+    void append(std::string_view b) override { bytes_ += b; }
+    std::string read_all() const override { return bytes_; }
+    void replace_all(std::string_view b) override { bytes_ = b; }
+    std::size_t size() const override { return bytes_.size(); }
+private:
+    std::string bytes_;
+};
+
+class KV {
+public:
+    explicit KV(Storage &disk) : disk_(disk) {
+        Replay r = replay(disk_.read_all(), [this](const Record &rec) { apply(rec); });
+        if (!r.problem.empty()) disk_.replace_all(disk_.read_all().substr(0, r.good_bytes)); // drop a torn tail
+    }
+    void put(std::string_view k, std::string_view v) { write({RecType::Put, std::string(k), std::string(v)}); }
+    void erase(std::string_view k) { write({RecType::Erase, std::string(k), ""}); }
+    const auto &data() const { return data_; }
+
+    // Rewrite the log as one PUT per live key. Old values and erased keys disappear.
+    void compact() {
+        std::string fresh;
+        for (auto &[k, v] : data_) fresh += encode({RecType::Put, k, v});
+        disk_.replace_all(fresh);
+    }
+
+private:
+    void write(const Record &rec) {
+        disk_.append(encode(rec));   // log first...
+        apply(rec);                  // ...then memory, so memory never holds what the disk lacks
+    }
+    void apply(const Record &rec) {
+        if (rec.type == RecType::Put) data_.insert_or_assign(rec.key, rec.value);
+        else data_.erase(rec.key);
+    }
+    Storage &disk_;
+    std::map<std::string, std::string, std::less<>> data_;
+};
+
+// A small, fast, repeatable random number generator (xorshift64).
+struct Rng {
+    std::uint64_t s;
+    std::uint64_t next() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+    int below(int n) { return static_cast<int>(next() % static_cast<std::uint64_t>(n)); }
+};
+
+int main() {
+    Rng rng{20261216};
+    MemoryStorage disk;
+    auto kv = std::make_unique<KV>(disk);
+    std::map<std::string, std::string, std::less<>> model;   // the obviously correct version
+
+    long puts = 0, erases = 0, gets = 0, crashes = 0, compactions = 0, mismatches = 0;
+    for (int step = 1; step <= 50000; ++step) {
+        std::string key = "k" + std::to_string(rng.below(200));   // few keys, so they collide often
+        int choice = rng.below(100);
+        if (choice < 45) {
+            std::string value(static_cast<std::size_t>(rng.below(20)), static_cast<char>('a' + rng.below(26)));
+            kv->put(key, value);
+            model.insert_or_assign(key, value);
+            ++puts;
+        } else if (choice < 65) {
+            kv->erase(key);
+            model.erase(key);
+            ++erases;
+        } else {
+            auto it = kv->data().find(key);
+            auto mt = model.find(key);
+            bool same = (it == kv->data().end()) == (mt == model.end()) &&
+                        (it == kv->data().end() || it->second == mt->second);
+            if (!same) ++mismatches;
+            ++gets;
+        }
+        if (step % 997 == 0) {                         // crash, leaving part of a record behind
+            std::string rec = encode({RecType::Put, key, "never committed"});
+            disk.append(std::string_view(rec).substr(0, static_cast<std::size_t>(rng.below(static_cast<int>(rec.size())))));
+            kv = std::make_unique<KV>(disk);           // the "restart": rebuilt only from the bytes on disk
+            if (kv->data() != model) ++mismatches;
+            ++crashes;
+        }
+        if (step % 5000 == 0) {
+            kv->compact();
+            ++compactions;
+        }
+    }
+    std::printf("50000 random steps: %ld puts, %ld erases, %ld gets\n", puts, erases, gets);
+    std::printf("%ld crashes with a torn write, %ld compactions\n", crashes, compactions);
+    std::printf("live keys: %zu, log size: %zu bytes\n", kv->data().size(), disk.size());
+    std::printf("disagreements with the model: %ld\n", mismatches);
+    return mismatches == 0 ? 0 : 1;
+}
+```
+
+```text
+50000 random steps: 22295 puts, 10112 erases, 17593 gets
+50 crashes with a torn write, 10 compactions
+live keys: 142, log size: 4187 bytes
+disagreements with the model: 0
+```
+
+</Run>
+
+50,000 random operations on 200 keys, so keys are overwritten and deleted all the time, with a torn write and a restart every 997 steps and a compaction every 5,000. After every read and every restart, the store matches the plain `std::map`. To see the test earn its keep, delete the line in the constructor that cuts off a torn tail and run it again: new records then go after the garbage, the next restart stops at the garbage and loses them, and the test reports thousands of disagreements.
+
+## <span class="sec-tag">Build it</span>The finished store, with a command line
+
+The project puts the layers together. `Engine` runs one command and returns the reply as a string, so the loop in `main` is the only code that reads or prints. `CRASH` simulates a power cut in the middle of a write: the in-memory store is thrown away, half a record is left on the "disk", and the store is rebuilt from the bytes alone. Type your own commands in the input box when you run it.
+
+<Run title="8. Project: a key-value store with a write-ahead log" lang="cpp" stdin="SET city Dhaka
+SET lang C++
+SET greeting hello, world
+GET city
+SET city Chattogram
+GET city
+DEL lang
+DEL lang
+GET lang
+SCAN a z
+FLY away
+STATS
+CRASH
+GET city
+COUNT
+SET river Padma
+STATS
+COMPACT
+STATS
+SCAN c s">
+
+```cpp
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <expected>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+// ---- CRC-32 (the same checksum zip and PNG use) ----
+std::uint32_t crc32(std::string_view data) {
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : data) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+// ---- log records: [length u32][crc u32][payload], payload = [type u8][klen u32][key][vlen u32][value] ----
+enum class RecType : std::uint8_t { Put = 1, Erase = 2 };
+struct Record { RecType type; std::string key, value; };
+
+void put_u32(std::string &out, std::uint32_t v) {          // little-endian, whatever the machine
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+}
+bool get_u32(std::string_view &in, std::uint32_t &v) {
+    if (in.size() < 4) return false;
+    v = 0;
+    for (int i = 0; i < 4; ++i) v |= std::uint32_t(static_cast<unsigned char>(in[i])) << (8 * i);
+    in.remove_prefix(4);
+    return true;
+}
+
+std::string encode(const Record &r) {
+    std::string payload;
+    payload.push_back(static_cast<char>(r.type));
+    put_u32(payload, static_cast<std::uint32_t>(r.key.size()));
+    payload += r.key;
+    put_u32(payload, static_cast<std::uint32_t>(r.value.size()));
+    payload += r.value;
+    std::string out;
+    put_u32(out, static_cast<std::uint32_t>(payload.size()));
+    put_u32(out, crc32(payload));
+    return out + payload;
+}
+
+struct Replay {
+    std::size_t records = 0;   // how many complete, valid records were applied
+    std::size_t good_bytes = 0;// where the valid part of the log ends
+    std::string problem;       // empty if the whole log was valid
+};
+
+// Read records until the log ends or something is wrong. A crash can only damage the
+// end of an append-only log, so stopping at the first bad record is the right recovery.
+template <typename Apply>
+Replay replay(std::string_view log, Apply apply) {
+    Replay r;
+    std::string_view in = log;
+    while (!in.empty()) {
+        std::uint32_t len, crc;
+        if (!get_u32(in, len) || !get_u32(in, crc) || in.size() < len) { r.problem = "torn record at the end"; break; }
+        std::string_view payload = in.substr(0, len);
+        if (crc32(payload) != crc) { r.problem = "checksum mismatch"; break; }
+        in.remove_prefix(len);
+        std::uint32_t klen, vlen;
+        Record rec;
+        rec.type = static_cast<RecType>(payload.empty() ? 0 : payload[0]);
+        payload.remove_prefix(payload.empty() ? 0 : 1);
+        if (!get_u32(payload, klen) || payload.size() < klen) { r.problem = "malformed record"; break; }
+        rec.key = payload.substr(0, klen);
+        payload.remove_prefix(klen);
+        if (!get_u32(payload, vlen) || payload.size() != vlen) { r.problem = "malformed record"; break; }
+        rec.value = payload;
+        apply(rec);
+        ++r.records;
+        r.good_bytes = log.size() - in.size();
+    }
+    return r;
+}
+
+// ---- storage: the only part that touches the outside world ----
+class Storage {
+public:
+    virtual ~Storage() = default;
+    virtual void append(std::string_view bytes) = 0;
+    virtual std::string read_all() const = 0;
+    virtual void replace_all(std::string_view bytes) = 0;
+    virtual std::size_t size() const = 0;
+};
+
+class MemoryStorage : public Storage {
+public:
+    void append(std::string_view b) override { bytes_ += b; }
+    std::string read_all() const override { return bytes_; }
+    void replace_all(std::string_view b) override { bytes_ = b; }
+    std::size_t size() const override { return bytes_.size(); }
+private:
+    std::string bytes_;
+};
+
+// ---- the store: memory table + write-ahead log ----
+class KV {
+public:
+    explicit KV(Storage &disk) : disk_(disk) {
+        Replay r = replay(disk_.read_all(), [this](const Record &rec) { apply(rec); });
+        recovered_ = r.records;
+        if (!r.problem.empty()) {
+            disk_.replace_all(disk_.read_all().substr(0, r.good_bytes));
+            dropped_ = r.problem;
+        }
+    }
+    void put(std::string_view k, std::string_view v) { write({RecType::Put, std::string(k), std::string(v)}); }
+    bool erase(std::string_view k) {
+        if (!data_.contains(k)) return false;
+        write({RecType::Erase, std::string(k), ""});
+        return true;
+    }
+    std::optional<std::string> get(std::string_view k) const {
+        auto it = data_.find(k);
+        return it == data_.end() ? std::nullopt : std::optional<std::string>(it->second);
+    }
+    template <typename F> void scan(std::string_view from, std::string_view to, F each) const {
+        for (auto it = data_.lower_bound(from); it != data_.end() && it->first < to; ++it) each(it->first, it->second);
+    }
+    void compact() {
+        std::string fresh;
+        for (auto &[k, v] : data_) fresh += encode({RecType::Put, k, v});
+        disk_.replace_all(fresh);
+        recovered_ = 0;
+        records_ = data_.size();
+    }
+    std::size_t keys() const { return data_.size(); }
+    std::size_t records() const { return recovered_ + records_; }
+    std::size_t log_bytes() const { return disk_.size(); }
+    std::size_t recovered() const { return recovered_; }
+    const std::string &dropped() const { return dropped_; }
+
+private:
+    void write(const Record &rec) {
+        disk_.append(encode(rec));
+        apply(rec);
+        ++records_;
+    }
+    void apply(const Record &rec) {
+        if (rec.type == RecType::Put) data_.insert_or_assign(rec.key, rec.value);
+        else data_.erase(rec.key);
+    }
+    Storage &disk_;
+    std::map<std::string, std::string, std::less<>> data_;
+    std::size_t recovered_ = 0, records_ = 0;
+    std::string dropped_;
+};
+
+// ---- commands ----
+enum class Op { Set, Get, Del, Scan, Count, Stats, Compact, Crash };
+enum class ParseError { Empty, UnknownCommand, MissingArgument, TooManyArguments, KeyTooLong };
+struct Command { Op op; std::string key, value; };
+
+std::string_view describe(ParseError e) {
+    switch (e) {
+    case ParseError::Empty:            return "empty line";
+    case ParseError::UnknownCommand:   return "unknown command";
+    case ParseError::MissingArgument:  return "missing argument";
+    case ParseError::TooManyArguments: return "too many arguments";
+    case ParseError::KeyTooLong:       return "key longer than 64 characters";
+    }
+    return "?";
+}
+
+std::string_view next_word(std::string_view &rest) {
+    while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front()))) rest.remove_prefix(1);
+    std::size_t n = 0;
+    while (n < rest.size() && !std::isspace(static_cast<unsigned char>(rest[n]))) ++n;
+    std::string_view w = rest.substr(0, n);
+    rest.remove_prefix(n);
+    return w;
+}
+
+std::expected<Command, ParseError> parse(std::string_view line) {
+    static const struct { std::string_view name; Op op; int args; } table[] = {
+        {"SET", Op::Set, 1}, {"GET", Op::Get, 1}, {"DEL", Op::Del, 1}, {"SCAN", Op::Scan, 2},
+        {"COUNT", Op::Count, 0}, {"STATS", Op::Stats, 0}, {"COMPACT", Op::Compact, 0}, {"CRASH", Op::Crash, 0},
+    };
+    std::string_view rest = line;
+    std::string word(next_word(rest));
+    if (word.empty()) return std::unexpected(ParseError::Empty);
+    for (char &c : word) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (const auto &entry : table) {
+        if (entry.name != word) continue;
+        Command cmd{entry.op, "", ""};
+        for (int i = 0; i < entry.args; ++i) {
+            std::string_view k = next_word(rest);
+            if (k.empty()) return std::unexpected(ParseError::MissingArgument);
+            if (k.size() > 64) return std::unexpected(ParseError::KeyTooLong);
+            (i == 0 ? cmd.key : cmd.value) = k;
+        }
+        if (cmd.op == Op::Set) {
+            while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+            if (rest.empty()) return std::unexpected(ParseError::MissingArgument);
+            cmd.value = rest;
+        } else if (!next_word(rest).empty()) {
+            return std::unexpected(ParseError::TooManyArguments);
+        }
+        return cmd;
+    }
+    return std::unexpected(ParseError::UnknownCommand);
+}
+
+// ---- the engine: runs one command, returns the reply. No I/O, so it's easy to test. ----
+class Engine {
+public:
+    explicit Engine(Storage &disk) : disk_(disk), kv_(std::make_unique<KV>(disk)) {}
+
+    std::string run(const Command &c) {
+        switch (c.op) {
+        case Op::Set: kv_->put(c.key, c.value); return "OK";
+        case Op::Get: { auto v = kv_->get(c.key); return v ? "\"" + *v + "\"" : "(nil)"; }
+        case Op::Del: return kv_->erase(c.key) ? "deleted" : "(no such key)";
+        case Op::Count: return std::to_string(kv_->keys()) + " keys";
+        case Op::Scan: {
+            std::string out;
+            int n = 0;
+            kv_->scan(c.key, c.value, [&](const std::string &k, const std::string &v) {
+                out += (n++ ? "\n  " : "  ") + k + " = \"" + v + "\"";
+            });
+            return n ? out : "(nothing in range)";
+        }
+        case Op::Stats:
+            return std::to_string(kv_->keys()) + " keys, " + std::to_string(kv_->records()) + " log records, " +
+                   std::to_string(kv_->log_bytes()) + " bytes on disk";
+        case Op::Compact: {
+            std::size_t before = kv_->log_bytes();
+            kv_->compact();
+            return "log rewritten: " + std::to_string(before) + " -> " + std::to_string(kv_->log_bytes()) + " bytes";
+        }
+        case Op::Crash: {
+            // The power fails halfway through writing a record. Memory is gone; the disk keeps what it had.
+            std::string half = encode({RecType::Put, "half", "written"});
+            disk_.append(std::string_view(half).substr(0, half.size() / 2));
+            kv_ = std::make_unique<KV>(disk_);
+            return "restarted: replayed " + std::to_string(kv_->recovered()) + " records, dropped a " + kv_->dropped();
+        }
+        }
+        return "?";
+    }
+
+private:
+    Storage &disk_;
+    std::unique_ptr<KV> kv_;
+};
+
+int main() {
+    MemoryStorage disk;
+    Engine engine(disk);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::printf("> %s\n", line.c_str());
+        auto cmd = parse(line);
+        if (!cmd) { std::printf("error: %s\n", describe(cmd.error()).data()); continue; }
+        std::printf("%s\n", engine.run(*cmd).c_str());
+    }
+}
+```
+
+```text
+> SET city Dhaka
+OK
+> SET lang C++
+OK
+> SET greeting hello, world
+OK
+> GET city
+"Dhaka"
+> SET city Chattogram
+OK
+> GET city
+"Chattogram"
+> DEL lang
+deleted
+> DEL lang
+(no such key)
+> GET lang
+(nil)
+> SCAN a z
+  city = "Chattogram"
+  greeting = "hello, world"
+> FLY away
+error: unknown command
+> STATS
+2 keys, 5 log records, 139 bytes on disk
+> CRASH
+restarted: replayed 5 records, dropped a torn record at the end
+> GET city
+"Chattogram"
+> COUNT
+2 keys
+> SET river Padma
+OK
+> STATS
+3 keys, 6 log records, 166 bytes on disk
+> COMPACT
+log rewritten: 166 -> 95 bytes
+> STATS
+3 keys, 3 log records, 95 bytes on disk
+> SCAN c s
+  city = "Chattogram"
+  greeting = "hello, world"
+  river = "Padma"
+```
+
+</Run>
+
+Things to notice:
+
+- **The crash lost nothing that was confirmed.** Five records were replayed, the half-written sixth was dropped, and `city` still holds the value set before the crash.
+- **`erase` writes nothing when there is nothing to erase.** The second `DEL lang` returns without adding a record, so the log only holds real changes.
+- **Compaction shrank 166 bytes to 95** by keeping one record per live key, and the store's contents didn't change.
+- **The table in `parse()` replaced a chain of `if`s.** Adding a command means one line in the table and one `case` in `Engine::run`; the compiler warns if a `case` is missing for a value of `Op`.
+
+### Running it on a real disk
+
+Compiler Explorer doesn't keep files between runs, so the program above stores its log in memory. On your own computer, add this class and change one line in `main` to `FileStorage disk("store.log");`. Everything else stays the same, which is the payoff of putting storage behind an interface. Run the program, type some commands, press Ctrl+D, and run it again: the data is still there.
+
+```cpp
+#include <fcntl.h>      // open
+#include <sys/stat.h>   // fstat
+#include <unistd.h>     // write, pread, fsync, close
+#include <cerrno>
+#include <cstdio>       // rename
+#include <string>
+#include <system_error>
+
+// POSIX file storage. Every append reaches the disk before it returns, and
+// replace_all uses the write-a-temporary-then-rename pattern, so a crash leaves
+// either the whole old log or the whole new one.
+class FileStorage : public Storage {
+public:
+    explicit FileStorage(std::string path) : path_(std::move(path)) { fd_ = open_log(); }
+    ~FileStorage() override { if (fd_ >= 0) ::close(fd_); }
+    FileStorage(const FileStorage &) = delete;              // one owner per file descriptor
+    FileStorage &operator=(const FileStorage &) = delete;
+
+    void append(std::string_view bytes) override {
+        write_all(fd_, bytes);
+        check(::fsync(fd_), "fsync");                       // don't return until it's on the disk
+    }
+    std::string read_all() const override {
+        std::string out(size(), '\0');
+        std::size_t done = 0;
+        while (done < out.size()) {
+            ssize_t n = ::pread(fd_, out.data() + done, out.size() - done, static_cast<off_t>(done));
+            if (n <= 0) check(-1, "pread");
+            done += static_cast<std::size_t>(n);
+        }
+        return out;
+    }
+    void replace_all(std::string_view bytes) override {
+        std::string tmp = path_ + ".tmp";
+        int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        check(fd, "open " + tmp);
+        write_all(fd, bytes);
+        check(::fsync(fd), "fsync " + tmp);                 // the new file's contents are safe...
+        ::close(fd);
+        check(::rename(tmp.c_str(), path_.c_str()), "rename");   // ...then swap it in, atomically
+        sync_directory();                                   // and make the rename itself durable
+        ::close(fd_);
+        fd_ = open_log();
+    }
+    std::size_t size() const override {
+        struct stat st;
+        check(::fstat(fd_, &st), "fstat");
+        return static_cast<std::size_t>(st.st_size);
+    }
+
+private:
+    int open_log() const {
+        int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
+        check(fd, "open " + path_);
+        return fd;
+    }
+    void sync_directory() const {
+        std::string dir = path_.find('/') == std::string::npos ? "." : path_.substr(0, path_.rfind('/'));
+        int fd = ::open(dir.c_str(), O_RDONLY);
+        check(fd, "open " + dir);
+        check(::fsync(fd), "fsync " + dir);
+        ::close(fd);
+    }
+    static void write_all(int fd, std::string_view bytes) {
+        while (!bytes.empty()) {                            // write() may write less than asked
+            ssize_t n = ::write(fd, bytes.data(), bytes.size());
+            if (n < 0 && errno == EINTR) continue;
+            check(n < 0 ? -1 : 0, "write");
+            bytes.remove_prefix(static_cast<std::size_t>(n));
+        }
+    }
+    static void check(long result, const std::string &what) {
+        if (result < 0) throw std::system_error(errno, std::generic_category(), what);
+    }
+    std::string path_;
+    int fd_ = -1;
+};
+```
+
+A layout for the finished project, following C++ 14:
+
+```text
+kvstore/
+  CMakeLists.txt
+  include/kvstore/record.hpp      encode, replay, crc32
+  include/kvstore/storage.hpp     Storage, MemoryStorage, FileStorage
+  include/kvstore/kv.hpp          KV
+  include/kvstore/command.hpp     Command, parse
+  src/                            the matching .cpp files
+  tools/kv.cpp                    main: the command line
+  tests/test_kv.cpp               programs 1, 4 and 7 as unit tests
+  bench/bench_kv.cpp              puts and gets per second, with and without fsync
+```
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(kvstore CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_library(kvstore src/record.cpp src/storage.cpp src/kv.cpp src/command.cpp)
+target_include_directories(kvstore PUBLIC include)
+target_compile_options(kvstore PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(kv tools/kv.cpp)
+target_link_libraries(kv PRIVATE kvstore)
+
+enable_testing()
+add_executable(test_kv tests/test_kv.cpp)
+target_link_libraries(test_kv PRIVATE kvstore)
+add_test(NAME kv COMMAND test_kv)
+```
+
+Where to take it next, if you want more: batch several writes into one `fsync` (group commit) and measure the difference; keep values on disk and only an index in memory, as Bitcask does; add a small TCP server so other programs can use the store; or replace the map with a skip list and flush it to sorted files, which is the road to an LSM tree like LevelDB's.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Why does the store append a record to the log before it changes the in-memory map?", o:["Appending is faster than changing a map","So nothing a reader has seen can be missing after a crash and restart","Because the map can only be changed once per record","It doesn't matter which comes first"], a:1, w:"If memory changed first, a crash between the two steps would lose a write that someone may already have read."},
+{q:"Each record starts with its length. Why does it also need a checksum?", o:["To compress the record","The length alone can't tell a complete, correct record from bytes damaged or half-written by a crash","To encrypt the value","Checksums make replay faster"], a:1, w:"A torn or corrupted record can still have a plausible length. The checksum detects that its contents aren't what was written."},
+{q:"Compaction writes the new log to a temporary file and then renames it over the old one. Why not just overwrite the old log in place?", o:["rename is faster than write","Overwriting in place could crash halfway and leave neither the old log nor the new one; rename swaps them atomically","Temporary files are stored in faster memory","Overwriting would change the checksum algorithm"], a:1, w:"After a crash you have either the complete old log or the complete new one, never half of each."},
+{q:"A transfer moves money between two keys. Why is it one function holding one exclusive lock, instead of two calls to put?", o:["Two calls would be slower","Between two separately locked calls a reader could see the money missing from both accounts","put can't change numbers","shared_mutex only allows one put per thread"], a:1, w:"An invariant that covers several keys needs a single critical section for the whole change."},
+{q:"What makes the random model-based test in program 7 so effective?", o:["It runs faster than unit tests","It compares the store with an obviously correct model across thousands of random operation sequences, crashes included, and a fixed seed makes any failure reproducible","It replaces the need for any other tests","It only tests the parser"], a:1, w:"Random sequences reach combinations nobody would think to write by hand, and the model says what the right answer is for each one."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Keys that expire
+
+Add expiry: `put_for(key, value, ttl_ms)` stores a key that disappears after `ttl_ms` milliseconds, and `ttl(key)` says how long it has left. Don't call the real clock inside the store; take a `Clock` interface so tests can move time forward instantly. Expire keys lazily when they're read, and also provide a `sweep()` that removes expired keys nobody asks for.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Expiring keys with a fake clock" lang="cpp">
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+
+// Time comes from outside, so tests can move it forward without sleeping.
+class Clock {
+public:
+    virtual ~Clock() = default;
+    virtual std::int64_t now_ms() const = 0;
+};
+
+class FakeClock : public Clock {
+public:
+    std::int64_t now_ms() const override { return t_; }
+    void advance(std::int64_t ms) { t_ += ms; }
+private:
+    std::int64_t t_ = 1'000'000;
+};
+
+class TtlStore {
+public:
+    explicit TtlStore(const Clock &clock) : clock_(clock) {}
+
+    void put(std::string_view k, std::string_view v) { data_.insert_or_assign(std::string(k), Entry{std::string(v), 0}); }
+    void put_for(std::string_view k, std::string_view v, std::int64_t ttl_ms) {
+        data_.insert_or_assign(std::string(k), Entry{std::string(v), clock_.now_ms() + ttl_ms});
+    }
+    // Lazy expiry: an expired key is removed the moment someone asks for it.
+    std::optional<std::string> get(std::string_view k) {
+        auto it = data_.find(k);
+        if (it == data_.end()) return std::nullopt;
+        if (expired(it->second)) { data_.erase(it); return std::nullopt; }
+        return it->second.value;
+    }
+    // Remaining lifetime in ms, -1 for "never expires", nullopt if absent.
+    std::optional<std::int64_t> ttl(std::string_view k) {
+        if (!get(k)) return std::nullopt;
+        auto &e = data_.find(k)->second;
+        return e.expires_at == 0 ? -1 : e.expires_at - clock_.now_ms();
+    }
+    // Active expiry: a sweep removes keys that nobody asks for, so they don't pile up.
+    std::size_t sweep() {
+        std::size_t removed = std::erase_if(data_, [this](const auto &kv) { return expired(kv.second); });
+        return removed;
+    }
+    std::size_t size() const { return data_.size(); }
+
+private:
+    struct Entry { std::string value; std::int64_t expires_at; };   // 0 means never
+    bool expired(const Entry &e) const { return e.expires_at != 0 && clock_.now_ms() >= e.expires_at; }
+    const Clock &clock_;
+    std::map<std::string, Entry, std::less<>> data_;
+};
+
+int g_failed = 0;
+#define CHECK(cond) do { if (!(cond)) { std::printf("    FAILED line %d: %s\n", __LINE__, #cond); ++g_failed; } } while (0)
+
+int main() {
+    FakeClock clock;
+    TtlStore s(clock);
+    s.put("name", "Nusrat");
+    s.put_for("session", "abc123", 30'000);         // 30 seconds
+    s.put_for("otp", "4821", 5'000);                // 5 seconds
+
+    CHECK(s.get("otp") == "4821");
+    CHECK(s.ttl("session") == 30'000);
+    CHECK(s.ttl("name") == -1);
+
+    clock.advance(4'999);
+    CHECK(s.get("otp") == "4821");                  // one millisecond left
+    clock.advance(1);
+    CHECK(!s.get("otp"));                           // gone exactly at its deadline
+    CHECK(s.ttl("session") == 25'000);
+
+    s.put_for("session", "abc123", 30'000);         // refreshing restarts the timer
+    clock.advance(29'000);
+    CHECK(s.get("session") == "abc123");
+
+    for (int i = 0; i < 1000; ++i) s.put_for("cache" + std::to_string(i), "x", 500);
+    clock.advance(500);
+    std::printf("before the sweep: %zu keys\n", s.size());
+    std::printf("sweep removed:    %zu keys\n", s.sweep());
+    std::printf("after the sweep:  %zu keys\n", s.size());
+    CHECK(s.size() == 2);
+    CHECK(s.get("name") == "Nusrat");
+
+    std::printf("%s\n", g_failed == 0 ? "all TTL checks passed" : "some checks failed");
+    return g_failed == 0 ? 0 : 1;
+}
+```
+
+```text
+before the sweep: 1002 keys
+sweep removed:    1000 keys
+after the sweep:  2 keys
+all TTL checks passed
+```
+
+</Run>
+
+The fake clock is the important design choice: the test checks the exact millisecond a key expires, which would be impossible and slow with real sleeps. Redis uses the same two-part approach. Lazy expiry costs nothing for keys that are read, and the sweep stops keys that are never read again from filling memory. In the store with a log, `put_for` would write the absolute expiry time into the record, so a key still expires on time after a restart.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Capstone option two: a ray tracer
+
+Write a ray tracer that draws a scene in text. Send one ray per character from a camera, find the nearest object it hits, and shade the point by the angle between its surface and the light (Lambert's law). Use an abstract `Shape` with a `hit` function so spheres and a floor are handled the same way, and send a second ray towards the light to make shadows.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A ray tracer in 100 lines" lang="cpp">
+
+```cpp
+#include <cmath>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct Vec {
+    double x = 0, y = 0, z = 0;
+    Vec operator+(Vec o) const { return {x + o.x, y + o.y, z + o.z}; }
+    Vec operator-(Vec o) const { return {x - o.x, y - o.y, z - o.z}; }
+    Vec operator*(double k) const { return {x * k, y * k, z * k}; }
+    double dot(Vec o) const { return x * o.x + y * o.y + z * o.z; }
+    Vec unit() const { double n = std::sqrt(dot(*this)); return {x / n, y / n, z / n}; }
+};
+
+struct Ray { Vec origin, dir; };                       // dir has length 1
+struct Hit { double t; Vec point, normal; };
+
+// Every shape answers one question: where, if anywhere, does this ray first hit you?
+struct Shape {
+    virtual ~Shape() = default;
+    virtual std::optional<Hit> hit(const Ray &r) const = 0;
+};
+
+struct Sphere : Shape {
+    Vec c; double radius;
+    Sphere(Vec c, double radius) : c(c), radius(radius) {}
+    std::optional<Hit> hit(const Ray &r) const override {
+        Vec oc = r.origin - c;                         // solve |o + t d - c|^2 = radius^2 for t
+        double b = oc.dot(r.dir), disc = b * b - (oc.dot(oc) - radius * radius);
+        if (disc < 0) return std::nullopt;
+        double t = -b - std::sqrt(disc);
+        if (t < 1e-6) t = -b + std::sqrt(disc);
+        if (t < 1e-6) return std::nullopt;
+        Vec p = r.origin + r.dir * t;
+        return Hit{t, p, (p - c).unit()};
+    }
+};
+
+struct Floor : Shape {
+    double y;
+    explicit Floor(double y) : y(y) {}
+    std::optional<Hit> hit(const Ray &r) const override {
+        if (std::fabs(r.dir.y) < 1e-9) return std::nullopt;
+        double t = (y - r.origin.y) / r.dir.y;
+        if (t < 1e-6 || t > 12) return std::nullopt;                 // a floor 12 units deep
+        return Hit{t, r.origin + r.dir * t, {0, 1, 0}};
+    }
+};
+
+std::optional<Hit> nearest(const std::vector<const Shape *> &scene, const Ray &r) {
+    std::optional<Hit> best;
+    for (const Shape *s : scene)
+        if (auto h = s->hit(r); h && (!best || h->t < best->t)) best = h;
+    return best;
+}
+
+int main() {
+    Sphere big({-0.3, 0, 4}, 1.0), small({1.35, -0.55, 3.3}, 0.45);
+    Floor floor(-1.0);
+    std::vector<const Shape *> scene = {&big, &small, &floor};
+    const Vec light = Vec{-1, 1.4, -0.6}.unit();       // direction towards the light
+    const std::string shades = " .:-=+*#%@";
+
+    const int W = 64, H = 24;
+    for (int row = 0; row < H; ++row) {
+        std::string line;
+        for (int col = 0; col < W; ++col) {
+            // One ray per character; characters are about twice as tall as wide.
+            double u = (col + 0.5) / W * 2 - 1, v = 1 - (row + 0.5) / H * 2;
+            Ray ray{{0, 0.6, 0}, Vec{u * 0.7, v * 0.525 - 0.12, 1}.unit()};
+            auto h = nearest(scene, ray);
+            double brightness = 0;
+            if (h) {
+                brightness = std::max(0.0, h->normal.dot(light));          // Lambert: cos of the angle
+                Ray shadow{h->point + h->normal * 1e-4, light};
+                if (nearest(scene, shadow)) brightness *= 0.25;            // something blocks the light
+                if (h->normal.y == 1 && (int(std::floor(h->point.x)) + int(std::floor(h->point.z))) % 2)
+                    brightness *= 0.55;                                    // a checkerboard floor
+                brightness = 0.08 + 0.92 * brightness;                     // a little ambient light
+            }
+            int i = static_cast<int>(brightness * (shades.size() - 1) + 0.5);
+            line += shades[static_cast<std::size_t>(i)];
+        }
+        std::printf("%s\n", line.c_str());
+    }
+}
+```
+
+```text
+                                                                
+                                                                
+                                                                
+                                                                
+                                                                
+                                                                
+                                                                
+                       @@%%%###**                               
+                    @@@%%%%###**++==                            
+                   @%%%%%###***++==--:                          
+                  %%%%####***+++==--::.                         
+                 ######****+++===--::...                        
+                 ##*****+++====--::.....====###                 
+#####======#####=***+++++===---:::......===#####=====######=====
+======######=====++++====----:::........=====##%@@%%#+====######
+#========#######=====----::::..........=#####%@@@@%%##*=#######=
+=====#########=====::::::.............::::::*%%%%%%##*+=-==#####
+#==========##########...............::::::::+*####***+=-:.#####=
+#########===========###:........:::::::::::::=+++++===-:..======
+######=============######:::::::::::::::::::=#.:---::....:::====
+####==============##############==============##::....:::::::===
+=################===============###############================#
+###############=================#################===============
+##############==================##################==============
+```
+
+</Run>
+
+The sphere test solves a quadratic equation; the floor test is one division. Everything else, the shading, the shadows and the checkerboard, is a few dot products, which is why ray tracers are a classic first graphics project. To grow it: write a PPM image instead of characters, add reflection by sending another ray from each hit, take several random rays per pixel for soft edges, and then make it fast with a bounding volume hierarchy and threads, measured as in C++ 15. Peter Shirley's free *Ray Tracing in One Weekend* books follow exactly that path.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Capstone option three: a game loop with a fixed timestep
+
+A simple game loop moves the physics forward by however long the last frame took. Show that a bouncing ball then ends up in a different place depending on the frame rate. Then write the fixed-timestep loop used by most game engines: an *accumulator* collects real time, and the physics always advances in equal steps of 1/120 of a second.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Variable and fixed timesteps compared" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+// A bouncing ball: gravity, a floor at y = 0 and some energy lost at each bounce.
+struct Ball {
+    double y = 10, vy = 0;
+    int bounces = 0;
+    void step(double dt) {                       // one explicit Euler step of dt seconds
+        vy -= 9.81 * dt;
+        y += vy * dt;
+        if (y < 0) { y = -y; vy = -vy * 0.8; ++bounces; }
+    }
+};
+
+struct Result { double y; int bounces, physics_steps, frames; };
+
+// Variable timestep: physics advances by however long the last frame took.
+Result variable_loop(const std::vector<double> &frame_times, double seconds) {
+    Ball b;
+    double t = 0;
+    int frames = 0;
+    for (std::size_t i = 0; t < seconds - 1e-9; ++i, ++frames) {
+        double dt = std::min(frame_times[i % frame_times.size()], seconds - t);   // stop at exactly 6 s
+        b.step(dt);
+        t += dt;
+    }
+    return {b.y, b.bounces, frames, frames};
+}
+
+// Fixed timestep: physics always advances in 1/120 s steps. The accumulator stores
+// time that has passed but hasn't been simulated yet.
+Result fixed_loop(const std::vector<double> &frame_times, double seconds) {
+    const double dt = 1.0 / 120;
+    const long total_steps = std::lround(seconds / dt);
+    Ball b;
+    double accumulator = 0;
+    long steps = 0;
+    int frames = 0;
+    for (std::size_t i = 0; steps < total_steps; ++i, ++frames) {
+        accumulator += frame_times[i % frame_times.size()];   // input, update...
+        while (accumulator >= dt && steps < total_steps) {
+            b.step(dt);
+            accumulator -= dt;
+            ++steps;
+        }
+        // ...render: a real game would draw the state blended between the last two steps
+        // by accumulator / dt, so motion looks smooth even when frames and steps don't line up.
+    }
+    return {b.y, b.bounces, static_cast<int>(steps), frames};
+}
+
+int main() {
+    struct { const char *name; std::vector<double> frames; } machines[] = {
+        {"30 fps", {1.0 / 30}},
+        {"60 fps", {1.0 / 60}},
+        {"144 fps", {1.0 / 144}},
+        {"uneven (8 to 50 ms)", {0.016, 0.008, 0.033, 0.050, 0.011, 0.020}},
+    };
+    const double seconds = 6;
+    std::printf("where is the ball after %.0f seconds?\n\n", seconds);
+    std::printf("%-22s %-28s %s\n", "frame rate", "variable timestep", "fixed timestep, 120 Hz");
+    for (auto &m : machines) {
+        Result v = variable_loop(m.frames, seconds), f = fixed_loop(m.frames, seconds);
+        std::printf("%-22s y = %6.3f m, %d bounces     y = %6.3f m, %d bounces, %d frames\n",
+                    m.name, v.y, v.bounces, f.y, f.bounces, f.frames);
+    }
+}
+```
+
+```text
+where is the ball after 6 seconds?
+
+frame rate             variable timestep            fixed timestep, 120 Hz
+30 fps                 y =  2.157 m, 3 bounces     y =  2.343 m, 3 bounces, 180 frames
+60 fps                 y =  2.271 m, 3 bounces     y =  2.343 m, 3 bounces, 360 frames
+144 fps                y =  2.229 m, 3 bounces     y =  2.343 m, 3 bounces, 865 frames
+uneven (8 to 50 ms)    y =  2.169 m, 3 bounces     y =  2.343 m, 3 bounces, 262 frames
+```
+
+</Run>
+
+With the variable timestep the ball's position after 6 seconds depends on the frame rate, because each frame rate rounds the motion differently, and on a slow machine a large step can even let a fast object pass through a wall. With the fixed timestep every machine runs exactly the same 720 physics steps, so the results are identical to the last bit, which is also what makes replays and networked games possible. The leftover time in the accumulator is used for drawing: the renderer blends the last two physics states by `accumulator / dt` so motion stays smooth. A full engine loop adds input handling, a cap on how many steps one frame may run, and the rendering itself.
+
+</details>
+
+</div>
