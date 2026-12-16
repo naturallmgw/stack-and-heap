@@ -1,0 +1,773 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Classes and objects"
+track: p
+num: 2
+module: p2
+meta: C++ · Intermediate · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "In C, a struct is a bag of fields, and any code anywhere can put a wrong value in one. A C++ class puts the data next to the only functions allowed to change it, so a rule like \"the balance is never negative\" can be made impossible to break. This lesson covers access control, constructors and destructors, initialiser lists, this, const member functions, static members and friends, and ends with a bank account class that enforces its own rules."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Data with a guard around it
+
+<Fig name="p2-account" wide caption="A class declares data and the functions that work on it. Private data can only be touched by the class's own functions, so the rule the class promises (its invariant) only has to be checked in those few places. In memory an object is just its data members, like a C struct; a member function call passes the object's address as a hidden first argument called this." />
+
+Three ideas carry this lesson:
+
+1. **A class bundles data with the functions allowed to change it.** Mark the data `private` and the functions `public`, and the compiler rejects any outside code that touches the data directly. The public functions are the class's *interface*; the private data is its *implementation*, which you can change later without breaking the code that uses it.
+2. **Constructors set up the rule, member functions keep it, the destructor cleans up.** A class's *invariant* is something that is always true of a valid object, such as "the balance is never negative" or "the size is never more than the capacity". The constructor makes it true at birth, every public member function leaves it true, and the destructor releases what the object owns when its life ends.
+3. **There's no magic underneath.** An object is laid out in memory like a C struct. A member function is an ordinary function with a hidden pointer parameter, `this`. Knowing that makes `const` member functions, static members and the cost of all this (usually none) easy to understand.
+
+## <span class="sec-tag">The theory</span>How a class works
+
+### struct and class
+
+In C++ `struct` and `class` are the same thing with one difference: members of a `struct` are public by default, and members of a `class` are private by default. By convention, `struct` is used for plain bundles of data with no rules to protect, like a point with `x` and `y`, and `class` for types that have an invariant.
+
+Access specifiers divide the class body into sections:
+
+- `public:` members can be used by any code.
+- `private:` members can be used only by the class's own member functions and its friends.
+- `protected:` is like private, but derived classes can also use it. C++ 5 covers inheritance.
+
+Access is checked per class, not per object: a member function of `Account` can read the private data of *another* `Account`, which is exactly what a `transfer_to` function needs.
+
+### Constructors and destructors
+
+A **constructor** has the same name as the class and no return type. It runs when an object is created and is the only place an object's members get their first values. A class can have several constructors with different parameters. If you write none, the compiler writes a default one that does nothing to `int` or pointer members, leaving them uninitialised as in C.
+
+A constructor that can't set up a valid object should not quietly produce an invalid one. The usual C++ answer is to throw an exception (C++ 8); until then, the programs here use a *factory function* that returns an empty `std::optional` when the input is bad.
+
+A **destructor** is named `~ClassName`, takes no arguments, and runs automatically when the object's life ends: at the closing brace for a local variable, at `delete` for a heap object, at the end of the program for a global. Objects in one scope are destroyed in the **reverse** order they were created, so something built later, which may depend on what came before, goes first. This automatic cleanup is the most important feature in C++, and C++ 3 builds a whole style of programming on it.
+
+### The member initialiser list
+
+```cpp
+Account(int owner, long cents) : owner_(owner), cents_(cents) { }
+```
+
+The part after the colon initialises each member directly. Assigning in the body instead would first default-construct each member and then overwrite it, and that isn't allowed at all for `const` members and references, which must be initialised and can't be assigned. Two rules:
+
+- Members are always initialised in the order they are **declared** in the class, whatever order you write in the list. `-Wall` warns when the two orders differ.
+- A member can have a default right where it is declared, `long cents_ = 0;`. A constructor's initialiser list overrides it.
+
+### this
+
+Inside a member function, `this` is a pointer to the object the function was called on. Writing `cents_` inside a member function is shorthand for `this->cents_`. You need `this` explicitly when a function returns the object itself (`return *this;`, which allows chaining calls like `b.add(1).add(2)`) or passes it to another function.
+
+### const member functions
+
+```cpp
+long balance() const { return cents_; }
+```
+
+The `const` after the parameter list promises the function won't change the object. Inside it, `this` has type `const Account*`. Only `const` member functions can be called on a `const` object or through a `const` reference, and passing objects by `const&` is the normal way to pass them in C++. So every member function that only reads should be marked `const`; forgetting it makes the class impossible to use with `const`. A member marked `mutable` can still change inside a `const` function, which is meant for caches and counters that aren't part of the object's visible value.
+
+### static members
+
+A `static` data member belongs to the class, not to any one object: there is exactly one copy, shared by all of them, like a global variable with the class's name and access rules. A `static` member function has no `this`, so it can only reach static members, and is called as `Account::count()`. Factory functions are usually static. Since C++17, `static inline int count_ = 0;` defines a static data member inside the class, with no separate definition in a `.cpp` file.
+
+### friends
+
+A class can declare a function or another class as its `friend`, which gives that function or class access to its private members. It's used when a function logically belongs with a class but can't be a member of it, most often `operator<<` for printing (the left operand is the stream, not your object). Friendship is granted by the class, never taken, so it doesn't weaken encapsulation: the friends are listed in the class itself.
+
+<Callout kind="core">
+Underneath, a class is a C struct plus some functions. An <code>Account</code> object holds exactly its data members, laid out in declaration order with the same alignment padding as C; member functions, static members and access specifiers add nothing to <code>sizeof</code>. A call <code>a.deposit(500)</code> compiles to an ordinary call of a function whose first argument is <code>&amp;a</code>, and on x86-64 Linux that address arrives in the <code>rdi</code> register like any other first argument. The function's symbol name is <em>mangled</em> to include the class and the parameter types, for example <code>_ZN7Account7depositEl</code>, which is how two functions named <code>deposit</code> in different classes can coexist in one program. <code>private</code> exists only in the compiler: it's a check at compile time with no cost and no trace at run time. Virtual functions are the one feature that does change an object's layout, and Core 8 shows how.
+</Callout>
+
+## <span class="sec-tag">The code</span>Classes in practice
+
+<Run title="1. From a C struct to a class" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// C style: anyone can write anything into the struct.
+struct CAccount {
+    long cents;
+};
+
+// C++ style: the data is private, so only these functions can change it.
+class Account {
+public:
+    bool deposit(long cents) {
+        if (cents <= 0) return false;
+        cents_ += cents;
+        return true;
+    }
+    bool withdraw(long cents) {
+        if (cents <= 0 || cents > cents_) return false;   // never go below zero
+        cents_ -= cents;
+        return true;
+    }
+    long balance() const { return cents_; }
+
+private:
+    long cents_ = 0;
+};
+
+int main() {
+    CAccount c{1000};
+    c.cents -= 5000;                       // nothing stops this
+    std::printf("C struct balance: %ld\n", c.cents);
+
+    Account a;
+    a.deposit(1000);
+    bool ok = a.withdraw(5000);            // refused
+    std::printf("class withdraw 5000: %s, balance %ld\n", ok ? "ok" : "refused", a.balance());
+    ok = a.withdraw(400);
+    std::printf("class withdraw 400:  %s, balance %ld\n", ok ? "ok" : "refused", a.balance());
+    // a.cents_ = -5000;  would not compile: 'long int Account::cents_' is private
+    std::printf("sizeof(CAccount) = %zu, sizeof(Account) = %zu\n", sizeof(CAccount), sizeof(Account));
+}
+```
+
+```text
+C struct balance: -4000
+class withdraw 5000: refused, balance 1000
+class withdraw 400:  ok, balance 600
+sizeof(CAccount) = 8, sizeof(Account) = 8
+```
+
+</Run>
+
+The two types hold exactly the same data and are the same size, so the class costs nothing at run time. What changed is who is allowed to touch `cents_`. The commented-out line is the point of the whole lesson: with the data private, the only way to change the balance is through `deposit` and `withdraw`, and both refuse to make it negative. If a negative balance ever turns up, you know which two functions to read.
+
+<Run title="2. Constructors, destructors and the order of lifetimes" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+class Noisy {
+public:
+    Noisy(const char *name) : name_(name) { std::printf("  construct %s\n", name_); }
+    ~Noisy() { std::printf("  destroy   %s\n", name_); }
+private:
+    const char *name_;
+};
+
+Noisy global("global");
+
+void f() {
+    std::printf("enter f\n");
+    Noisy local("f-local");
+    std::printf("leave f\n");
+}                                   // local is destroyed here
+
+int main() {
+    std::printf("enter main\n");
+    Noisy a("a");
+    Noisy b("b");
+    {
+        Noisy inner("inner");
+        std::printf("end of inner block\n");
+    }                               // inner is destroyed here
+    f();
+    Noisy *h = new Noisy("heap");
+    delete h;                       // heap objects die at delete, not at a brace
+    std::printf("leave main\n");
+}                                   // b, then a: reverse order of creation
+```
+
+```text
+  construct global
+enter main
+  construct a
+  construct b
+  construct inner
+end of inner block
+  destroy   inner
+enter f
+  construct f-local
+leave f
+  destroy   f-local
+  construct heap
+  destroy   heap
+leave main
+  destroy   b
+  destroy   a
+  destroy   global
+```
+
+</Run>
+
+Every constructor message has a matching destructor message, and you can predict exactly where each one appears: at the closing brace of the scope that owns the object. `b` dies before `a` because objects in one scope are destroyed in reverse order. The global is constructed before `main` starts and destroyed after it returns. Only the heap object's lifetime is up to you, which is why C++ 3 is about never writing `delete` by hand.
+
+<Run title="3. The member initialiser list" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <string>
+
+class Order {
+public:
+    Order(const std::string &customer, int id, double &total_sales)
+        : id_(id), customer_(customer), sales_(total_sales) {
+        std::printf("order %d for %s created\n", id_, customer_.c_str());
+    }
+    void add(double amount) {
+        lines_ += 1;
+        sales_ += amount;               // a reference: changes the caller's variable
+    }
+    int lines() const { return lines_; }
+
+private:
+    const int id_;                      // const: must be set in the list, never assigned
+    std::string customer_;              // built directly from the argument, no empty string first
+    double &sales_;                     // a reference: must be set in the list
+    int lines_ = 0;                     // default member initialiser
+};
+
+int main() {
+    double total = 0;
+    Order a("Rahim", 1, total), b("Nadia", 2, total);
+    a.add(250.0); a.add(99.5); b.add(1200.0);
+    std::printf("a has %d lines, b has %d lines\n", a.lines(), b.lines());
+    std::printf("total sales across all orders: %.2f\n", total);
+}
+```
+
+```text
+order 1 for Rahim created
+order 2 for Nadia created
+a has 2 lines, b has 1 lines
+total sales across all orders: 1549.50
+```
+
+</Run>
+
+`id_` is `const` and `sales_` is a reference, so the program wouldn't compile if they were assigned in the constructor's body: both can only be given a value in the initialiser list. The list is written in the same order as the members are declared (`id_`, `customer_`, `sales_`). Writing it in another order compiles, but the members are still initialised in declaration order, and `-Wall` warns about the mismatch because it's a classic source of bugs when one member is computed from another. `lines_` isn't in the list, so it takes its default of 0.
+
+<Run title="4. this, and returning *this to chain calls" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <string>
+
+class Builder {
+public:
+    Builder &add(const std::string &word) {
+        if (!text_.empty()) text_ += ' ';
+        text_ += word;
+        return *this;                   // the object itself, so calls can chain
+    }
+    Builder &shout() {
+        for (char &c : text_)
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        return *this;
+    }
+    const std::string &str() const { return text_; }
+    const Builder *address() const { return this; }
+
+private:
+    std::string text_;
+};
+
+int main() {
+    Builder b;
+    b.add("hello").add("from").add("C++");
+    std::printf("%s\n", b.str().c_str());
+    b.shout().add("again");
+    std::printf("%s\n", b.str().c_str());
+    std::printf("this inside the object == &b outside: %s\n", b.address() == &b ? "yes" : "no");
+}
+```
+
+```text
+hello from C++
+HELLO FROM C++ again
+this inside the object == &b outside: yes
+```
+
+</Run>
+
+Each `add` returns a reference to the same object, so the next `.add` is called on `b` again. Returning `Builder&` and not `Builder` matters: returning by value would copy the object, and the chained calls would change the copies, not `b`. The last line shows that `this` is nothing more than the address of the object the function was called on.
+
+<Run title="5. const member functions and mutable" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+class Scores {
+public:
+    void add(int s) { v_.push_back(s); cached_ = false; }
+
+    // Reading functions are const, so they work on const objects and const references.
+    std::size_t count() const { return v_.size(); }
+    double average() const {
+        if (!cached_) {                         // allowed: avg_ and cached_ are mutable
+            long sum = 0;
+            for (int s : v_) sum += s;
+            avg_ = v_.empty() ? 0.0 : static_cast<double>(sum) / static_cast<double>(v_.size());
+            cached_ = true;
+            ++computed_;
+        }
+        return avg_;
+    }
+    int times_computed() const { return computed_; }
+
+private:
+    std::vector<int> v_;
+    mutable double avg_ = 0;
+    mutable bool cached_ = false;
+    mutable int computed_ = 0;
+};
+
+void report(const Scores &s) {          // a const reference: only const functions allowed
+    std::printf("%zu scores, average %.2f\n", s.count(), s.average());
+    // s.add(10);  would not compile: passing 'const Scores' as 'this' discards qualifiers
+}
+
+int main() {
+    Scores s;
+    for (int x : {72, 85, 91, 64}) s.add(x);
+    report(s);
+    report(s);
+    report(s);
+    s.add(100);
+    report(s);
+    std::printf("average was computed %d times for 4 reports\n", s.times_computed());
+}
+```
+
+```text
+4 scores, average 78.00
+4 scores, average 78.00
+4 scores, average 78.00
+5 scores, average 82.40
+average was computed 2 times for 4 reports
+```
+
+</Run>
+
+`report` takes `const Scores&`, the usual way to pass an object you only read, so it can call `count` and `average` but not `add`. If `average` weren't marked `const`, `report` wouldn't compile at all. The cached average is a detail the caller never sees: the object's visible value, its list of scores, doesn't change when the cache fills, so the cache members are `mutable`. The average is computed once, reused for two reports, and computed again only after `add` makes the cache stale.
+
+<Run title="6. static members: one copy for the whole class" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+class Ticket {
+public:
+    Ticket() : number_(next_++) { ++alive_; }
+    ~Ticket() { --alive_; }
+    int number() const { return number_; }
+
+    static int alive() { return alive_; }       // no this: can only use static members
+    static int issued() { return next_ - 1; }
+
+private:
+    int number_;
+    static inline int next_ = 1;                // one counter shared by every Ticket
+    static inline int alive_ = 0;
+};
+
+int main() {
+    Ticket a, b;
+    std::printf("a is #%d, b is #%d, alive %d\n", a.number(), b.number(), Ticket::alive());
+    {
+        Ticket c, d, e;
+        std::printf("e is #%d, alive %d\n", e.number(), Ticket::alive());
+    }
+    Ticket f;
+    std::printf("f is #%d, alive %d, issued %d\n", f.number(), Ticket::alive(), Ticket::issued());
+    std::printf("sizeof(Ticket) = %zu: the static counters are not inside each object\n", sizeof(Ticket));
+}
+```
+
+```text
+a is #1, b is #2, alive 2
+e is #5, alive 5
+f is #6, alive 3, issued 6
+sizeof(Ticket) = 4: the static counters are not inside each object
+```
+
+</Run>
+
+`next_` and `alive_` exist once, however many tickets there are, and each ticket holds only its own `number_`, which is why `sizeof(Ticket)` is the size of one `int`. The constructor and destructor keep `alive_` exact: three tickets die at the inner block's closing brace and the count drops back. `Ticket::alive()` is called on the class, not on an object, because a static function has no `this`.
+
+<Run title="7. friends: printing with operator<<" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+
+class Money {
+public:
+    explicit Money(long cents) : cents_(cents) {}
+    // operator<< can't be a member (the left side is the stream), so it is a friend.
+    friend std::ostream &operator<<(std::ostream &os, const Money &m) {
+        long c = m.cents_ < 0 ? -m.cents_ : m.cents_;
+        return os << (m.cents_ < 0 ? "-" : "") << "Tk " << c / 100 << '.'
+                  << (c % 100 < 10 ? "0" : "") << c % 100;
+    }
+    friend class Auditor;           // Auditor may read cents_ directly
+private:
+    long cents_;
+};
+
+class Auditor {
+public:
+    static bool suspicious(const Money &m) { return m.cents_ > 10'000'000; }
+};
+
+int main() {
+    Money rent(1'250'000), fee(5), refund(-49'99);
+    std::cout << "rent " << rent << ", fee " << fee << ", refund " << refund << '\n';
+    std::cout << "rent suspicious? " << (Auditor::suspicious(rent) ? "yes" : "no") << '\n';
+    std::cout << "a big one? " << (Auditor::suspicious(Money(20'000'000)) ? "yes" : "no") << '\n';
+}
+```
+
+```text
+rent Tk 12500.00, fee Tk 0.05, refund -Tk 49.99
+rent suspicious? no
+a big one? yes
+```
+
+</Run>
+
+Because `operator<<` is a friend, `std::cout << rent` works like printing any built-in type, and chains with the other `<<`, without making `cents_` public. `Auditor` is a friend class, so all its member functions can read the private data. Notice both friendships are written inside `Money`: a class decides who its friends are, so you can still find every piece of code that touches `cents_` by reading one class. The `explicit` on the constructor stops a plain number from turning into `Money` by accident; C++ 4 explains it.
+
+## <span class="sec-tag">Build it</span>A bank account that enforces its own rules
+
+The project puts it all together. An `Account` has an owner, an account number from a static counter, a balance in cents and an overdraft limit. Its rules: the balance never goes below minus the overdraft limit, amounts must be positive, a transfer either happens completely or not at all, and every change is recorded in a history. `open` is a static factory that refuses bad input instead of creating a broken account, and the test at the end tries to break each rule.
+
+<Run title="8. Project: a bank account class" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <vector>
+
+class Account {
+public:
+    // The only way to make an Account: refuses an empty name or a negative limit.
+    static std::optional<Account> open(const std::string &owner, long overdraft_limit = 0) {
+        if (owner.empty() || overdraft_limit < 0) return std::nullopt;
+        return Account(owner, overdraft_limit);
+    }
+
+    bool deposit(long cents) {
+        if (cents <= 0) return fail("deposit must be positive");
+        cents_ += cents;
+        log("deposit", cents);
+        return true;
+    }
+    bool withdraw(long cents) {
+        if (cents <= 0) return fail("withdrawal must be positive");
+        if (cents_ - cents < -limit_) return fail("would pass the overdraft limit");
+        cents_ -= cents;
+        log("withdraw", -cents);
+        return true;
+    }
+    // All or nothing: check first, then change both accounts.
+    bool transfer_to(Account &to, long cents) {
+        if (&to == this) return fail("cannot transfer to the same account");
+        if (cents <= 0) return fail("transfer must be positive");
+        if (cents_ - cents < -limit_) return fail("transfer would pass the overdraft limit");
+        cents_ -= cents;       log("transfer out", -cents);
+        to.cents_ += cents;    to.log("transfer in", cents);   // same class: may use to's privates
+        return true;
+    }
+
+    long balance() const { return cents_; }
+    int number() const { return number_; }
+    const std::string &owner() const { return owner_; }
+    void print_history() const {
+        std::printf("  history of #%d (%s):\n", number_, owner_.c_str());
+        for (const auto &e : history_)
+            std::printf("    %-13s %+9.2f  -> %9.2f\n", e.what.c_str(), e.change / 100.0, e.after / 100.0);
+    }
+    static int opened() { return next_number_ - 1001; }
+
+private:
+    struct Entry { std::string what; long change, after; };
+
+    Account(const std::string &owner, long limit)
+        : owner_(owner), number_(next_number_++), limit_(limit) {}
+
+    void log(const char *what, long change) { history_.push_back({what, change, cents_}); }
+    bool fail(const char *why) const {
+        std::printf("  refused on #%d: %s\n", number_, why);
+        return false;
+    }
+
+    std::string owner_;
+    int number_;
+    long limit_;
+    long cents_ = 0;
+    std::vector<Entry> history_;
+    static inline int next_number_ = 1001;
+};
+
+int main() {
+    auto bad = Account::open("");
+    std::printf("open with no name: %s\n", bad ? "opened" : "refused");
+
+    auto mahin = Account::open("Mahin", 50'000);   // may go Tk 500 into overdraft
+    auto tania = Account::open("Tania");           // no overdraft
+    Account &m = *mahin, &t = *tania;
+    std::printf("opened #%d for %s and #%d for %s\n", m.number(), m.owner().c_str(), t.number(), t.owner().c_str());
+
+    std::printf("trying to break the rules:\n");
+    m.deposit(-100);
+    t.withdraw(1);
+    m.transfer_to(m, 100);
+    m.deposit(120'000);
+    m.withdraw(30'000);
+    m.transfer_to(t, 120'000);                     // leaves Mahin at -300, inside the limit
+    m.withdraw(30'000);                            // would reach -600: refused
+    t.transfer_to(m, 200'000);                     // Tania has only 1200: refused, nothing moves
+
+    std::printf("balances: #%d %.2f, #%d %.2f\n", m.number(), m.balance() / 100.0, t.number(), t.balance() / 100.0);
+    std::printf("money in the bank: %.2f (deposits minus withdrawals: %.2f)\n",
+                (m.balance() + t.balance()) / 100.0, (120'000 - 30'000) / 100.0);
+    m.print_history();
+    t.print_history();
+    std::printf("accounts opened: %d\n", Account::opened());
+}
+```
+
+```text
+open with no name: refused
+opened #1001 for Mahin and #1002 for Tania
+trying to break the rules:
+  refused on #1001: deposit must be positive
+  refused on #1002: would pass the overdraft limit
+  refused on #1001: cannot transfer to the same account
+  refused on #1001: would pass the overdraft limit
+  refused on #1002: transfer would pass the overdraft limit
+balances: #1001 -300.00, #1002 1200.00
+money in the bank: 900.00 (deposits minus withdrawals: 900.00)
+  history of #1001 (Mahin):
+    deposit        +1200.00  ->   1200.00
+    withdraw        -300.00  ->    900.00
+    transfer out   -1200.00  ->   -300.00
+  history of #1002 (Tania):
+    transfer in    +1200.00  ->   1200.00
+accounts opened: 2
+```
+
+</Run>
+
+Every attempt to break a rule is refused with a reason, and the refused transfer changes neither account, which is what "all or nothing" means: `transfer_to` checks everything before it changes anything. The final check, money in the bank equals deposits minus withdrawals, is the kind of invariant that tests should assert. Notice what the class didn't need: no getter or setter for `cents_`, because nothing outside should be able to set a balance. The constructor is private, so `open` is the only way to make an account, and the failed `open("")` never used up an account number. That kind of design, where wrong use doesn't compile or is refused at the door, is what classes are for.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What is the only difference between struct and class in C++?", o:["A struct can't have member functions","A struct can't have constructors","Members are public by default in a struct and private by default in a class","A class is allocated on the heap"], a:2, w:"Everything else is identical. The convention is struct for plain data, class for types with an invariant."},
+{q:"A class has members declared in the order a, b, and its constructor's list says : b(1), a(b + 1). What happens?", o:["b is set to 1, then a to 2","a is initialised first, from b which hasn't been initialised yet, so a gets a garbage value","It doesn't compile","The order in the list always wins"], a:1, w:"Members are initialised in declaration order. -Wall warns (-Wreorder) about exactly this."},
+{q:"Why should a function that only reads the object be marked const?", o:["It makes it faster","Otherwise it can't be called on a const object or through a const reference, which is how objects are usually passed","const functions are inlined","It stops the function from throwing"], a:1, w:"Pass by const& is the norm, so a non-const reader is unusable in much of your code."},
+{q:"A class has a static int count and three objects exist. How many copies of count are there?", o:["Three, one per object","One, shared by the whole class","Four","None until count() is called"], a:1, w:"A static data member belongs to the class, so sizeof an object doesn't include it."},
+{q:"Inside a.deposit(500), what is this?", o:["A copy of a","A pointer to a, passed as a hidden first argument","The class Account itself","Undefined in a member function"], a:1, w:"Writing cents_ in a member function means this->cents_."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A temperature that can't go below absolute zero
+
+Write a class `Temperature` that stores kelvins. Give it a static factory `from_celsius(double)` that returns an empty `std::optional` below -273.15 °C, `const` getters for kelvin, Celsius and Fahrenheit, and a `warm_by(double)` that refuses to make it negative. Show it refusing bad values.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a temperature class with an invariant" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <optional>
+
+class Temperature {
+public:
+    static std::optional<Temperature> from_celsius(double c) {
+        if (c < -273.15) return std::nullopt;
+        return Temperature(c + 273.15);
+    }
+    double kelvin() const { return k_; }
+    double celsius() const { return k_ - 273.15; }
+    double fahrenheit() const { return celsius() * 9.0 / 5.0 + 32.0; }
+    bool warm_by(double degrees) {
+        if (k_ + degrees < 0) return false;
+        k_ += degrees;
+        return true;
+    }
+private:
+    explicit Temperature(double k) : k_(k) {}
+    double k_;                  // invariant: k_ >= 0
+};
+
+int main() {
+    for (double c : {25.0, -40.0, -300.0}) {
+        auto t = Temperature::from_celsius(c);
+        if (t) std::printf("%7.2f C = %7.2f K = %7.2f F\n", c, t->kelvin(), t->fahrenheit());
+        else   std::printf("%7.2f C refused: below absolute zero\n", c);
+    }
+    auto t = Temperature::from_celsius(-270.0);
+    std::printf("cool -270 C by 10: %s\n", t->warm_by(-10) ? "ok" : "refused");
+    std::printf("cool -270 C by 3:  %s, now %.2f K\n", t->warm_by(-3) ? "ok" : "refused", t->kelvin());
+}
+```
+
+```text
+  25.00 C =  298.15 K =   77.00 F
+ -40.00 C =  233.15 K =  -40.00 F
+-300.00 C refused: below absolute zero
+cool -270 C by 10: refused
+cool -270 C by 3:  ok, now 3.15 K
+```
+
+</Run>
+
+The constructor is private, so `from_celsius` is the only way in, and the class stores one unit internally and converts on the way out. Storing kelvins makes the invariant a simple `k_ >= 0`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A fixed-capacity stack
+
+Write a class `IntStack` with a fixed capacity chosen in the constructor, holding its numbers in a `std::vector`. `push` returns `false` when full, `pop` returns an empty `std::optional` when empty, and `size`, `capacity` and `top` are `const`. Print a stack through a function that takes it by `const&`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a stack that knows its limits" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <optional>
+#include <vector>
+
+class IntStack {
+public:
+    explicit IntStack(std::size_t capacity) : cap_(capacity) { v_.reserve(capacity); }
+    bool push(int x) {
+        if (v_.size() == cap_) return false;
+        v_.push_back(x);
+        return true;
+    }
+    std::optional<int> pop() {
+        if (v_.empty()) return std::nullopt;
+        int x = v_.back();
+        v_.pop_back();
+        return x;
+    }
+    std::optional<int> top() const { return v_.empty() ? std::nullopt : std::optional<int>(v_.back()); }
+    std::size_t size() const { return v_.size(); }
+    std::size_t capacity() const { return cap_; }
+    const std::vector<int> &items() const { return v_; }
+private:
+    std::size_t cap_;
+    std::vector<int> v_;        // invariant: v_.size() <= cap_
+};
+
+void show(const IntStack &s) {
+    std::printf("[%zu/%zu]", s.size(), s.capacity());
+    for (int x : s.items()) std::printf(" %d", x);
+    std::printf("\n");
+}
+
+int main() {
+    IntStack s(3);
+    for (int i = 1; i <= 4; ++i) std::printf("push %d: %s\n", i * 10, s.push(i * 10) ? "ok" : "full");
+    show(s);
+    std::printf("top is %d\n", *s.top());
+    while (auto x = s.pop()) std::printf("popped %d\n", *x);
+    std::printf("pop on empty: %s\n", s.pop() ? "got one" : "nothing");
+    show(s);
+}
+```
+
+```text
+push 10: ok
+push 20: ok
+push 30: ok
+push 40: full
+[3/3] 10 20 30
+top is 30
+popped 30
+popped 20
+popped 10
+pop on empty: nothing
+[0/3]
+```
+
+</Run>
+
+`items()` returns a `const` reference, so `show` can read the numbers without copying them and without being able to change them. Only `push` and `pop` change the stack, and both keep the invariant.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A clock time that stays normalised
+
+Write a class `Time` holding hours (0 to 23) and minutes (0 to 59). Its constructor takes any number of minutes, including negative ones and more than a day, and normalises them. Add `add_minutes` returning `*this` for chaining, a `const` `minutes_until(const Time&)`, and a friend `operator<<` that prints `HH:MM`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a time of day that always stays valid" lang="cpp">
+
+```cpp
+#include <iostream>
+
+class Time {
+public:
+    explicit Time(long minutes = 0) { set(minutes); }
+    Time(int h, int m) { set(h * 60L + m); }
+    Time &add_minutes(long m) { set(total() + m); return *this; }
+    int minutes_until(const Time &later) const {
+        int d = later.total() - total();
+        return d < 0 ? d + 24 * 60 : d;          // crossing midnight
+    }
+    friend std::ostream &operator<<(std::ostream &os, const Time &t) {
+        return os << (t.h_ < 10 ? "0" : "") << t.h_ << ':' << (t.m_ < 10 ? "0" : "") << t.m_;
+    }
+private:
+    void set(long minutes) {
+        long day = 24 * 60;
+        long m = ((minutes % day) + day) % day;   // into 0 .. 1439, even when negative
+        h_ = static_cast<int>(m / 60);
+        m_ = static_cast<int>(m % 60);
+    }
+    int total() const { return h_ * 60 + m_; }
+    int h_ = 0, m_ = 0;                            // invariant: 0 <= h_ < 24, 0 <= m_ < 60
+};
+
+int main() {
+    std::cout << Time(9, 75) << "  " << Time(-30) << "  " << Time(3000) << '\n';
+    Time t(22, 40);
+    std::cout << t << " plus 50 minutes, then 3 hours: ";
+    t.add_minutes(50).add_minutes(180);
+    std::cout << t << '\n';
+    std::cout << "from 23:15 to 06:45 is " << Time(23, 15).minutes_until(Time(6, 45)) << " minutes\n";
+}
+```
+
+```text
+10:15  23:30  02:00
+22:40 plus 50 minutes, then 3 hours: 02:30
+from 23:15 to 06:45 is 450 minutes
+```
+
+</Run>
+
+Every way of changing a `Time` goes through the private `set`, so normalisation is written once. The double `%` handles negative minutes, because in C and C++ `-30 % 1440` is `-30`, not `1410`.
+
+</details>
+</div>

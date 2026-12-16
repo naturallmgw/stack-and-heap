@@ -30,7 +30,7 @@ export const T=[
 ['c14','C capstone','a','Design, testing, profiling and documentation on one real program','Pick one: a memory allocator, a small interpreter or an HTTP server','c-capstone']]},
 {id:'p',name:'C++',cls:'tr-p',blurb:'Classes, RAII, templates, the standard library, move semantics, concurrency and modern C++ through C++23.',mods:[
 ['p1','From C to C++','i','Namespaces, iostream, std::string, references, overloading, default arguments, auto, range-for, nullptr','Rewrite the word counter in idiomatic C++','cpp-refs','Foundations 7'],
-['p2','Classes and objects','i','Members and access, constructors and destructors, initialiser lists, this, const member functions, static members, friends','A bank account class that enforces its own rules'],
+['p2','Classes and objects','i','Members and access, constructors and destructors, initialiser lists, this, const member functions, static members, friends','A bank account class that enforces its own rules','classes-and-objects'],
 ['p3','RAII and smart pointers','i','Destructors as cleanup; the rules of zero, three and five; unique_ptr, shared_ptr, weak_ptr; make_unique','An RAII wrapper for a C file handle'],
 ['p4','Operator overloading and value types','i','Arithmetic and comparison operators, the <=> spaceship operator, stream operators, conversions and explicit','A Fraction class that behaves like a built-in number'],
 ['p5','Inheritance and polymorphism','i','virtual functions, override and final, abstract classes, virtual destructors, object slicing, multiple inheritance','A game entity system with a base class and three kinds of entity'],
