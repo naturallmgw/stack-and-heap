@@ -713,7 +713,7 @@ glibc never removes or changes a function in a way that breaks old programs. Whe
 
 ## <span class="sec-tag">Build it</span>One program, linked two ways
 
-The project links the stats code from the theory section into a program that then reports on itself: how big it is, what it asks the loader for, and what ends up in memory. Program 8 is an ordinary dynamic build. Program 9 is the identical source built with `-static`.
+The project links the stats code from the theory section into a program that then reports on itself: how big it is, what it asks the loader for, and what ends up in memory. Program 8 is an ordinary dynamic build. Program 9 is the identical source built with `-static` (and one extra flag, explained under Things to notice).
 
 <Run title="8. Project: the stats program, dynamically linked">
 
@@ -856,7 +856,7 @@ Link report
 
 </Run>
 
-<Run title="9. Project: the same source, linked with -static" flags="-static">
+<Run title="9. Project: the same source, linked with -static" flags="-static -fno-math-errno">
 
 ```c
 #define _GNU_SOURCE
@@ -1001,6 +1001,7 @@ Things to notice:
 
 - The answers are identical. Linking changes where code lives, not what it does.
 - The static build is about fifty times bigger here, because every libc function it uses, and everything those functions use, was copied in. Its symbol table lists over a thousand functions you never wrote.
+- Program 9 also passes `-fno-math-errno`, and the reason is link order again. Compiler Explorer puts `-lm` before your source file on the command line. A dynamic link doesn't mind, but a static link reads each archive once, in order, and when it reached `libm.a` nothing needed `sqrt` yet, so the link would fail with an undefined reference. `-fno-math-errno` tells GCC that `sqrt` never has to set `errno`, so it becomes a single `sqrtsd` instruction and the program no longer needs `libm` at all.
 - The static build has no interpreter, needs no libraries and maps only itself. It runs on any Linux kernel of the right architecture, which is why static linking is popular for small tools and containers.
 - The dynamic build shares one copy of libc with every other program on the machine, and gets libc's security fixes when the system is updated, without being rebuilt. A static program keeps whatever libc it was built with.
 - `libm.so.6` appears in the dynamic build because `-lm` is on the command line and `sqrt` is used. With `-Wl,--as-needed`, a library you link but don't use is left out of `NEEDED`.
