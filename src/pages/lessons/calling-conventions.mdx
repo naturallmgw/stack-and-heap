@@ -7,8 +7,8 @@ module: k4
 meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "Every function call leaves a small record on the stack: where to come back to, the caller's frame pointer, and room for locals. A calling convention is the contract that says which register carries which argument, who saves what, and how the stack must be aligned. This lesson reads frames with gdb and objdump, then has programs measure their own frames, walk the chain of saved frame pointers, call functions written in assembly, overflow the stack on purpose, and watch tail calls turn into jumps."
 next:
-  href: "#track-f"
-  label: "Back to the course map"
+  href: lessons/how-malloc-works/
+  label: "Next: how malloc works"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';

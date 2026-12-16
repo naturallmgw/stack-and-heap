@@ -1,0 +1,895 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "How malloc works"
+track: k
+num: 5
+module: k5
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "malloc looks like magic: ask for any number of bytes, get them back, hand them in later with nothing but the pointer. Underneath, glibc's allocator keeps a header before every block, sorts freed blocks into lists by size, merges neighbours so holes don't pile up, and asks the kernel for more memory with brk or mmap. This lesson has programs read those headers, watch freed blocks get reused, make the heap fragment and shrink, and then build the three allocators you'll actually write yourself: an arena, a pool and a small first-fit malloc."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Chunks, free lists and the top of the heap
+
+<Fig name="k5-malloc" wide caption="Every block glibc hands out lives in a <b>chunk</b> with an 8-byte size word in front of it. A freed chunk reuses its own data area to hold the links of a <b>free list</b>, and copies its size to its last word so the chunk after it can find where it starts. New memory is cut from the <b>top chunk</b>, which grows with brk; big requests get their own mmap instead." />
+
+Three ideas carry this lesson:
+
+1. **Every block carries a hidden header.** `free(p)` gets only a pointer, so the size must be stored next to the block. In glibc it's the 8 bytes just before `p`, and its low three bits are flags. That's why writing one byte before or after a block can crash the program much later, inside `malloc` or `free`.
+2. **Freed memory is kept, sorted and reused, not returned.** `free` mostly puts the chunk on a list for its size. The next `malloc` of that size takes it straight back. Neighbouring free chunks merge so a later bigger request can fit, and only free space at the very top of the heap goes back to the kernel.
+3. **Every allocator is a trade-off.** A general-purpose malloc has to handle any size, any order of frees and many threads, and it pays for that in headers, searching and locks. When you know more about your allocations, such as one size, or one lifetime for all of them, an arena or a pool is both simpler and faster.
+
+The details here are glibc's allocator (ptmalloc2), which is what Linux programs and Compiler Explorer use. macOS, Windows, musl, jemalloc, tcmalloc and mimalloc differ in the details but face the same problems.
+
+## <span class="sec-tag">The theory</span>What malloc has to do, and how glibc does it
+
+### The contract
+
+`malloc(n)` must return a pointer to at least `n` bytes that nobody else is using, aligned for any type (16 bytes on x86-64), or `NULL`. `free(p)` must accept any such pointer, in any order, with no size. `realloc` must keep the contents while changing the size. Those three rules force the design: a size stored with each block, a record of which blocks are free, and a way to get more memory when the free ones don't fit.
+
+### Chunks and their headers
+
+glibc calls each block a **chunk**. In front of the address you get is one 8-byte word holding the chunk's total size. Sizes are multiples of 16, so the low 4 bits of the size are always zero and the allocator borrows three of them as flags:
+
+- **P** (`PREV_INUSE`, value 1): the chunk just before this one is in use. When it's 0, the 8 bytes before the size word hold the previous chunk's size, so `free` can find it and merge.
+- **M** (`IS_MMAPPED`, value 2): this chunk has its own `mmap` and isn't part of any heap.
+- **A** (`NON_MAIN_ARENA`, value 4): the chunk belongs to a thread's arena, not the main heap.
+
+The smallest chunk is 32 bytes, and a chunk of size S holds S minus 8 bytes of data, because the next chunk's "previous size" field is only needed while this one is free, so a chunk in use may spill into it. That's why `malloc(24)` and `malloc(1)` both give a 32-byte chunk with 24 usable bytes, and `malloc(25)` jumps to 48. Program 1 measures exactly this.
+
+### Free lists and bins
+
+A free chunk doesn't need its data area, so glibc stores list pointers there: `fd` to the next free chunk and `bk` to the previous one. The lists are grouped into **bins** by size, checked in this order:
+
+- **tcache**: a small per-thread cache, one list per size up to 1032 bytes, holding at most 7 chunks each. No lock and no merging, so it's the fastest path. Most `malloc` and `free` calls in a typical program stop here.
+- **fast bins**: single lists for small sizes (up to 128 bytes of data by default) that also skip merging, for when the tcache list is full.
+- **unsorted bin**: freed chunks land here first. The next `malloc` walks it, returns an exact fit if it finds one, and sorts the rest into the proper bins.
+- **small bins**: 62 lists, each for one exact size below 1024 bytes.
+- **large bins**: lists for ranges of sizes, kept sorted, so `malloc` can find the smallest chunk that fits.
+
+A chunk found in a bin that is bigger than needed is **split**: the front goes to the caller and the remainder becomes a new free chunk.
+
+### Merging and boundary tags
+
+When a chunk is freed into the main bins, `free` looks at both neighbours. The next chunk is easy to find: add the size. The previous one is found through the **boundary tag**, the copy of its size that a free chunk keeps in its last word, which is the word just before this chunk's size. If the P bit says the previous chunk is free, `free` reads that tag, steps back, unlinks the neighbour from its bin, and makes one bigger chunk. The tcache and fast bins skip this to stay fast; `malloc_consolidate` merges fast-bin chunks later when a big request needs them.
+
+### The top chunk, brk and mmap
+
+The free space at the end of the heap is one special chunk, the **top chunk**. When no bin can satisfy a request, `malloc` cuts the block from the front of top. When top is too small, glibc calls `brk` (through `sbrk`) to move the end of the heap up, at least 132 KiB at a time. When a `free` leaves more than 128 KiB free at the top (`M_TRIM_THRESHOLD`), glibc moves `brk` back down. Free space anywhere else stays inside the process.
+
+Requests of 128 KiB or more (`M_MMAP_THRESHOLD`) skip the heap and get their own anonymous `mmap`, rounded up to whole pages, with the M bit set. Freeing one calls `munmap` immediately. glibc then raises the threshold to that block's size, up to 32 MiB, on the theory that a program which frees a block of that size will soon want another. `strace` shows all three system calls:
+
+```text
+$ cat st.c
+int main(void) { char *a = malloc(100); char *b = malloc(200 * 1024); free(b); free(a); }
+$ strace -e trace=brk,mmap,munmap ./st
+brk(NULL)                               = 0x55606ee65000
+brk(0x55606ee86000)                     = 0x55606ee86000     # the first heap: 132 KiB
+mmap(NULL, 208896, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f9f31d7e000
+munmap(0x7f9f31d7e000, 208896)          = 0                  # free(b): straight back
++++ exited with 0 +++
+```
+
+Note that `free(a)` made no system call at all: the 100-byte chunk just went into the tcache.
+
+### Arenas and threads
+
+One heap with one lock would make every thread wait for every other thread's `malloc`. glibc gives threads separate **arenas**, each with its own bins and lock, up to 8 per CPU core on 64-bit systems. Each thread sticks to one arena; arenas other than the main one get their memory from `mmap`ed 64 MiB regions instead of `brk`. The per-thread tcache in front of all this means most calls take no lock at all.
+
+### Fragmentation
+
+**Internal fragmentation** is the space wasted inside blocks: the header, and the rounding up to 16 bytes. Asking for 1 byte costs a 32-byte chunk. **External fragmentation** is free memory split into holes too small to use: plenty is free in total, but no single hole fits the request, so the heap grows anyway. Merging neighbours fights it; programs that allocate many objects with different lifetimes in between still suffer from it, and long-running servers often switch to jemalloc or tcmalloc, which group same-sized objects to keep holes reusable.
+
+### When it goes wrong
+
+Because the bookkeeping sits next to your data, memory bugs corrupt the allocator. glibc checks a few things and aborts when they fail:
+
+```text
+$ cat df.c
+int main(void) { char *a = malloc(32); free(a); free(a); }
+$ ./df
+free(): double free detected in tcache 2
+Aborted (core dumped)
+$ echo $?
+134
+```
+
+Other messages you'll meet are `malloc(): corrupted top size`, `free(): invalid pointer` and `double free or corruption (out)`. They all mean the same thing: something wrote where it shouldn't, usually earlier and somewhere else. AddressSanitizer (`-fsanitize=address`) finds the write itself, at the moment it happens.
+
+<Callout kind="core">
+
+malloc is ordinary C code running in your process. It keeps a size word in front of every block, threads free blocks onto lists stored inside the blocks themselves, and asks the kernel for memory only in big steps with brk or mmap. Nothing checks your accesses: a write past the end of a block lands on the next chunk's header, and the damage shows up later, in some other call to malloc or free.
+
+</Callout>
+
+### Choosing an allocator
+
+| | general malloc | arena (bump) | pool (fixed size) |
+|---|---|---|---|
+| sizes | any | any | one |
+| free | any block, any order | all at once | any block, any order |
+| cost per allocation | bin search, sometimes a lock | add and compare | pop a list |
+| overhead per block | 8 bytes plus rounding | alignment only | none |
+| typical use | everything else | a request, a frame, a parse | nodes, particles, connections |
+
+Games use an arena per frame and reset it every 16 ms. Compilers allocate the whole syntax tree from an arena and drop it at the end. Network servers keep a pool of connection objects. Programs 6 to 8 build each of these.
+
+## <span class="sec-tag">The code</span>Programs that look inside malloc
+
+Every program runs on Compiler Explorer with GCC 13 and glibc at `-O2`. They read glibc's own headers, so the exact numbers are glibc's; another C library would print different ones.
+
+<Run title="1. The size word in front of every block">
+
+```c
+#define _GNU_SOURCE
+#include <malloc.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Every block malloc hands out sits inside a "chunk". Just before the
+// pointer you get is an 8-byte size field, and the whole chunk is a
+// multiple of 16 bytes. Ask for 1 byte and you get room for 24.
+static size_t size_word(void *p) {
+    __asm__("" : "+r"(p));            // hide p's origin from the compiler's bounds checks
+    size_t s;
+    memcpy(&s, (char *)p - sizeof s, sizeof s);
+    return s;
+}
+
+int main(void) {
+    void *a = malloc(10), *b = malloc(10);    // before anything else allocates
+
+    puts("asked  usable  chunk");
+    size_t asks[] = { 1, 8, 24, 25, 40, 41, 100, 1000 };
+    for (int i = 0; i < 8; i++) {
+        void *p = malloc(asks[i]);
+        printf("%5zu  %6zu  %5zu\n", asks[i], malloc_usable_size(p), size_word(p) & ~(size_t)7);
+        free(p);
+    }
+
+    printf("\ntwo fresh malloc(10) calls are %td bytes apart\n", (char *)b - (char *)a);
+    printf("every pointer is 16-byte aligned: %s\n",
+           (uintptr_t)a % 16 == 0 && (uintptr_t)b % 16 == 0 ? "yes" : "no");
+    printf("low bit of b's size word (the chunk before it is in use): %zu\n", size_word(b) & 1);
+    free(a);
+    free(b);
+    return 0;
+}
+```
+
+```text
+asked  usable  chunk
+    1      24     32
+    8      24     32
+   24      24     32
+   25      40     48
+   40      40     48
+   41      56     64
+  100     104    112
+ 1000    1000   1008
+
+two fresh malloc(10) calls are 32 bytes apart
+every pointer is 16-byte aligned: yes
+low bit of b's size word (the chunk before it is in use): 1
+```
+
+</Run>
+
+The size word sits 8 bytes before the pointer. Masking off the low three bits gives the chunk size: 32 for anything up to 24 bytes, then steps of 16. `malloc_usable_size` reports how much you may actually use, which is always the chunk size minus 8, and can be more than you asked for. Two fresh 10-byte blocks are 32 bytes apart, and the low bit of the second one's size word is 1 because the chunk before it, the first block, is in use.
+
+<Run title="2. Freed blocks are reused, last in first out">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+// Freed chunks go onto a free list for their size. The next request of the
+// same size takes the most recently freed one: last in, first out.
+int main(void) {
+    char *a = malloc(48), *b = malloc(48), *c = malloc(48);
+    printf("a, b, c are 64 bytes apart: %s\n", b - a == 64 && c - b == 64 ? "yes" : "no");
+
+    free(a);
+    free(b);                                  // the list for this size is now: b -> a
+    char *x = malloc(48);
+    char *y = malloc(48);
+    printf("first malloc(48) after free(a), free(b) got: %s\n", x == b ? "b" : x == a ? "a" : "new memory");
+    printf("second one got:                            %s\n", y == a ? "a" : y == b ? "b" : "new memory");
+
+    free(x);
+    char *big = malloc(200);                  // a different size class
+    printf("malloc(200) reused b's 64-byte chunk: %s\n", big == x ? "yes" : "no");
+    char *same = malloc(56);                  // 41 to 56 bytes all round up to a 64-byte chunk
+    printf("malloc(56) reused it instead: %s\n", same == x ? "yes" : "no");
+
+    free(same); free(big); free(y); free(c);
+    return 0;
+}
+```
+
+```text
+a, b, c are 64 bytes apart: yes
+first malloc(48) after free(a), free(b) got: b
+second one got:                            a
+malloc(200) reused b's 64-byte chunk: no
+malloc(56) reused it instead: yes
+```
+
+</Run>
+
+After `free(a)` and `free(b)`, both 64-byte chunks sit on the tcache list for that size, `b` at the front. The next two requests that round to 64 bytes get `b`, then `a`, with no searching. `malloc(200)` needs a 208-byte chunk and never looks at the 64-byte list, while `malloc(56)` rounds to the same 64 bytes and gets the freed chunk back. This last-in-first-out reuse is also why a use-after-free bug often reads data written by the next, unrelated allocation.
+
+<Run title="3. Small blocks from brk, big ones from mmap">
+
+```c
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// Small blocks come from the heap, which grows upward with brk. Big blocks
+// get their own mapping from mmap. Bit 1 (value 2) of the size word says which.
+static size_t size_word(void *p) {
+    __asm__("" : "+r"(p));
+    size_t s;
+    memcpy(&s, (char *)p - sizeof s, sizeof s);
+    return s;
+}
+
+static void show(const char *what, void *p, void *heap_lo) {
+    void *heap_hi = sbrk(0);
+    int in_heap = (char *)p >= (char *)heap_lo && (char *)p < (char *)heap_hi;
+    printf("%-22s %-10s mmapped bit = %zu\n", what,
+           in_heap ? "heap (brk)" : "own mmap", (size_word(p) >> 1) & 1);
+}
+
+int main(void) {
+    void *heap_lo = malloc(16);                 // the heap starts at or below this
+    void *small = malloc(1000);
+    void *mid = malloc(100 * 1024);
+    void *big = malloc(200 * 1024);
+    show("malloc(1000)", small, heap_lo);
+    show("malloc(100 KiB)", mid, heap_lo);
+    show("malloc(200 KiB)", big, heap_lo);
+
+    size_t chunk = size_word(big) & ~(size_t)7;
+    printf("\nthe 200 KiB block's mapping is %zu bytes, a whole number of 4 KiB pages: %s\n",
+           chunk, chunk % 4096 == 0 ? "yes" : "no");
+
+    // Freeing an mmapped block hands it straight back to the kernel, and glibc
+    // raises its threshold to that size, so the same request now uses the heap.
+    free(big);
+    void *again = malloc(200 * 1024);
+    show("malloc(200 KiB) again", again, heap_lo);
+
+    free(again); free(mid); free(small); free(heap_lo);
+    return 0;
+}
+```
+
+```text
+malloc(1000)           heap (brk) mmapped bit = 0
+malloc(100 KiB)        heap (brk) mmapped bit = 0
+malloc(200 KiB)        own mmap   mmapped bit = 1
+
+the 200 KiB block's mapping is 208896 bytes, a whole number of 4 KiB pages: yes
+malloc(200 KiB) again  heap (brk) mmapped bit = 0
+```
+
+</Run>
+
+Blocks of 1000 bytes and 100 KiB come from the heap that `sbrk(0)` marks the end of. The 200 KiB block is over the 128 KiB threshold, so it gets its own mapping, its M bit is set, and its chunk is rounded up to 51 whole pages. Freeing it unmaps it and raises the threshold, so asking for 200 KiB again is served from the heap.
+
+<Run title="4. Fragmentation: free but unusable">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// Free every other block and the heap is full of holes. Lots of memory is
+// free, but no single hole is big enough for a larger request.
+enum { N = 100, SIZE = 1000 };
+
+int main(void) {
+    char *blocks[N];
+    for (int i = 0; i < N; i++) blocks[i] = malloc(SIZE);
+    for (int i = 0; i < N; i += 2) free(blocks[i]);      // 50 holes, each between two blocks in use
+
+    long free_bytes = (N / 2) * (long)(blocks[1] - blocks[0]);
+    printf("blocks freed: %d, free bytes in the holes: about %ld\n", N / 2, free_bytes);
+
+    char *lo = blocks[0], *hi = blocks[N - 1];
+    char *fits = malloc(SIZE);            // the same size fits straight into a hole
+    char *wide = malloc(2 * SIZE);        // twice the size fits in none of them
+    printf("malloc(%d) landed inside the old blocks: %s\n", SIZE, fits >= lo && fits <= hi ? "yes" : "no");
+    printf("malloc(%d) landed inside the old blocks: %s\n", 2 * SIZE, wide >= lo && wide <= hi ? "yes" : "no");
+    printf("it went past the last block instead: %s\n", wide > hi ? "yes" : "no");
+
+    // Free a hole's neighbour and the free chunks merge into one bigger hole.
+    // (fits goes back first: it refills the small per-thread cache, which
+    // never merges, so block 51 goes to the main free lists, which do.)
+    free(fits);
+    free(blocks[51]);                          // 50, 51 and 52 are now one free run
+    char *merged = malloc(2 * SIZE);
+    printf("\nafter freeing block 51 between holes 50 and 52, malloc(%d) went into that run: %s\n",
+           2 * SIZE, merged == blocks[50] ? "yes" : "no");
+
+    free(merged); free(wide);
+    for (int i = 1; i < N; i += 2) if (i != 51) free(blocks[i]);
+    return 0;
+}
+```
+
+```text
+blocks freed: 50, free bytes in the holes: about 50400
+malloc(1000) landed inside the old blocks: yes
+malloc(2000) landed inside the old blocks: no
+it went past the last block instead: yes
+
+after freeing block 51 between holes 50 and 52, malloc(2000) went into that run: yes
+```
+
+</Run>
+
+Freeing every other block leaves 50 holes holding about 50 KB in total, each between two blocks still in use. A 1000-byte request drops straight into one. A 2000-byte request fits none of them, so `malloc` cuts it from the top chunk, past all the old blocks, and the heap grows even though 50 KB is free. Freeing block 51 lets `free` merge it with holes 50 and 52 into one 3 KB run, and the next 2000-byte request lands there. The first seven freed blocks went to the tcache, which never merges, so the program frees one more block first to keep block 51 out of it.
+
+<Run title="5. The heap grows with brk and shrinks back">
+
+```c
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+// The heap grows with brk as blocks are needed. When enough free space
+// gathers at the top, free() shrinks it again and returns memory to the kernel.
+enum { N = 2000, SIZE = 1000 };
+
+static long kib_since(char *start) { return ((char *)sbrk(0) - start) / 1024; }
+
+int main(void) {
+    puts("heap size measured with sbrk(0)\n");  // printing first puts stdout's buffer
+                                              // at the bottom of the heap, not the top
+    char *start = sbrk(0);
+    static char *blocks[N];
+
+    for (int i = 0; i < N; i++) blocks[i] = malloc(SIZE);
+    long grown = kib_since(start);
+    printf("after %d x malloc(%d), about %ld KiB in all,\n", N, SIZE, (long)N * SIZE / 1024);
+    printf("the heap grew by more than 1500 KiB: %s\n", grown > 1500 ? "yes" : "no");
+
+    for (int i = 0; i < N / 2; i++) free(blocks[i]);           // free the bottom half
+    printf("\nfreed the bottom half: the heap is still %s\n",
+           kib_since(start) == grown ? "the same size (the top is still in use)" : "a different size");
+
+    for (int i = N / 2; i < N; i++) free(blocks[i]);           // now the top too
+    long left = kib_since(start);
+    printf("freed the top half too: the heap shrank back, now %s 132 KiB above where it started\n",
+           left <= 132 ? "within" : "more than");
+    printf("returned to the kernel: more than 1500 KiB: %s\n", grown - left > 1500 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+heap size measured with sbrk(0)
+
+after 2000 x malloc(1000), about 1953 KiB in all,
+the heap grew by more than 1500 KiB: yes
+
+freed the bottom half: the heap is still the same size (the top is still in use)
+freed the top half too: the heap shrank back, now within 132 KiB above where it started
+returned to the kernel: more than 1500 KiB: yes
+```
+
+</Run>
+
+Two thousand 1000-byte blocks push the end of the heap up by nearly 2 MB; it grows by a bit less than the total because the heap already had spare room at the start. Freeing the bottom half changes nothing, because the blocks above them pin the top. Freeing the top half lets the merged free space join the top chunk, which is then far over the 128 KiB trim threshold, so `free` calls `brk` to give it back. The program prints a line before it starts measuring because `printf` allocates its output buffer the first time it runs, and a buffer allocated in the middle of the test would sit at the top of the heap and stop the trim.
+
+<Run title="6. An arena: allocation by moving one pointer">
+
+```c
+#include <stdalign.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// An arena hands out memory by moving one pointer forward. There's no
+// per-block free: you throw the whole arena away at once.
+typedef struct {
+    unsigned char *base;
+    size_t size, used;
+} Arena;
+
+static void *arena_alloc(Arena *a, size_t n) {
+    size_t align = alignof(max_align_t);                 // 16 on x86-64
+    size_t start = (a->used + align - 1) & ~(align - 1); // round up to the alignment
+    if (start + n > a->size) return NULL;                // out of room
+    a->used = start + n;
+    return a->base + start;
+}
+
+static void arena_reset(Arena *a) { a->used = 0; }
+
+typedef struct Node { int value; struct Node *next; } Node;
+
+int main(void) {
+    static alignas(max_align_t) unsigned char buffer[64 * 1024];
+    Arena a = { buffer, sizeof buffer, 0 };
+
+    // Build a linked list of 1000 nodes: 1000 allocations, no bookkeeping.
+    Node *head = NULL;
+    for (int i = 1; i <= 1000; i++) {
+        Node *n = arena_alloc(&a, sizeof *n);
+        n->value = i;
+        n->next = head;
+        head = n;
+    }
+    long sum = 0;
+    for (Node *n = head; n; n = n->next) sum += n->value;
+    printf("sum of the list: %ld\n", sum);
+    printf("arena used: %zu of %zu bytes (16 per node: no headers, no gaps)\n", a.used, a.size);
+
+    char *s = arena_alloc(&a, 6);
+    double *d = arena_alloc(&a, sizeof *d);
+    memcpy(s, "hello", 6);
+    *d = 2.5;
+    printf("a 6-byte string, then a double: the double starts %td bytes later, aligned: %s\n",
+           (char *)d - s, (uintptr_t)d % 16 == 0 ? "yes" : "no");
+
+    printf("asking for 100 KiB more: %s\n", arena_alloc(&a, 100 * 1024) ? "got it" : "NULL, the arena is full");
+
+    arena_reset(&a);                                     // frees everything in one step
+    printf("after reset, used = %zu\n", a.used);
+    printf("the next block starts at the beginning of the buffer: %s\n",
+           arena_alloc(&a, 1) == (void *)buffer ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+sum of the list: 500500
+arena used: 16000 of 65536 bytes (16 per node: no headers, no gaps)
+a 6-byte string, then a double: the double starts 16 bytes later, aligned: yes
+asking for 100 KiB more: NULL, the arena is full
+after reset, used = 0
+the next block starts at the beginning of the buffer: yes
+```
+
+</Run>
+
+The arena keeps one offset. Allocating rounds it up to 16, checks the end and moves it forward, so 1000 nodes cost exactly 16000 bytes with no headers. A 6-byte string followed by a double shows the rounding: the double starts 16 bytes later. There's no way to free one node, and that is the point: `arena_reset` frees everything at once by setting the offset back to zero. Use an arena when a group of allocations all die together.
+
+<Run title="7. A pool: fixed-size slots with the free list inside them">
+
+```c
+#include <stddef.h>
+#include <stdio.h>
+
+// A pool of fixed-size slots. Each free slot stores a pointer to the next free
+// slot inside itself, so the free list costs no extra memory.
+typedef union Slot {
+    union Slot *next;            // used while the slot is free
+    char bytes[32];              // used while it holds an object
+} Slot;
+
+typedef struct {
+    Slot *free_list;
+    size_t in_use;
+} Pool;
+
+static void pool_init(Pool *p, Slot *slots, size_t n) {
+    p->free_list = NULL;
+    p->in_use = 0;
+    for (size_t i = n; i-- > 0; ) {       // push back to front so slot 0 comes out first
+        slots[i].next = p->free_list;
+        p->free_list = &slots[i];
+    }
+}
+
+static void *pool_alloc(Pool *p) {
+    Slot *s = p->free_list;
+    if (!s) return NULL;
+    p->free_list = s->next;               // pop: O(1), no searching
+    p->in_use++;
+    return s;
+}
+
+static void pool_free(Pool *p, void *ptr) {
+    Slot *s = ptr;
+    s->next = p->free_list;               // push: O(1)
+    p->free_list = s;
+    p->in_use--;
+}
+
+int main(void) {
+    static Slot slots[8];
+    Pool pool;
+    pool_init(&pool, slots, 8);
+
+    void *got[8];
+    for (int i = 0; i < 8; i++) got[i] = pool_alloc(&pool);
+    printf("8 allocations from 8 slots, in order: ");
+    for (int i = 0; i < 8; i++) printf(i ? " %td" : "%td", (Slot *)got[i] - slots);
+    printf("\na ninth allocation: %s\n", pool_alloc(&pool) ? "got one" : "NULL, the pool is empty");
+
+    pool_free(&pool, got[2]);
+    pool_free(&pool, got[5]);
+    printf("\nfreed slots 2 then 5; in use now: %zu\n", pool.in_use);
+    void *x = pool_alloc(&pool), *y = pool_alloc(&pool);
+    printf("next two allocations got slots %td and %td (last freed, first reused)\n",
+           (Slot *)x - slots, (Slot *)y - slots);
+    printf("each slot is %zu bytes, with no header in front of it\n", sizeof(Slot));
+    return 0;
+}
+```
+
+```text
+8 allocations from 8 slots, in order: 0 1 2 3 4 5 6 7
+a ninth allocation: NULL, the pool is empty
+
+freed slots 2 then 5; in use now: 6
+next two allocations got slots 5 and 2 (last freed, first reused)
+each slot is 32 bytes, with no header in front of it
+```
+
+</Run>
+
+Each slot is a union: while it holds an object it's 32 bytes of data, and while it's free it holds a pointer to the next free slot. So the free list costs no memory, and both `pool_alloc` and `pool_free` are a couple of pointer moves. The pool runs out after 8 allocations and says so with `NULL`. Freed slots come back in reverse order, the same last-in-first-out behaviour as glibc's tcache, which is the same idea applied to each size.
+
+## <span class="sec-tag">Build it</span>A first-fit malloc
+
+The project is a real allocator over a 1 KiB buffer: headers, first-fit search, splitting, and merging in both directions using a stored previous size. `dump` walks the heap by adding each block's size, which is how glibc's own consistency checks walk it.
+
+<Run title="8. Project: first-fit malloc with splitting and merging">
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// A small malloc over a fixed 1 KiB buffer. Each block has an 8-byte header
+// holding its size (a multiple of 16) with the low bit set when it's in use.
+// mymalloc takes the first free block that fits and splits off the rest;
+// myfree merges a block with free neighbours so holes don't pile up.
+enum { HEAP = 1024, HDR = 16, MIN = 32 };
+
+static _Alignas(16) unsigned char heap[HEAP];
+
+typedef struct { size_t size_used; size_t prev_size; } Header;   // 16 bytes
+
+static Header *at(size_t off) { return (Header *)(heap + off); }
+static size_t size_of(Header *h) { return h->size_used & ~(size_t)1; }
+static int used(Header *h) { return h->size_used & 1; }
+
+static void my_init(void) {
+    at(0)->size_used = HEAP;                 // one free block covering everything
+    at(0)->prev_size = 0;
+}
+
+static void *my_malloc(size_t n) {
+    size_t need = (n + HDR + 15) & ~(size_t)15;
+    if (need < MIN) need = MIN;
+    for (size_t off = 0; off < HEAP; off += size_of(at(off))) {     // first fit
+        Header *h = at(off);
+        if (used(h) || size_of(h) < need) continue;
+        size_t rest = size_of(h) - need;
+        if (rest >= MIN) {                                          // split
+            Header *tail = at(off + need);
+            tail->size_used = rest;
+            tail->prev_size = need;
+            if (off + size_of(h) < HEAP) at(off + size_of(h))->prev_size = rest;
+            h->size_used = need;
+        }
+        h->size_used |= 1;
+        return (unsigned char *)h + HDR;
+    }
+    return NULL;
+}
+
+static void my_free(void *p) {
+    if (!p) return;
+    size_t off = (size_t)((unsigned char *)p - heap) - HDR;
+    Header *h = at(off);
+    h->size_used &= ~(size_t)1;
+    size_t next = off + size_of(h);
+    if (next < HEAP && !used(at(next)))                             // merge forward
+        h->size_used += size_of(at(next));
+    if (off > 0 && !used(at(off - h->prev_size))) {                 // merge backward
+        size_t prev = off - h->prev_size;
+        at(prev)->size_used += size_of(h);
+        off = prev;
+        h = at(off);
+    }
+    next = off + size_of(h);
+    if (next < HEAP) at(next)->prev_size = size_of(h);
+}
+
+static void dump(const char *label) {
+    printf("%-26s", label);
+    for (size_t off = 0; off < HEAP; off += size_of(at(off)))
+        printf(" [%s %zu]", used(at(off)) ? "USED" : "free", size_of(at(off)));
+    putchar('\n');
+}
+
+int main(void) {
+    my_init();
+    dump("start");
+    char *a = my_malloc(100), *b = my_malloc(200), *c = my_malloc(50);
+    dump("a=100 b=200 c=50");
+    strcpy(a, "alpha"); strcpy(b, "beta"); strcpy(c, "gamma");
+
+    my_free(b);
+    dump("free b");
+    char *d = my_malloc(40);
+    dump("d=40 (first fit, split)");
+    printf("d went into b's old space: %s\n", d == b ? "yes" : "no");
+
+    my_free(a);
+    dump("free a");
+    my_free(d);
+    dump("free d (joins both sides)");
+    my_free(c);
+    dump("free c (merges with all)");
+
+    char *big = my_malloc(900);
+    printf("\nafter freeing everything, one 900-byte block fits again: %s\n", big ? "yes" : "no");
+    printf("too big for the 1 KiB heap: my_malloc(2000) returns %s\n", my_malloc(2000) ? "a block" : "NULL");
+    printf("every pointer is 16-byte aligned: %s\n",
+           ((uintptr_t)a | (uintptr_t)b | (uintptr_t)c | (uintptr_t)big) % 16 == 0 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+start                      [free 1024]
+a=100 b=200 c=50           [USED 128] [USED 224] [USED 80] [free 592]
+free b                     [USED 128] [free 224] [USED 80] [free 592]
+d=40 (first fit, split)    [USED 128] [USED 64] [free 160] [USED 80] [free 592]
+d went into b's old space: yes
+free a                     [free 128] [USED 64] [free 160] [USED 80] [free 592]
+free d (joins both sides)  [free 352] [USED 80] [free 592]
+free c (merges with all)   [free 1024]
+
+after freeing everything, one 900-byte block fits again: yes
+too big for the 1 KiB heap: my_malloc(2000) returns NULL
+every pointer is 16-byte aligned: yes
+```
+
+</Run>
+
+Things to notice:
+
+- Each header is 16 bytes, holding the size with an in-use bit and the previous block's size. A request for 100 bytes takes a 128-byte block: 100 plus the header, rounded up to 16.
+- `d = my_malloc(40)` takes the first free block that fits, which is `b`'s old 224 bytes, and **splits** it into 64 for `d` and a 160-byte free remainder.
+- Freeing `d` with free blocks on both sides **merges** all three into one 352-byte block. Forward merging reads the next header; backward merging needs the stored previous size, the same job as glibc's boundary tag.
+- After the last free, the heap is one 1024-byte block again, so a 900-byte request fits. Without merging it would be five small free blocks and the request would fail.
+- First fit is simple but slow on a big heap, because every request walks from the start. Real allocators keep free blocks in size-sorted bins so that search is quick.
+
+## Check yourself
+
+<Quiz q={[
+  {q:"On 64-bit glibc, which request gets a 48-byte chunk?", o:["malloc(16)","malloc(24)","malloc(32)","malloc(48)"], a:2, w:"A chunk of size S holds S minus 8 usable bytes. 32-byte chunks hold up to 24 bytes and 48-byte chunks up to 40, so 32 bytes needs a 48-byte chunk. malloc(48) needs 64."},
+  {q:"Why can free(p) work without being told the size?", o:["The compiler passes the size in a hidden argument","The size is stored in a header just before p","free looks p up in a global table of allocations","The kernel tracks the size of every allocation"], a:1, w:"glibc keeps the chunk size in the 8 bytes before the pointer, with flag bits in its low bits. That header is also why writing before or after a block damages the allocator."},
+  {q:"A program frees a block and then mallocs the same size. What usually happens?", o:["It gets fresh memory from the kernel","It gets the block it just freed","malloc fails until the heap is trimmed","It gets the oldest free block of that size"], a:1, w:"The freed chunk goes to the front of the tcache list for its size, and the next malloc of that size pops it straight back. That's also what makes many use-after-free bugs exploitable."},
+  {q:"Half of a heap is free, spread over many small holes, and a large malloc still grows the heap. What is this called?", o:["Internal fragmentation","A memory leak","External fragmentation","Heap exhaustion"], a:2, w:"External fragmentation is free memory in pieces too small to use. Internal fragmentation is space wasted inside blocks by headers and rounding."},
+  {q:"When is an arena allocator a better choice than malloc?", o:["When objects are freed in random order over a long time","When all the objects in a group die at the same moment","When every object has a different size and lifetime","When the program is multi-threaded"], a:1, w:"An arena can only free everything at once. When a group of allocations share one lifetime, such as one request or one frame, that's exactly what you want, and allocation becomes a single add."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Alignment for cache lines and pages
+
+Extend the arena so the caller can ask for any power-of-two alignment, such as 64 for a cache line or 4096 for a page. Reject alignments that aren't powers of two, and make the end-of-buffer check safe from overflow.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Aligned arena allocation">
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+// Arena allocation with any power-of-two alignment, for cache lines (64)
+// or pages (4096). Align the address, not the offset: the buffer itself
+// may not start on a 4096-byte boundary.
+typedef struct { unsigned char *base; size_t size, used; } Arena;
+
+static void *arena_alloc_aligned(Arena *a, size_t n, size_t align) {
+    if (align == 0 || (align & (align - 1))) return NULL;          // must be a power of two
+    uintptr_t cur = (uintptr_t)a->base + a->used;
+    uintptr_t start = (cur + align - 1) & ~(uintptr_t)(align - 1);
+    size_t off = start - (uintptr_t)a->base;
+    if (off > a->size || n > a->size - off) return NULL;           // no overflow in the check
+    a->used = off + n;
+    return (void *)start;
+}
+
+int main(void) {
+    static _Alignas(4096) unsigned char buf[3 * 4096];   // page-aligned, so the offsets below are the same everywhere
+    Arena a = { buf + 1, sizeof buf - 1, 0 };     // deliberately start one byte off
+
+    size_t aligns[] = { 1, 8, 64, 4096, 16 };
+    for (int i = 0; i < 5; i++) {
+        void *p = arena_alloc_aligned(&a, 10, aligns[i]);
+        printf("align %4zu: address %% align = %zu, offset in the arena %5zu\n", aligns[i],
+               (size_t)((uintptr_t)p % aligns[i]), (size_t)((unsigned char *)p - a.base));
+    }
+    printf("align 48 (not a power of two): %s\n", arena_alloc_aligned(&a, 10, 48) ? "allowed" : "refused");
+    printf("a 10000-byte block that would run past the end: %s\n",
+           arena_alloc_aligned(&a, 10000, 16) ? "allowed" : "refused");
+    return 0;
+}
+```
+
+```text
+align    1: address % align = 0, offset in the arena     0
+align    8: address % align = 0, offset in the arena    15
+align   64: address % align = 0, offset in the arena    63
+align 4096: address % align = 0, offset in the arena  4095
+align   16: address % align = 0, offset in the arena  4111
+align 48 (not a power of two): refused
+a 10000-byte block that would run past the end: refused
+```
+
+</Run>
+
+The key is to align the address, not the offset: the buffer starts one byte off a page boundary here, so rounding the offset would give wrong answers for 64 and 4096. `align & (align - 1)` is zero only for powers of two. The bounds check is written as `n > size - off` rather than `off + n > size`, because a huge `n` would make the sum wrap around and pass.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Catch a double free
+
+glibc aborts with "double free detected in tcache 2" when you free the same block twice. Give a fixed-size pool the same protection, and also reject pointers that don't come from the pool or don't point at the start of a slot.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A pool that refuses bad frees">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+// A pool that catches double frees and foreign pointers by keeping one bit
+// per slot. glibc does a cheaper version of this check on its own free lists.
+enum { SLOTS = 16, SLOT = 32 };
+
+static _Alignas(16) unsigned char store[SLOTS][SLOT];
+static uint32_t in_use;                         // bit i set = slot i is allocated
+
+static void *pool_alloc(void) {
+    for (int i = 0; i < SLOTS; i++)
+        if (!(in_use >> i & 1)) { in_use |= 1u << i; return store[i]; }
+    return NULL;
+}
+
+// Returns 0 on success, or a short reason the free was refused.
+static const char *pool_free(void *p) {
+    uintptr_t a = (uintptr_t)p, lo = (uintptr_t)store, hi = lo + sizeof store;
+    if (a < lo || a >= hi) return "not from this pool";
+    if ((a - lo) % SLOT) return "not the start of a slot";
+    int i = (int)((a - lo) / SLOT);
+    if (!(in_use >> i & 1)) return "double free";
+    in_use &= ~(1u << i);
+    return 0;
+}
+
+static void try(const char *what, void *p) {
+    const char *err = pool_free(p);
+    printf("%-26s %s\n", what, err ? err : "ok");
+}
+
+int main(void) {
+    char *a = pool_alloc(), *b = pool_alloc();
+    int local;
+    try("free(a)", a);
+    try("free(a) again", a);
+    try("free(b + 4)", b + 4);
+    try("free(&local)", &local);
+    try("free(b)", b);
+    printf("slots in use at the end: %d\n", __builtin_popcount(in_use));
+    return 0;
+}
+```
+
+```text
+free(a)                    ok
+free(a) again              double free
+free(b + 4)                not the start of a slot
+free(&local)               not from this pool
+free(b)                    ok
+slots in use at the end: 0
+```
+
+</Run>
+
+One bit per slot records whether it's allocated. A pointer must fall inside the pool's storage, sit at a multiple of the slot size from the start, and belong to a slot whose bit is set. glibc can't afford a bitmap for every chunk, so it uses cheaper checks: it marks tcache chunks with a key and refuses one that is already marked, and it checks that the chunk at the head of a fast bin isn't the one being freed.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A calloc that doesn't overflow
+
+`calloc(n, size)` must return `NULL` when `n * size` is too big for a `size_t`. Show what happens when a program writes `malloc(n * size)` instead, then write a `my_calloc` that gets it right.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Overflow-safe calloc">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// calloc(n, size) must fail if n * size doesn't fit in a size_t. A naive
+// malloc(n * size) wraps around and hands back a tiny block instead.
+static void *my_calloc(size_t n, size_t size) {
+    size_t total;
+    if (__builtin_mul_overflow(n, size, &total)) return NULL;
+    void *p = malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+int main(void) {
+    volatile size_t vn = (SIZE_MAX / 16) + 2;    // volatile: as if n came from input
+    size_t n = vn, size = 16;                     // the true product is just over SIZE_MAX
+    printf("n * size wraps around to %zu bytes\n", n * size);
+
+    void *naive = malloc(n * size);
+    printf("malloc(n * size) returned %s: a %zu-byte block for %zu elements\n",
+           naive ? "a block" : "NULL", n * size, n);
+    free(naive);
+
+    printf("calloc(n, size) returned %s\n", calloc(n, size) ? "a block" : "NULL");
+    printf("my_calloc(n, size) returned %s\n", my_calloc(n, size) ? "a block" : "NULL");
+
+    int *ok = my_calloc(5, sizeof *ok);
+    printf("\nmy_calloc(5, sizeof(int)): ");
+    for (int i = 0; i < 5; i++) printf(i ? ", %d" : "%d", ok[i]);
+    printf(" (all zero)\n");
+    free(ok);
+    return 0;
+}
+```
+
+```text
+n * size wraps around to 16 bytes
+malloc(n * size) returned a block: a 16-byte block for 1152921504606846977 elements
+calloc(n, size) returned NULL
+my_calloc(n, size) returned NULL
+
+my_calloc(5, sizeof(int)): 0, 0, 0, 0, 0 (all zero)
+```
+
+</Run>
+
+The true product is just over `SIZE_MAX`, so `n * size` wraps around to 16 and `malloc` happily returns a 16-byte block for over a quintillion elements. Any loop that fills those elements writes far past the block. Real `calloc` checks the multiplication and returns `NULL`. `__builtin_mul_overflow` (GCC and Clang; C23 adds `ckd_mul`) does the multiply and reports overflow in one step. This exact bug has caused real security holes, which is why OpenBSD added `reallocarray` and glibc 2.26 followed.
+
+</details>
+</div>

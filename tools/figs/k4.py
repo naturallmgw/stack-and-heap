@@ -45,7 +45,7 @@ f.text(X + 12, 426, 'its locals sit below rsp, where no signal', size=11, fill='
 f.text(X + 12, 442, 'handler or interrupt is allowed to write', size=11, fill='mute')
 
 # right: the rules
-RX = 520
+RX = 488
 f.text(RX, 70, 'Who goes where', size=13, weight=700, mono=False)
 table = [('', 'System V (Linux, macOS)', 'Windows x64'),
          ('int args', 'rdi rsi rdx rcx r8 r9', 'rcx rdx r8 r9'),
@@ -55,10 +55,10 @@ table = [('', 'System V (Linux, macOS)', 'Windows x64'),
          ('extra', '128-byte red zone', '32-byte shadow space')]
 for i, (a, b, c_) in enumerate(table):
     yy = 98 + i * 28
-    if i: f.line(RX, yy - 18, RX + 390, yy - 18)
+    if i: f.line(RX, yy - 18, RX + 420, yy - 18)
     f.text(RX, yy, a, size=11.5, fill='mute')
-    f.text(RX + 98, yy, b, size=11.5, weight=700 if i == 0 else 400)
-    f.text(RX + 268, yy, c_, size=11.5, weight=700 if i == 0 else 400)
+    f.text(RX + 92, yy, b, size=11.5, weight=700 if i == 0 else 400)
+    f.text(RX + 262, yy, c_, size=11.5, weight=700 if i == 0 else 400)
 
 f.text(RX, 290, 'Every call', size=13, weight=700, mono=False)
 steps = [('call', 'push the return address, jump', 'f'),
@@ -67,5 +67,5 @@ steps = [('call', 'push the return address, jump', 'f'),
          ('leave; ret', 'unlink, pop the return address', 'p')]
 for i, (a, b, col) in enumerate(steps):
     yy = 304 + i * 56
-    f.box(RX, yy, 390, 46, a, col, size=12.5, sub=b)
+    f.box(RX, yy, 420, 46, a, col, size=12.5, sub=b)
 f.save('k4-stack')
