@@ -39,7 +39,7 @@ export const T=[
 ['p8','Errors and exceptions','a','throw and catch, stack unwinding, noexcept, exception-safety guarantees, std::optional, std::expected (C++23)','A config-file loader that reports errors three different ways','exceptions'],
 ['p9','Move semantics','a','Value categories, rvalue references, std::move, perfect forwarding with std::forward, copy elision and return value optimisation','Add move support to your own string class and measure the speed-up','move-semantics'],
 ['p10','Templates, part 2: generic code','a','Variadic templates, fold expressions, type traits, SFINAE, if constexpr, concepts and requires (C++20), CRTP','A type-safe formatting function','generic-programming'],
-['p11','Compile-time programming','a','constexpr, consteval, constinit, compile-time tables, template metaprogramming','A lookup table computed entirely at compile time'],
+['p11','Compile-time programming','a','constexpr, consteval, constinit, compile-time tables, template metaprogramming','A lookup table computed entirely at compile time','compile-time-programming'],
 ['p12','Modern C++: 17, 20 and 23','a','Structured bindings, string_view, span, variant, ranges and views, coroutines, modules, std::format and std::print, deducing this','Rebuild the word-frequency report with ranges and std::print'],
 ['p13','Concurrency in C++','a','std::thread and jthread, mutexes and scoped_lock, condition variables, atomics and memory order, futures, parallel algorithms','A concurrent job queue with clean shutdown'],
 ['p14','Design, testing and tooling','a','Value semantics, pimpl, type erasure, common patterns, API and ABI stability, GoogleTest or Catch2, CMake, vcpkg and Conan','Package your library with tests and continuous integration'],

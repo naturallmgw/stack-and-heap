@@ -1,0 +1,745 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Compile-time programming"
+track: p
+num: 11
+module: p11
+meta: C++ · Advanced · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Some answers never change between runs: the CRC table every zip tool uses, the primes below 1000, the hash of a fixed command name. C programs usually compute them at start-up or paste them in as long lists of magic numbers. C++ can run ordinary-looking code inside the compiler and write the answers straight into the executable, checked before the program exists. This lesson covers constexpr, consteval and constinit, compile-time tables and checks, and classic template metaprogramming, and ends with a CRC-32 lookup table computed entirely at compile time."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Answers baked into the program
+
+<Fig name="p11-compile-time" wide caption="A constexpr function that builds the CRC-32 table runs inside the compiler. The 256 results are written into the executable's read-only data section as plain constants, and a static_assert checks a known answer while compiling, so a wrong table stops the build. At run time the program just reads the table." />
+
+Three ideas carry this lesson:
+
+1. **The compiler can run your code.** A `constexpr` function is ordinary C++ (loops, ifs, arrays, even `std::vector` and `std::string` inside it) that the compiler is allowed to evaluate while compiling. If the arguments are constants and the result is needed as a constant, it must.
+2. **Compile-time results cost nothing at run time.** A table built at compile time is just data in the executable. There's no start-up code, no chance of using it before it's ready, and nothing to get wrong at run time, because the compiler already checked it.
+3. **Compile time is also when you check.** `static_assert` turns a fact about your code into a build failure if it's ever false, and `consteval` functions can reject bad constants, such as a malformed colour code, before the program runs at all. Undefined behaviour isn't allowed during constant evaluation, so the compiler catches overflow and out-of-bounds reads there too.
+
+## <span class="sec-tag">The theory</span>constexpr, consteval, constinit
+
+### constexpr variables
+
+`constexpr int n = 64;` must be initialised with a constant expression and is usable anywhere a compile-time constant is needed: array sizes, template arguments, `case` labels, `static_assert`. `const` alone only means "won't change"; a `const` variable may be initialised at run time.
+
+### constexpr functions
+
+```cpp
+constexpr long factorial(int n) {
+    long r = 1;
+    for (int i = 2; i <= n; ++i) r *= i;
+    return r;
+}
+std::array<int, factorial(4)> a;       // evaluated by the compiler: 24
+long x = factorial(user_input);         // evaluated at run time, like any function
+```
+
+A `constexpr` function *may* be evaluated at compile time; it's evaluated there when its result is required as a constant. Since C++20 almost anything goes inside: loops, local variables, `try` blocks, virtual calls, and `new` and `delete`, as long as everything allocated is freed before the evaluation ends. That's why `std::vector` and `std::string` work inside a `constexpr` function but can't be the result stored in a `constexpr` variable. What's not allowed is anything with undefined behaviour, I/O, or a call to a non-`constexpr` function.
+
+`if consteval { … } else { … }` (C++23) lets a function behave differently at compile time, for example using a slow portable algorithm there and a fast CPU instruction at run time.
+
+### consteval
+
+A `consteval` function is an *immediate function*: every call must produce a constant at compile time. Use it when running at run time would be a mistake, such as checking a format string or a literal. If its input is invalid, make it reach something that isn't allowed in a constant expression, such as a `throw` or a call to a non-`constexpr` function, and the build fails at that call.
+
+### constinit
+
+`constinit` on a global or `static` variable requires it to be initialised at compile time, but doesn't make it `const`. That prevents the *static initialisation order fiasco*: globals in different `.cpp` files that are initialised at run time are set up in an order the language doesn't specify, so one global's constructor can read another before it's ready. A `constinit` variable is ready before any code runs.
+
+### Template metaprogramming
+
+Before `constexpr` was powerful, compile-time computation was done with templates: recursive class templates whose `static` members hold results, specialised to stop the recursion. `Factorial<5>::value` instantiates `Factorial<4>`, and so on down to a specialisation `Factorial<0>`. It still matters for computing with *types*, such as type lists, which `constexpr` functions can't return; for values, write a `constexpr` function instead.
+
+<Callout kind="core">
+A <code>constexpr</code> table ends up in the <code>.rodata</code> section, mapped read-only by the operating system, exactly like a string literal: <code>objdump -s -j .rodata</code> shows the bytes. Reading it is a single load. Compilers evaluate constant expressions with an interpreter built into the front end, which is far slower than compiled code, so they cap the work: GCC stops after 33 million operations (<code>-fconstexpr-ops-limit</code>) and 512 levels of recursion (<code>-fconstexpr-depth</code>). The same interpreter checks every operation, which is why signed overflow or reading past an array's end is a compile error in a constant expression but silent undefined behaviour at run time. Note that <code>constexpr</code> is a permission, not an order: in <code>int y = f(5);</code> with <code>f</code> constexpr, the compiler may evaluate at compile time or run time; only a context that needs a constant forces it. Core 12 shows the optimiser doing similar folding on code that isn't marked at all.
+</Callout>
+
+## <span class="sec-tag">The code</span>Running code in the compiler
+
+<Run title="1. constexpr functions: compile time or run time" lang="cpp" stdin="10">
+
+```cpp
+#include <array>
+#include <iostream>
+
+constexpr long factorial(int n) {
+    long r = 1;
+    for (int i = 2; i <= n; ++i) r *= i;
+    return r;
+}
+
+constexpr int digits(long n) {
+    int d = 1;
+    while (n >= 10) { n /= 10; ++d; }
+    return d;
+}
+
+constexpr const char *where() {
+    if consteval { return "compile time"; }        // C++23
+    else { return "run time"; }
+}
+
+int main() {
+    constexpr long f5 = factorial(5);             // must be computed by the compiler
+    static_assert(f5 == 120);
+    static_assert(digits(factorial(20)) == 19);
+
+    std::array<int, factorial(4)> slots{};        // array size needs a constant
+    std::cout << "slots: " << slots.size() << '\n';
+
+    int n;
+    std::cin >> n;                                // only known at run time
+    std::cout << n << "! = " << factorial(n) << " (" << digits(factorial(n)) << " digits)\n";
+
+    constexpr const char *a = where();
+    const char *b = where();
+    std::cout << "a was computed at " << a << ", b at " << b << '\n';
+}
+```
+
+```text
+slots: 24
+10! = 3628800 (7 digits)
+a was computed at compile time, b at run time
+```
+
+</Run>
+
+The same `factorial` served three times: twice for the compiler (the `static_assert` and the array size) and once at run time with a number typed in. `where()` shows the difference with `if consteval`: assigned to a `constexpr` variable it must run in the compiler; assigned to an ordinary variable, GCC runs it at run time. That second answer isn't guaranteed, since the optimiser could fold it, but the `if consteval` branch it takes is decided by where the evaluation really happens.
+
+<Run title="2. What can run in the compiler: loops, classes, even vectors" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct Vec2 {
+    double x, y;
+    constexpr Vec2 operator+(Vec2 o) const { return {x + o.x, y + o.y}; }
+    constexpr Vec2 operator*(double k) const { return {x * k, y * k}; }
+    constexpr double dot(Vec2 o) const { return x * o.x + y * o.y; }
+};
+
+constexpr int count_vowels(std::string_view s) {
+    std::string lower(s);                                 // heap allocation inside constexpr (C++20)
+    for (char &c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return static_cast<int>(std::count_if(lower.begin(), lower.end(), [](char c) {
+        return std::string_view("aeiou").find(c) != std::string_view::npos;
+    }));
+}
+
+constexpr int median_of(std::initializer_list<int> xs) {
+    std::vector<int> v(xs);                               // allocated and freed during evaluation
+    std::sort(v.begin(), v.end());                        // std::sort is constexpr since C++20
+    return v[v.size() / 2];
+}
+
+int main() {
+    constexpr Vec2 a{1, 2}, b{3, -1};
+    constexpr Vec2 c = a + b * 2;
+    static_assert(c.x == 7 && c.y == 0);
+    static_assert(a.dot(b) == 1);
+
+    constexpr int v = count_vowels("Bangladesh University of Engineering");
+    constexpr int m = median_of({9, 2, 7, 4, 5});
+    std::cout << "vowels: " << v << ", median: " << m << ", c = (" << c.x << ", " << c.y << ")\n";
+    // constexpr std::vector<int> keep{1, 2};   // error: memory allocated at compile time must be freed there
+}
+```
+
+```text
+vowels: 13, median: 5, c = (7, 0)
+```
+
+</Run>
+
+Every number printed here was worked out by the compiler; `main` only prints constants. A `std::string` and a `std::vector` were created, sorted and destroyed inside constant evaluation, which became legal in C++20. The commented line fails because the vector's memory would have to survive into the running program, and compile-time memory can't.
+
+<Run title="3. consteval: checked literals" lang="cpp">
+
+```cpp
+#include <cstdint>
+#include <iostream>
+
+struct Colour { std::uint8_t r, g, b; };
+
+constexpr int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    throw "not a hex digit";                 // reaching a throw at compile time is a compile error
+}
+
+consteval Colour operator""_rgb(const char *s, std::size_t n) {
+    if (n != 7 || s[0] != '#') throw "colour must look like #rrggbb";
+    auto byte = [&](int i) { return static_cast<std::uint8_t>(hex_digit(s[i]) * 16 + hex_digit(s[i + 1])); };
+    return {byte(1), byte(3), byte(5)};
+}
+
+consteval unsigned bits_needed(unsigned long long max) {
+    unsigned b = 0;
+    while (max) { max >>= 1; ++b; }
+    return b;
+}
+
+void print(const char *name, Colour c) {
+    std::cout << name << ": " << int(c.r) << ' ' << int(c.g) << ' ' << int(c.b) << '\n';
+}
+
+int main() {
+    constexpr Colour bottle_green = "#006A4E"_rgb;
+    constexpr Colour flag_red = "#F42A41"_rgb;
+    print("green", bottle_green);
+    print("red", flag_red);
+    std::cout << "a value up to 1000 needs " << bits_needed(1000) << " bits\n";
+    // auto bad = "#00GG00"_rgb;            // compile error: not a hex digit
+    // auto short_one = "#fff"_rgb;         // compile error: colour must look like #rrggbb
+    // unsigned x = 5; bits_needed(x);      // compile error: x isn't a constant
+}
+```
+
+```text
+green: 0 106 78
+red: 244 42 65
+a value up to 1000 needs 10 bits
+```
+
+</Run>
+
+`"#006A4E"_rgb` is a *user-defined literal*: the suffix calls `operator""_rgb` with the characters. Because it's `consteval`, it always runs in the compiler, so a typo in a colour code is a build error pointing at the bad literal, not a wrong colour on screen. The `throw` never happens at run time; at compile time, reaching it simply means "this isn't a constant expression", and the error message includes the text.
+
+<Run title="4. constinit and the order globals are set up" lang="cpp">
+
+```cpp
+#include <array>
+#include <iostream>
+
+constexpr std::array<int, 5> make_limits() { return {10, 20, 50, 100, 500}; }
+
+constinit int request_count = 0;                     // set before any code runs, but can change
+constinit std::array<int, 5> limits = make_limits(); // computed by the compiler
+constexpr int max_users = 250;                       // constant and fixed
+const int start_time = static_cast<int>(sizeof(long)) * 1000;   // const, but could be run-time
+
+int handle(int load) {
+    ++request_count;                                 // constinit variables are not const
+    for (int L : limits) if (load <= L) return L;
+    return -1;
+}
+
+int main() {
+    for (int load : {7, 42, 260, 999}) {
+        int tier = handle(load);
+        std::cout << "load " << load << " -> ";
+        if (tier < 0) std::cout << "rejected\n";
+        else std::cout << "tier " << tier << '\n';
+    }
+    limits[4] = 1000;                                // allowed: constinit isn't const
+    std::cout << handle(999) << ", " << request_count << " requests, max users " << max_users
+              << ", start " << start_time << '\n';
+}
+```
+
+```text
+load 7 -> tier 10
+load 42 -> tier 50
+load 260 -> tier 500
+load 999 -> rejected
+1000, 5 requests, max users 250, start 8000
+```
+
+</Run>
+
+`constinit` guarantees the variable's first value comes from the compiler, so another global's constructor in another file can safely read `limits` during start-up; without it, whether `limits` is ready yet would depend on the order the linker happened to place the files. It's not `const`: `request_count` counts and `limits[4]` changes. If `make_limits()` couldn't be evaluated at compile time, `constinit` would turn that into a build error rather than a silent run-time initialisation.
+
+<Run title="5. Compile-time tables" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <iostream>
+
+template <std::size_t N>
+constexpr std::array<bool, N> sieve() {
+    std::array<bool, N> prime{};
+    for (std::size_t i = 2; i < N; ++i) prime[i] = true;
+    for (std::size_t i = 2; i * i < N; ++i)
+        if (prime[i])
+            for (std::size_t j = i * i; j < N; j += i) prime[j] = false;
+    return prime;
+}
+
+constexpr auto is_prime = sieve<10'000>();           // 10,000 booleans worked out by the compiler
+
+constexpr std::size_t count_primes() {
+    std::size_t n = 0;
+    for (bool p : is_prime) n += p;
+    return n;
+}
+
+constexpr auto first_primes = [] {                    // a lambda called at once, at compile time
+    std::array<int, 15> out{};
+    std::size_t k = 0;
+    for (std::size_t i = 0; k < out.size(); ++i)
+        if (is_prime[i]) out[k++] = static_cast<int>(i);
+    return out;
+}();
+
+static_assert(count_primes() == 1229);                // known value: checked during the build
+static_assert(is_prime[7919] && !is_prime[7917]);
+
+int main() {
+    std::cout << count_primes() << " primes below 10000\nfirst 15:";
+    for (int p : first_primes) std::cout << ' ' << p;
+    std::cout << '\n';
+    for (int n : {97, 1001, 9973}) std::cout << n << (is_prime[static_cast<std::size_t>(n)] ? " is" : " is not") << " prime\n";
+}
+```
+
+```text
+1229 primes below 10000
+first 15: 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47
+97 is prime
+1001 is not prime
+9973 is prime
+```
+
+</Run>
+
+The sieve runs about 25,000 loop steps inside the compiler, and the program contains only the finished table. The `static_assert`s check it against values everyone agrees on, so if someone breaks the sieve later, the program stops compiling instead of quietly giving wrong answers. `[] { … }()` is a lambda defined and called on the spot, a common way to build a complicated constant in one expression.
+
+<Run title="6. Template metaprogramming, old and new" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <type_traits>
+
+// The classic way: recursion through template instantiation
+template <unsigned N> struct Factorial { static constexpr unsigned long value = N * Factorial<N - 1>::value; };
+template <> struct Factorial<0> { static constexpr unsigned long value = 1; };
+
+template <unsigned N> struct Fib { static constexpr unsigned long value = Fib<N - 1>::value + Fib<N - 2>::value; };
+template <> struct Fib<0> { static constexpr unsigned long value = 0; };
+template <> struct Fib<1> { static constexpr unsigned long value = 1; };
+
+// The modern way for values: just a function
+constexpr unsigned long fib(unsigned n) {
+    unsigned long a = 0, b = 1;
+    for (unsigned i = 0; i < n; ++i) { unsigned long t = a + b; a = b; b = t; }
+    return a;
+}
+
+// Templates still win for computing with types: a type list
+template <typename... Ts> struct TypeList {};
+
+template <typename List> struct Size;
+template <typename... Ts> struct Size<TypeList<Ts...>> { static constexpr std::size_t value = sizeof...(Ts); };
+
+template <typename T, typename List> struct Contains;
+template <typename T, typename... Ts> struct Contains<T, TypeList<Ts...>>
+    : std::bool_constant<(std::is_same_v<T, Ts> || ...)> {};
+
+template <typename List> struct Largest;
+template <typename T> struct Largest<TypeList<T>> { using type = T; };
+template <typename T, typename... Ts> struct Largest<TypeList<T, Ts...>> {
+    using rest = typename Largest<TypeList<Ts...>>::type;
+    using type = std::conditional_t<(sizeof(T) >= sizeof(rest)), T, rest>;
+};
+
+using Numbers = TypeList<char, short, int, long long, float>;
+
+int main() {
+    std::cout << Factorial<10>::value << ' ' << Fib<40>::value << ' ' << fib(40) << '\n';
+    static_assert(Fib<50>::value == fib(50));
+    std::cout << Size<Numbers>::value << " types, has int: " << Contains<int, Numbers>::value
+              << ", has std::string: " << Contains<std::string, Numbers>::value << '\n';
+    std::cout << "largest is " << sizeof(Largest<Numbers>::type) << " bytes, and it's long long: "
+              << std::is_same_v<Largest<Numbers>::type, long long> << '\n';
+}
+```
+
+```text
+3628800 102334155 102334155
+5 types, has int: 1, has std::string: 0
+largest is 8 bytes, and it's long long: 1
+```
+
+</Run>
+
+`Fib<40>` would take hours if it were a naive recursive function at run time, but each `Fib<N>` is instantiated once and remembered, so the compiler effectively memoises it. Still, the `constexpr` loop `fib` is easier to read and faster to compile, and that's the right tool for numbers. The type list shows what only templates can do: `Largest` returns a *type*, picked by recursion over the list, which no function can return.
+
+<Run title="7. Switching on strings with a compile-time hash" lang="cpp" stdin="start
+status
+volume 7
+shutdown
+dance">
+
+```cpp
+#include <cstdint>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+constexpr std::uint32_t fnv1a(std::string_view s) {
+    std::uint32_t h = 2166136261u;
+    for (char c : s) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+constexpr std::uint32_t operator""_h(const char *s, std::size_t n) { return fnv1a({s, n}); }
+
+static_assert("start"_h != "status"_h && "start"_h != "shutdown"_h);   // no collisions among our commands
+
+int main() {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream in(line);
+        std::string cmd;
+        in >> cmd;
+        switch (fnv1a(cmd)) {                 // run-time hash of the input
+        case "start"_h: std::cout << "starting\n"; break;      // compile-time hashes as labels
+        case "status"_h: std::cout << "all systems normal\n"; break;
+        case "volume"_h: {
+            int v = 0;
+            in >> v;
+            std::cout << "volume set to " << v << '\n';
+            break;
+        }
+        case "shutdown"_h: std::cout << "shutting down\n"; break;
+        default: std::cout << "unknown command: " << cmd << '\n';
+        }
+    }
+}
+```
+
+```text
+starting
+all systems normal
+volume set to 7
+shutting down
+unknown command: dance
+```
+
+</Run>
+
+A `switch` needs constant `case` labels, so it can't take strings directly. Hashing fixes that: the labels are hashes computed by the compiler, and each input is hashed once at run time and compared as an integer. The `static_assert` guards the one weakness, two commands hashing to the same value, and it would also stop the build if two labels collided, since duplicate `case` values are an error. A real program would also compare the string itself, because an unknown command could share a hash with a known one.
+
+## <span class="sec-tag">Build it</span>A CRC-32 table built by the compiler
+
+CRC-32 is the checksum used by zip files, PNG images and Ethernet frames to detect corrupted data. The fast way to compute it uses a table of 256 32-bit values, one for each possible byte. Programs traditionally either fill the table at start-up or paste in 256 hex numbers copied from somewhere. Here the compiler builds it from its definition, checks it against the official test value, and the program uses it to checksum text and detect a changed byte.
+
+<Run title="8. Project: CRC-32 with a compile-time table" lang="cpp" stdin="The quick brown fox jumps over the lazy dog
+The quick brown fox jumps over the lazy dog
+The quick brown fox jumps over the lazy cog
+123456789">
+
+```cpp
+#include <array>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+constexpr std::uint32_t POLY = 0xEDB88320u;     // the CRC-32 polynomial, bit-reversed
+
+constexpr std::array<std::uint32_t, 256> make_crc_table() {
+    std::array<std::uint32_t, 256> t{};
+    for (std::uint32_t n = 0; n < 256; ++n) {
+        std::uint32_t c = n;
+        for (int k = 0; k < 8; ++k) c = (c & 1) ? POLY ^ (c >> 1) : c >> 1;
+        t[n] = c;
+    }
+    return t;
+}
+
+constexpr auto CRC_TABLE = make_crc_table();      // 1 KB of constants in .rodata
+
+constexpr std::uint32_t crc32(std::string_view data) {
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (char ch : data)
+        crc = CRC_TABLE[(crc ^ static_cast<unsigned char>(ch)) & 0xFFu] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+// The standard check value for CRC-32, and a few table entries: verified while compiling
+static_assert(crc32("123456789") == 0xCBF43926u);
+static_assert(CRC_TABLE[1] == 0x77073096u && CRC_TABLE[255] == 0x2D02EF8Du);
+static_assert(crc32("") == 0);
+
+// A file name checked against its expected checksum, computed at compile time too
+constexpr std::uint32_t EXPECTED_HEADER = crc32("STACKHEAP v1");
+
+int main() {
+    std::cout << std::hex << std::setfill('0');
+    std::cout << "table[0..3]: ";
+    for (int i = 0; i < 4; ++i) std::cout << std::setw(8) << CRC_TABLE[static_cast<std::size_t>(i)] << ' ';
+    std::cout << "\nheader checksum baked in: " << std::setw(8) << EXPECTED_HEADER << "\n\n";
+
+    std::string line;
+    std::uint32_t previous = 0;
+    int n = 0;
+    while (std::getline(std::cin, line)) {
+        std::uint32_t c = crc32(line);           // the same function, now at run time
+        std::cout << "line " << std::dec << ++n << std::hex << ": " << std::setw(8) << c;
+        if (n > 1) std::cout << (c == previous ? "  same as the line before" : "  differs from the line before");
+        std::cout << '\n';
+        previous = c;
+    }
+}
+```
+
+```text
+table[0..3]: 00000000 77073096 ee0e612c 990951ba 
+header checksum baked in: 8cde2be2
+
+line 1: 414fa339
+line 2: 414fa339  same as the line before
+line 3: 4400b5bc  differs from the line before
+line 4: cbf43926  differs from the line before
+```
+
+</Run>
+
+Things to notice:
+
+- **One function, both worlds.** `crc32` runs in the compiler for the `static_assert`s and `EXPECTED_HEADER`, and at run time for the input lines. There's no second implementation to keep in sync.
+- **The build checks the maths.** `0xCBF43926` is the published check value for CRC-32 of `"123456789"`, and the last input line reproduces it at run time. Change one bit of `POLY` and the program stops compiling.
+- **A single changed letter**, `dog` to `cog`, gives a completely different checksum, which is what makes CRCs good at spotting corruption. (They're not cryptographic: deliberately forging a matching CRC is easy.)
+- There's no start-up cost and no global constructor: `CRC_TABLE` is part of the executable's image, already filled in when the program is loaded.
+
+## Check yourself
+
+<Quiz q={[
+{q:"A constexpr function is called as long x = factorial(n); where n was read from input. What happens?", o:["It doesn't compile","It runs at run time like an ordinary function","The compiler guesses n","It runs at compile time with n = 0"], a:1, w:"constexpr allows compile-time evaluation; it doesn't require it unless the result is needed as a constant."},
+{q:"What's the difference between constexpr and consteval functions?", o:["None","consteval functions must be evaluated at compile time on every call; constexpr ones may run at either time","consteval functions run only at run time","constexpr is for variables only"], a:1, w:"Use consteval when running at run time would be a mistake, such as checking a literal."},
+{q:"Why can a constexpr function use std::vector internally but not return a constexpr std::vector to store?", o:["vectors are never constexpr","Memory allocated during constant evaluation must be freed before the evaluation ends","std::vector has no constexpr constructor","Only arrays of int are allowed"], a:1, w:"Compile-time allocations can't survive into the running program. Return a std::array instead."},
+{q:"What problem does constinit solve?", o:["It makes a global variable read-only","It guarantees a global is initialised at compile time, so other globals' constructors can't read it before it's set up","It speeds up loops","It prevents data races"], a:1, w:"constinit variables can still change later; they just start out ready."},
+{q:"Signed integer overflow inside a function evaluated for a static_assert leads to:", o:["Undefined behaviour at run time","A wrapped-around result","A compile error, because undefined behaviour isn't allowed in constant evaluation","A warning only"], a:2, w:"The compiler's constant evaluator checks every operation, which makes it a free undefined-behaviour detector."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Roman numerals, checked by the compiler
+
+Write `constexpr std::string to_roman(int n)` for 1 to 3999 and `constexpr int from_roman(std::string_view)`. Use `static_assert` to check a handful of values, including that `from_roman(to_roman(n)) == n` for every `n` from 1 to 3999, all at compile time. Then convert some years typed in at run time.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Roman numerals at compile time and run time" lang="cpp" stdin="1971 2026 3999 444">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <string_view>
+
+constexpr int VALUES[] = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
+constexpr std::string_view SYMBOLS[] = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+
+constexpr std::string to_roman(int n) {
+    std::string out;
+    for (int i = 0; i < 13; ++i)
+        while (n >= VALUES[i]) { out += SYMBOLS[i]; n -= VALUES[i]; }
+    return out;
+}
+
+constexpr int value_of(char c) {
+    switch (c) {
+    case 'I': return 1; case 'V': return 5; case 'X': return 10; case 'L': return 50;
+    case 'C': return 100; case 'D': return 500; case 'M': return 1000;
+    }
+    return 0;
+}
+
+constexpr int from_roman(std::string_view s) {
+    int total = 0;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        int v = value_of(s[i]);
+        if (i + 1 < s.size() && v < value_of(s[i + 1])) total -= v;   // IV, IX, XL ...
+        else total += v;
+    }
+    return total;
+}
+
+constexpr bool round_trips() {
+    for (int n = 1; n <= 3999; ++n)
+        if (from_roman(to_roman(n)) != n) return false;
+    return true;
+}
+
+static_assert(to_roman(1971) == "MCMLXXI");
+static_assert(from_roman("MMXXVI") == 2026);
+static_assert(round_trips());                 // 3999 conversions each way, during the build
+
+int main() {
+    int year;
+    while (std::cin >> year) std::cout << year << " = " << to_roman(year) << '\n';
+}
+```
+
+```text
+1971 = MCMLXXI
+2026 = MMXXVI
+3999 = MMMCMXCIX
+444 = CDXLIV
+```
+
+</Run>
+
+`round_trips()` checks every value both ways while compiling; the build fails if any conversion is wrong. That's a whole test suite that runs every time you compile and costs nothing when the program runs. `to_roman` returns a `std::string`, which is fine in a `static_assert` because the string is compared and destroyed within the same constant evaluation.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Pascal's triangle as a compile-time table
+
+Build a `constexpr` table of binomial coefficients C(n, k) for n up to 30 using Pascal's rule, as a `std::array` of arrays. Use it at run time to print the chance of getting exactly k heads in 10 fair coin tosses, and check a few entries with `static_assert`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="binomial coefficients built by the compiler" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <string>
+
+constexpr std::size_t N = 31;
+using Row = std::array<std::uint64_t, N>;
+
+constexpr std::array<Row, N> make_pascal() {
+    std::array<Row, N> c{};
+    for (std::size_t n = 0; n < N; ++n) {
+        c[n][0] = 1;
+        for (std::size_t k = 1; k <= n; ++k) c[n][k] = c[n - 1][k - 1] + c[n - 1][k];
+    }
+    return c;
+}
+
+constexpr auto C = make_pascal();
+
+static_assert(C[10][5] == 252);
+static_assert(C[30][15] == 155117520);
+static_assert(C[20][1] == 20 && C[20][20] == 1);
+
+int main() {
+    constexpr std::size_t tosses = 10;
+    const double total = static_cast<double>(1u << tosses);    // 1024 outcomes
+    std::cout << std::fixed << std::setprecision(4);
+    for (std::size_t k = 0; k <= tosses; ++k) {
+        double p = static_cast<double>(C[tosses][k]) / total;
+        std::cout << std::setw(2) << k << " heads: " << p << ' ' << std::string(static_cast<std::size_t>(p * 100), '#') << '\n';
+    }
+}
+```
+
+```text
+ 0 heads: 0.0010 
+ 1 heads: 0.0098 
+ 2 heads: 0.0439 ####
+ 3 heads: 0.1172 ###########
+ 4 heads: 0.2051 ####################
+ 5 heads: 0.2461 ########################
+ 6 heads: 0.2051 ####################
+ 7 heads: 0.1172 ###########
+ 8 heads: 0.0439 ####
+ 9 heads: 0.0098 
+10 heads: 0.0010
+```
+
+</Run>
+
+Pascal's rule, each entry is the sum of the two above it, needs only additions, so the whole 31-row table is cheap for the compiler and exact. The numbers grow quickly: C(30, 15) is already over 155 million, which is why the table uses 64-bit integers. The bar chart shows the familiar bell shape of the binomial distribution, peaking at 5 heads with about a 25% chance.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A keyword table sorted at compile time
+
+A tiny language has keywords such as `while`, `if`, `return` and `fn`. Write them in any order in a `constexpr` array, sort it at compile time with `std::sort` (constexpr since C++20), and `static_assert` that there are no duplicates. At run time, classify each word of some input as keyword or identifier with `std::binary_search`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a sorted keyword table, built at compile time" lang="cpp" stdin="fn main if count return total while x else loop">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+constexpr auto KEYWORDS = [] {
+    std::array<std::string_view, 9> k{"while", "if", "return", "fn", "else", "let", "for", "break", "in"};
+    std::sort(k.begin(), k.end());                    // runs in the compiler
+    return k;
+}();
+
+constexpr bool no_duplicates() {
+    return std::adjacent_find(KEYWORDS.begin(), KEYWORDS.end()) == KEYWORDS.end();
+}
+
+static_assert(no_duplicates(), "a keyword is listed twice");
+static_assert(KEYWORDS.front() == "break" && KEYWORDS.back() == "while");
+
+int main() {
+    std::cout << "keywords:";
+    for (auto k : KEYWORDS) std::cout << ' ' << k;
+    std::cout << '\n';
+    std::string word;
+    while (std::cin >> word) {
+        bool kw = std::binary_search(KEYWORDS.begin(), KEYWORDS.end(), std::string_view(word));
+        std::cout << word << (kw ? "  keyword\n" : "  identifier\n");
+    }
+}
+```
+
+```text
+keywords: break else fn for if in let return while
+fn  keyword
+main  identifier
+if  keyword
+count  identifier
+return  keyword
+total  identifier
+while  keyword
+x  identifier
+else  keyword
+loop  identifier
+```
+
+</Run>
+
+Writing the keywords in any order and letting the compiler sort them removes a whole class of bug: someone adds a keyword in the wrong place and binary search silently stops finding it. `std::string_view` works in constant evaluation because it's just a pointer and a length into the string literals, which live in the executable anyway. A compiler for a real language often goes a step further and generates a perfect hash at build time, so each lookup is a single comparison.
+
+</details>
+</div>
