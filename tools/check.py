@@ -41,7 +41,9 @@ def check_file(path):
                 errs.append(f'{title}: does not compile\n{r.stderr[:1500]}'); continue
             if r.stderr.strip() and 'nowarn' not in props.get('check', ''):
                 errs.append(f'{title}: warnings\n{r.stderr[:1500]}')
-            if props.get('check', '').startswith('skip'): continue
+            if props.get('check', '').startswith('skip'):
+                if want.strip() == 'FILL': errs.append(f'{title}: check="skip" output must be written by hand (sample run)')
+                continue
             try:
                 p = subprocess.run([exe], input=props.get('stdin', '').replace('\\n', '\n'), capture_output=True, text=True, timeout=20, cwd=d)
             except subprocess.TimeoutExpired:

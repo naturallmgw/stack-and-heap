@@ -177,12 +177,17 @@ int main() {
 ```
 
 ```text
-FILL
+hardware threads here: 4
+
+  same cache line (sizeof 16):         388.7 ms   (a = 10000000, b = 10000000)
+  separate lines  (sizeof 128):         59.4 ms   (a = 10000000, b = 10000000)
+
+padding made it 6.5x faster
 ```
 
 </Run>
 
-Each thread adds to its own counter, so there is no race, and the totals are both exactly ten million. On a machine with several cores, the packed version is several times slower, because every `fetch_add` takes the line away from the other core. On a four-core test machine, padding made it 7 to 9 times faster. If Compiler Explorer gives the program a single core, the threads never run at the same moment, the line never bounces, and the two times come out about equal.
+Each thread adds to its own counter, so there is no race, and the totals are both exactly ten million. On a machine with several cores, the packed version is several times slower, because every `fetch_add` takes the line away from the other core. On a four-core test machine, padding made it 6 to 9 times faster. If Compiler Explorer gives the program a single core, the threads never run at the same moment, the line never bounces, and the two times come out about equal.
 
 <Run title="3. Lost updates (your counts will differ)" check="skip" lang="cpp">
 
@@ -224,12 +229,16 @@ int main() {
 ```
 
 ```text
-FILL
+expected               1000000
+load then store        508812   (491188 increments lost)
+fetch_add              1000000
+
+std::atomic<int> lock-free? yes
 ```
 
 </Run>
 
-The `split` counter does a correct atomic load, then a correct atomic store, but another thread can store in between, and its increment is overwritten. With four cores, a large share of the million increments are usually lost. `fetch_add` makes the load, add and store one indivisible operation, so it always reaches 1,000,000. On one core the loss is rarer, because a thread has to be paused exactly between its load and its store, but it can still happen. Note that `split` is not a data race: each access is atomic. It is a logic error, which is why atomics alone don't make code correct.
+The `split` counter does a correct atomic load, then a correct atomic store, but another thread can store in between, and its increment is overwritten. On a four-core machine about half of the million increments were lost, and the same happens even when the threads take turns on one core: a thread only has to be paused once between its load and its store, and when it resumes it writes back a value that wipes out everything the other thread did meanwhile. `fetch_add` makes the load, add and store one indivisible operation, so it always reaches 1,000,000. Note that `split` is not a data race: each access is atomic. It is a logic error, which is why atomics alone don't make code correct.
 
 <Run title="4. Publishing data with release and acquire" lang="cpp">
 
@@ -365,12 +374,15 @@ int main() {
 ```
 
 ```text
-FILL
+50000 rounds of: thread A { x = 1; r1 = y; }  thread B { y = 1; r2 = x; }
+
+  release / acquire:  r1 == r2 == 0 in     81 rounds
+  seq_cst:            r1 == r2 == 0 in      0 rounds (never allowed)
 ```
 
 </Run>
 
-Each thread stores 1 to its own variable, then loads the other one. If the operations happened in some single order, at least one load would come after the other thread's store and read 1. With release and acquire, both threads read 0 in a few hundred of the 50,000 rounds on a four-core test machine: each store was still sitting in its core's store buffer when the next load read the old value from the cache. Release and acquire don't forbid this, because they say nothing about a store followed by a load of a different variable. With seq_cst the count is 0, because the stores drain the buffer before the loads run. On a single core, both rows show 0, since one core sees its own stores in order. The go and done counters only line the two threads up for each round.
+Each thread stores 1 to its own variable, then loads the other one. If the operations happened in some single order, at least one load would come after the other thread's store and read 1. With release and acquire, both threads read 0 in dozens to hundreds of the 50,000 rounds on a four-core test machine: each store was still sitting in its core's store buffer when the next load read the old value from the cache. Release and acquire don't forbid this, because they say nothing about a store followed by a load of a different variable. With seq_cst the count is 0, because the stores drain the buffer before the loads run. On a single core, both rows show 0, since one core sees its own stores in order. The go and done counters only line the two threads up for each round.
 
 <Run title="6. Compare-and-swap" lang="cpp">
 
