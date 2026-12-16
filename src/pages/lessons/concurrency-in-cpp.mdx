@@ -1,0 +1,954 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Concurrency in C++"
+track: p
+num: 13
+module: p13
+meta: C++ · Advanced · about 100 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "C 13 built threads, mutexes and condition variables out of pthreads by hand. C++ puts the same machinery in the standard library and wraps it in RAII, so locks release themselves, threads join themselves, and a result or an exception can travel back from another thread through a future. This lesson covers std::thread and jthread, mutexes and scoped_lock, condition variables, atomics and memory order, stop tokens, futures and async, parallel algorithms and the C++20 latch, barrier and semaphore, and ends with a job queue that shuts down cleanly."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Many hands, one queue
+
+<Fig name="p13-job-queue" wide caption="The project of this lesson. The main thread submits jobs and gets a future for each. A mutex guards the queue, and a condition variable wakes a sleeping worker when a job arrives. Shutdown happens in a fixed order so that no job is lost by accident and no thread outlives the queue." />
+
+Three ideas carry this lesson:
+
+1. **Shared data that changes needs a rule.** If two threads touch the same memory and at least one writes, they must be ordered by a mutex, an atomic or a join, or the program has a *data race*, which is undefined behaviour. Everything in this lesson is a way to follow that rule.
+2. **RAII makes the rule hard to break.** A `lock_guard` unlocks on every path out of a scope, including exceptions. A `jthread` joins in its destructor. The mistakes that plague C threading code, such as a forgotten unlock or a thread that's never joined, mostly disappear.
+3. **Prefer passing work to sharing state.** The safest concurrent code shares as little as possible: give each thread its own data, hand results back through futures, and pass jobs through one well-guarded queue rather than locking a dozen objects all over the program.
+
+## <span class="sec-tag">The theory</span>The standard concurrency toolkit
+
+### Threads
+
+`std::thread t(f, args...)` starts running `f(args...)` on a new thread at once. The arguments are *copied* into the thread; wrap one in `std::ref` to pass a reference. Before a `std::thread` object is destroyed you must call `join()` (wait for it) or `detach()` (let it run on unsupervised); destroying a joinable thread calls `std::terminate`. C++20's **`std::jthread`** fixes that: its destructor asks the thread to stop and then joins it. Use `jthread` unless you have a reason not to.
+
+### Mutexes and locks
+
+A `std::mutex` lets one thread at a time into a *critical section*. Never call `lock()` and `unlock()` yourself; use a lock object:
+
+- `std::lock_guard g(m);` locks now and unlocks at the end of the scope.
+- `std::unique_lock l(m);` does the same but can unlock early, relock, and move; condition variables need it.
+- `std::scoped_lock l(m1, m2);` locks several mutexes at once using a deadlock-avoidance algorithm, so two threads locking the same pair in opposite orders can't deadlock (C 13 had to impose a lock order by hand).
+- `std::shared_mutex` with `std::shared_lock` allows many readers or one writer.
+
+A mutex protects *data*, not code: keep it next to the data it guards, usually as a private member, and make every access go through functions that lock it. Mark it `mutable` so `const` member functions can lock it too.
+
+### Condition variables
+
+A `std::condition_variable` lets a thread sleep until another thread changes some shared state. Always wait with a predicate: `cv.wait(lock, [&] { return !queue.empty(); });` releases the lock while sleeping, re-takes it on waking, and re-checks the condition, which handles *spurious wakeups* (waking with nothing to do) and wakeups that another thread got to first. The thread that changes the state does so under the lock, then calls `notify_one()` or `notify_all()`.
+
+### Atomics and memory order
+
+`std::atomic<T>` makes single operations on a small value indivisible: `++counter`, `fetch_add`, `exchange`, and `compare_exchange_weak` (set it to `new` only if it still equals `expected`) are race-free with no mutex. By default every atomic operation is *sequentially consistent*: all threads agree on one order of all atomic operations. Weaker orders are faster on some CPUs:
+
+- `memory_order_relaxed`: the operation itself is atomic, but it orders nothing else. Fine for a counter you only read at the end.
+- `memory_order_release` on a store, paired with `memory_order_acquire` on a load that sees it: everything the first thread wrote before the store is visible to the second thread after the load. This is how one thread *publishes* data to another.
+
+Use the default unless profiling says otherwise; Core 11 explains what the hardware does underneath.
+
+### Stopping threads politely
+
+A `jthread` owns a `std::stop_source`. If the thread's function takes a `std::stop_token` as its first parameter, it can check `stop_requested()`, and `std::condition_variable_any::wait` can take the token so a sleeping thread wakes when a stop is requested. `std::stop_callback` registers code to run when a stop is requested. There's no way to kill a thread from outside; it has to notice and return.
+
+### Futures and async
+
+A `std::future<T>` is a one-time channel that will hold a `T` or an exception. Ways to fill one:
+
+- `std::async(std::launch::async, f, args...)` runs `f` on a new thread and returns its future. Always pass the launch policy: the default may run `f` lazily on the thread that calls `get()`.
+- `std::promise<T>` is the writing end: `set_value` or `set_exception`, and the paired future receives it.
+- `std::packaged_task<R(Args...)>` wraps a callable so that calling it fills its future; the building block for thread pools.
+
+`get()` waits for the result and then returns it, or rethrows the exception the task threw.
+
+### Parallel algorithms and C++20 coordination
+
+Most standard algorithms take an execution policy as a first argument: `std::sort(std::execution::par, v.begin(), v.end())` may use several threads, and `par_unseq` may also vectorise. GCC implements them with Intel's TBB library when it's installed and linked with `-ltbb`; without it they run serially and still give the right answer. C++20 adds three coordination types: `std::latch` (a one-shot countdown that threads can wait for), `std::barrier` (a reusable meeting point for a fixed group, with an optional function to run each time everyone arrives) and `std::counting_semaphore` (at most N threads at once).
+
+<Callout kind="core">
+On Linux, <code>std::thread</code> is a thin wrapper over <code>pthread_create</code>, and <code>std::mutex</code> over <code>pthread_mutex_t</code>, which is built on the futex system call: an uncontended lock is a single atomic instruction in user space, and only a thread that has to wait makes a system call to sleep. A <code>std::atomic&lt;int&gt;</code> increment compiles to one <code>lock add</code> instruction on x86; <code>relaxed</code> and <code>seq_cst</code> loads are the same plain <code>mov</code> there, and the difference shows up on ARM, where acquire and release need special instructions. Two threads writing to different variables that share a 64-byte cache line slow each other down even without a data race, because the line bounces between cores: that's <em>false sharing</em>, and <code>alignas(std::hardware_destructive_interference_size)</code> pads it away. ThreadSanitizer (<code>-fsanitize=thread</code>) finds data races in a running program, as AddressSanitizer finds memory errors.
+</Callout>
+
+## <span class="sec-tag">The code</span>Threads with the standard library
+
+<Run title="1. thread and jthread" lang="cpp" flags="-pthread">
+
+```cpp
+#include <functional>
+#include <iostream>
+#include <numeric>
+#include <thread>
+#include <vector>
+
+void fill_squares(std::vector<long> &out, int from, int to) {
+    for (int i = from; i < to; ++i) out[static_cast<std::size_t>(i)] = static_cast<long>(i) * i;
+}
+
+int main() {
+    // std::thread: arguments are copied unless wrapped in std::ref; you must join
+    std::vector<long> squares(1000);
+    std::thread a(fill_squares, std::ref(squares), 0, 500);
+    std::thread b(fill_squares, std::ref(squares), 500, 1000);
+    a.join();
+    b.join();
+    std::cout << "sum of squares 0..999 = " << std::accumulate(squares.begin(), squares.end(), 0L) << '\n';
+
+    // jthread joins in its destructor. Each worker writes only its own slot: no lock needed.
+    const int workers = 4;
+    std::vector<long> partial(workers);
+    {
+        std::vector<std::jthread> pool;
+        for (int w = 0; w < workers; ++w)
+            pool.emplace_back([&partial, w] {
+                long s = 0;
+                for (long i = w; i < 10'000'000; i += workers) s += i % 7;
+                partial[static_cast<std::size_t>(w)] = s;
+            });
+    }                                             // all four are joined here
+    std::cout << "partial sums:";
+    for (long p : partial) std::cout << ' ' << p;
+    std::cout << "\ntotal " << std::accumulate(partial.begin(), partial.end(), 0L) << '\n';
+
+    auto main_id = std::this_thread::get_id();
+    std::jthread t([main_id] {
+        std::cout << "running on another thread: " << std::boolalpha
+                  << (std::this_thread::get_id() != main_id) << '\n';
+    });
+}
+```
+
+```text
+sum of squares 0..999 = 332833500
+partial sums: 7500000 7499999 7499998 7499997
+total 29999994
+running on another thread: true
+```
+
+</Run>
+
+`std::ref(squares)` matters: without it, each thread would get its own copy of the vector and the original would stay full of zeros. The jthreads in the block are joined when `pool` is destroyed at the closing brace, so `partial` is complete by the time it's printed, and the joins also make the workers' writes visible to the main thread. The final `t` is joined when `main` returns. Try removing `a.join()`: the program aborts, because destroying a joinable `std::thread` calls `std::terminate`.
+
+<Run title="2. Mutexes, lock_guard and scoped_lock" lang="cpp" flags="-pthread">
+
+```cpp
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+class Tally {                                     // the mutex lives with the data it guards
+public:
+    void add(const std::string &key) {
+        std::lock_guard lock(m_);
+        if (key == "yes") ++yes_; else ++no_;
+    }
+    std::pair<int, int> result() const {
+        std::lock_guard lock(m_);                 // mutable mutex: lockable in a const function
+        return {yes_, no_};
+    }
+private:
+    mutable std::mutex m_;
+    int yes_ = 0, no_ = 0;
+};
+
+struct Account {
+    std::string name;
+    long balance;
+    std::mutex m;
+};
+
+void transfer(Account &from, Account &to, long amount) {
+    std::scoped_lock lock(from.m, to.m);          // both at once, deadlock-free in any order
+    if (from.balance >= amount) {
+        from.balance -= amount;
+        to.balance += amount;
+    }
+}
+
+int main() {
+    Tally votes;
+    {
+        std::vector<std::jthread> booths;
+        for (int b = 0; b < 4; ++b)
+            booths.emplace_back([&votes, b] {
+                for (int i = 0; i < 25000; ++i) votes.add((i + b) % 3 == 0 ? "no" : "yes");
+            });
+    }
+    auto [yes, no] = votes.result();
+    std::cout << "yes " << yes << ", no " << no << ", total " << yes + no << '\n';
+
+    Account rafi{"Rafi", 1'000'000, {}}, nusrat{"Nusrat", 1'000'000, {}};
+    {
+        // Opposite lock orders: with two plain lock_guards this could deadlock
+        std::jthread t1([&] { for (int i = 0; i < 100000; ++i) transfer(rafi, nusrat, 3); });
+        std::jthread t2([&] { for (int i = 0; i < 100000; ++i) transfer(nusrat, rafi, 2); });
+    }
+    std::cout << rafi.name << ' ' << rafi.balance << ", " << nusrat.name << ' ' << nusrat.balance
+              << ", together " << rafi.balance + nusrat.balance << '\n';
+}
+```
+
+```text
+yes 66666, no 33334, total 100000
+Rafi 900000, Nusrat 1100000, together 2000000
+```
+
+</Run>
+
+Without the `lock_guard` in `add`, the four booths would race on `yes_` and `no_` and the total would come out short, differently each run, exactly as in C 13. With it, 100,000 votes are counted every time. In `transfer`, one thread locks Rafi then Nusrat while the other locks Nusrat then Rafi; with two separate locks, each could grab its first mutex and wait forever for the second. `std::scoped_lock` takes both with an algorithm that backs off and retries, so the 200,000 transfers finish and no money is created or lost.
+
+<Run title="3. Condition variables: a bounded queue" lang="cpp" flags="-pthread">
+
+```cpp
+#include <condition_variable>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <thread>
+#include <vector>
+
+template <typename T>
+class BoundedQueue {
+public:
+    explicit BoundedQueue(std::size_t capacity) : cap_(capacity) {}
+
+    void push(T v) {
+        std::unique_lock lock(m_);
+        not_full_.wait(lock, [&] { return q_.size() < cap_; });     // sleep while full
+        q_.push(std::move(v));
+        if (q_.size() > peak_) peak_ = q_.size();
+        lock.unlock();                                              // notify after unlocking
+        not_empty_.notify_one();
+    }
+
+    std::optional<T> pop() {                                        // empty optional: closed and drained
+        std::unique_lock lock(m_);
+        not_empty_.wait(lock, [&] { return !q_.empty() || closed_; });
+        if (q_.empty()) return std::nullopt;
+        T v = std::move(q_.front());
+        q_.pop();
+        lock.unlock();
+        not_full_.notify_one();
+        return v;
+    }
+
+    void close() {
+        { std::lock_guard lock(m_); closed_ = true; }
+        not_empty_.notify_all();                                    // wake every waiting consumer
+    }
+
+    std::size_t peak() const { std::lock_guard lock(m_); return peak_; }
+
+private:
+    mutable std::mutex m_;
+    std::condition_variable not_full_, not_empty_;
+    std::queue<T> q_;
+    std::size_t cap_, peak_ = 0;
+    bool closed_ = false;
+};
+
+int main() {
+    BoundedQueue<int> q(8);
+    std::vector<long> sums(3);
+    std::vector<int> counts(3);
+    {
+        std::vector<std::jthread> consumers;
+        for (std::size_t c = 0; c < 3; ++c)
+            consumers.emplace_back([&, c] {
+                while (auto item = q.pop()) { sums[c] += *item; ++counts[c]; }
+            });
+        std::jthread producer([&] {
+            for (int i = 1; i <= 10000; ++i) q.push(i);
+            q.close();
+        });
+    }
+    long total = sums[0] + sums[1] + sums[2];
+    std::cout << "consumed " << counts[0] + counts[1] + counts[2] << " items, sum " << total
+              << " (expected " << 10000L * 10001 / 2 << ")\n";
+    std::cout << "the queue never held more than " << q.peak() << " items\n";
+}
+```
+
+```text
+consumed 10000 items, sum 50005000 (expected 50005000)
+the queue never held more than 8 items
+```
+
+</Run>
+
+The producer blocks whenever the queue holds 8 items, so a fast producer can't exhaust memory, and consumers sleep whenever it's empty, using no CPU. `close()` is the clean way to finish: consumers drain what's left, then `pop` returns an empty `optional` and their loops end. How the 10,000 items split between the three consumers changes from run to run, which is why only the totals are printed. Notifying after unlocking is a small optimisation: a woken thread doesn't immediately block again on a mutex the notifier still holds.
+
+<Run title="4. Atomics and memory order" lang="cpp" flags="-pthread">
+
+```cpp
+#include <atomic>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+void update_max(std::atomic<int> &best, int value) {
+    int current = best.load();
+    // If best still equals current, replace it with value; otherwise current is refreshed and we retry
+    while (value > current && !best.compare_exchange_weak(current, value)) {}
+}
+
+int main() {
+    std::atomic<long> hits{0};
+    std::atomic<int> best{0};
+    {
+        std::vector<std::jthread> ts;
+        for (int t = 0; t < 4; ++t)
+            ts.emplace_back([&, t] {
+                for (int i = 0; i < 250000; ++i) {
+                    hits.fetch_add(1, std::memory_order_relaxed);      // only the final count matters
+                    update_max(best, (i * 7919 + t * 104729) % 1000003);
+                }
+            });
+    }
+    std::cout << "hits " << hits << ", largest value seen " << best << '\n';
+
+    // Publishing data with release and acquire
+    std::string message;                     // ordinary, non-atomic data
+    std::atomic<bool> ready{false};
+    std::jthread writer([&] {
+        message = "results are in";          // 1. write the data
+        ready.store(true, std::memory_order_release);   // 2. then raise the flag
+    });
+    std::jthread reader([&] {
+        while (!ready.load(std::memory_order_acquire)) std::this_thread::yield();
+        std::cout << "reader sees: " << message << '\n';   // guaranteed to see step 1
+    });
+    reader.join();
+
+    std::cout << std::boolalpha << "atomic<long> lock-free: " << std::atomic<long>::is_always_lock_free
+              << ", sizeof " << sizeof(std::atomic<long>) << '\n';
+}
+```
+
+```text
+hits 1000000, largest value seen 1000002
+reader sees: results are in
+atomic<long> lock-free: true, sizeof 8
+```
+
+</Run>
+
+`fetch_add` with `relaxed` is correct here because nothing else depends on the order of the increments; only the final total is read, after the joins. `update_max` is the standard compare-and-swap loop: if another thread changed `best` in between, `compare_exchange_weak` fails, loads the new value into `current`, and the loop decides again. In the second half, `message` isn't atomic, yet reading it is safe: the release store and the acquire load that sees `true` create a *happens-before* relationship, so the write to `message` is guaranteed to be visible. With `relaxed` on both sides, the reader could legally see the flag but an empty string.
+
+<Run title="5. Stopping threads with stop_token" lang="cpp" flags="-pthread">
+
+```cpp
+#include <condition_variable>
+#include <iostream>
+#include <mutex>
+#include <queue>
+#include <stop_token>
+#include <string>
+#include <thread>
+
+int main() {
+    std::mutex m;
+    std::condition_variable_any cv;              // the _any version can wait on a stop_token
+    std::queue<std::string> inbox;
+    int delivered = 0;
+
+    std::jthread courier([&](std::stop_token st) {
+        std::unique_lock lock(m);
+        // Returns false only when a stop was requested and the inbox is empty
+        while (cv.wait(lock, st, [&] { return !inbox.empty(); })) {
+            std::string parcel = std::move(inbox.front());
+            inbox.pop();
+            lock.unlock();
+            std::cout << "delivering " << parcel << '\n';
+            ++delivered;
+            lock.lock();
+        }
+        std::cout << "courier stops with " << inbox.size() << " parcels left\n";
+    });
+
+    for (const char *p : {"books to Khulna", "tea to Sylhet", "mangoes to Rajshahi"}) {
+        { std::lock_guard lock(m); inbox.push(p); }
+        cv.notify_one();
+    }
+    courier.request_stop();                      // wakes the courier if it's waiting
+    courier.join();
+    std::cout << delivered << " delivered\n";
+
+    // A stop_callback runs in the thread that requests the stop
+    std::stop_source source;
+    std::stop_callback on_stop(source.get_token(), [] { std::cout << "callback: closing files\n"; });
+    std::cout << "requesting stop\n";
+    source.request_stop();
+    std::cout << "stop requested: " << std::boolalpha << source.stop_requested() << '\n';
+}
+```
+
+```text
+delivering books to Khulna
+delivering tea to Sylhet
+delivering mangoes to Rajshahi
+courier stops with 0 parcels left
+3 delivered
+requesting stop
+callback: closing files
+stop requested: true
+```
+
+</Run>
+
+A plain `condition_variable` can't be woken by a stop request, so a thread waiting on one could sleep forever at shutdown. `condition_variable_any::wait` with a `stop_token` returns as soon as a stop is requested, giving back the predicate's value. Because the predicate is checked first, the courier delivers every parcel already in the inbox and only then stops, which is usually what you want. `request_stop()` here is explicit for clarity; the `jthread` destructor would do the same thing on its own.
+
+<Run title="6. Futures, async, promise and packaged_task" lang="cpp" flags="-pthread">
+
+```cpp
+#include <algorithm>
+#include <future>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+long count_primes(long from, long to) {
+    long n = 0;
+    for (long x = std::max(from, 2L); x < to; ++x) {
+        bool prime = true;
+        for (long d = 2; d * d <= x; ++d)
+            if (x % d == 0) { prime = false; break; }
+        n += prime;
+    }
+    return n;
+}
+
+int main() {
+    // async: run on another thread now, collect later
+    auto low = std::async(std::launch::async, count_primes, 0, 50000);
+    auto high = std::async(std::launch::async, count_primes, 50000, 100000);
+    std::cout << "primes below 100000: " << low.get() + high.get() << '\n';
+
+    // Exceptions travel through the future and are rethrown by get()
+    auto failing = std::async(std::launch::async, []() -> int { throw std::runtime_error("sensor offline"); });
+    try {
+        failing.get();
+    } catch (const std::exception &e) {
+        std::cout << "caught from the other thread: " << e.what() << '\n';
+    }
+
+    // promise: the writing end of a future
+    std::promise<std::string> promise;
+    std::future<std::string> answer = promise.get_future();
+    std::jthread worker([&promise] { promise.set_value("report ready"); });
+    std::cout << answer.get() << '\n';
+
+    // packaged_task: calling it fills its future
+    std::packaged_task<int(int, int)> multiply([](int a, int b) { return a * b; });
+    std::future<int> product = multiply.get_future();
+    std::jthread runner(std::move(multiply), 6, 7);
+    std::cout << "6 x 7 = " << product.get() << '\n';
+
+    // deferred: runs on the calling thread, inside get()
+    auto lazy = std::async(std::launch::deferred, [] { std::cout << "  (running now, in get)\n"; return 5; });
+    std::cout << "before get\n";
+    int r = lazy.get();
+    std::cout << "lazy result " << r << '\n';
+}
+```
+
+```text
+primes below 100000: 9592
+caught from the other thread: sensor offline
+report ready
+6 x 7 = 42
+before get
+  (running now, in get)
+lazy result 5
+```
+
+</Run>
+
+Futures turn threads into something like function calls: start the work, carry on, and ask for the result when you need it. Nothing is shared and nothing needs a lock, because the future is the only channel. The exception thrown on the other thread is stored in the shared state and rethrown by `get()`, so error handling looks the same as for a normal call. One trap: the future returned by `std::async` waits for the task in its destructor, so `std::async(std::launch::async, f);` on its own line runs `f` synchronously, because the temporary future is destroyed at the semicolon.
+
+<Run title="7. Parallel algorithms, latch, barrier and semaphore" lang="cpp" flags="-pthread">
+
+```cpp
+#include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <execution>
+#include <iostream>
+#include <latch>
+#include <numeric>
+#include <semaphore>
+#include <thread>
+#include <vector>
+
+int main() {
+    // Parallel algorithms: the same calls with an execution policy in front
+    std::vector<double> v(2'000'000);
+    std::iota(v.begin(), v.end(), 1.0);
+    std::transform(std::execution::par_unseq, v.begin(), v.end(), v.begin(), [](double x) { return 1.0 / x; });
+    double h = std::reduce(std::execution::par, v.begin(), v.end(), 0.0);
+    std::sort(std::execution::par, v.begin(), v.end());
+    std::cout << "harmonic sum of 2 million terms: " << h << ", smallest term " << v.front() << '\n';
+
+    // latch: wait until 4 workers have each finished setting up
+    std::latch ready(4);
+    std::atomic<int> set_up{0};
+    // barrier: 3 threads move through 4 rounds in step; the function runs once per round
+    int rounds = 0;
+    std::barrier sync(3, [&]() noexcept { ++rounds; });
+    // semaphore: at most 2 threads inside at once
+    std::counting_semaphore<2> slots(2);
+    std::atomic<int> inside{0}, peak{0};
+    {
+        std::vector<std::jthread> ts;
+        for (int i = 0; i < 4; ++i)
+            ts.emplace_back([&] { ++set_up; ready.count_down(); });
+        ready.wait();
+        std::cout << "latch opened after " << set_up << " set-ups\n";
+
+        for (int i = 0; i < 3; ++i)
+            ts.emplace_back([&] { for (int r = 0; r < 4; ++r) sync.arrive_and_wait(); });
+
+        for (int i = 0; i < 6; ++i)
+            ts.emplace_back([&] {
+                slots.acquire();
+                int now = ++inside;
+                int p = peak.load();
+                while (now > p && !peak.compare_exchange_weak(p, now)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                --inside;
+                slots.release();
+            });
+    }
+    std::cout << "barrier completed " << rounds << " rounds\n";
+    std::cout << "never more than 2 inside the semaphore: " << std::boolalpha << (peak <= 2) << '\n';
+}
+```
+
+```text
+harmonic sum of 2 million terms: 15.0859, smallest term 5e-07
+latch opened after 4 set-ups
+barrier completed 4 rounds
+never more than 2 inside the semaphore: true
+```
+
+</Run>
+
+The parallel versions of `transform`, `reduce` and `sort` are drop-in replacements; whether they actually use several cores depends on the library build (with GCC, linking TBB). `std::reduce` differs from `std::accumulate` in that it may add in any order, which is what lets it split the work, so with floating-point numbers the last digits can differ between runs. The latch is used once; the barrier is reused for each of the four rounds and runs its completion function each time all three threads arrive; the semaphore keeps the six workers to two at a time.
+
+## <span class="sec-tag">Build it</span>A job queue with clean shutdown
+
+The project is the core of every thread pool, web server and build tool: a fixed set of worker threads taking jobs from one queue. `submit` accepts any callable and returns a `std::future` for its result, so callers get values and exceptions back. Shutdown has two modes: *finish* runs every queued job before stopping, and *discard* drops queued jobs, whose futures then report a broken promise. The destructor always closes and joins, so the pool can't leak threads.
+
+<Run title="8. Project: a concurrent job queue" lang="cpp" flags="-pthread">
+
+```cpp
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <future>
+#include <iostream>
+#include <latch>
+#include <mutex>
+#include <queue>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+class JobQueue {
+public:
+    enum class Drain { finish, discard };
+
+    explicit JobQueue(unsigned workers) {
+        for (unsigned i = 0; i < workers; ++i) workers_.emplace_back([this] { work(); });
+    }
+    ~JobQueue() {
+        close(Drain::finish);
+        workers_.clear();                        // jthread destructors join every worker
+    }
+    JobQueue(const JobQueue &) = delete;
+    JobQueue &operator=(const JobQueue &) = delete;
+
+    template <typename F>
+    std::future<std::invoke_result_t<F>> submit(F f) {
+        std::packaged_task<std::invoke_result_t<F>()> task(std::move(f));
+        auto result = task.get_future();
+        {
+            std::lock_guard lock(m_);
+            if (closed_) throw std::runtime_error("queue is closed");
+            jobs_.push(std::move(task));         // move_only_function holds the task
+        }
+        cv_.notify_one();
+        return result;
+    }
+
+    // Refuse new jobs. Returns how many queued jobs were dropped.
+    std::size_t close(Drain how) {
+        std::size_t dropped = 0;
+        {
+            std::lock_guard lock(m_);
+            closed_ = true;
+            if (how == Drain::discard) {
+                dropped = jobs_.size();
+                jobs_ = {};                      // destroying a task breaks its promise
+            }
+        }
+        cv_.notify_all();
+        return dropped;
+    }
+
+private:
+    void work() {
+        while (true) {
+            std::move_only_function<void()> job;
+            {
+                std::unique_lock lock(m_);
+                cv_.wait(lock, [&] { return closed_ || !jobs_.empty(); });
+                if (jobs_.empty()) return;       // closed and nothing left
+                job = std::move(jobs_.front());
+                jobs_.pop();
+            }
+            job();                               // run without holding the lock
+        }
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::queue<std::move_only_function<void()>> jobs_;
+    bool closed_ = false;
+    std::vector<std::jthread> workers_;          // last member: destroyed (joined) first
+};
+
+long count_primes(long from, long to) {
+    long n = 0;
+    for (long x = std::max(from, 2L); x < to; ++x) {
+        bool prime = true;
+        for (long d = 2; d * d <= x; ++d)
+            if (x % d == 0) { prime = false; break; }
+        n += prime;
+    }
+    return n;
+}
+
+int main() {
+    std::atomic<int> ran{0};
+    {
+        JobQueue pool(4);
+        std::vector<std::future<long>> blocks;
+        for (long b = 0; b < 10; ++b)
+            blocks.push_back(pool.submit([b, &ran] { ++ran; return count_primes(b * 10000, (b + 1) * 10000); }));
+        auto broken = pool.submit([]() -> int { throw std::runtime_error("bad input file"); });
+        auto greeting = pool.submit([] { return std::string("strings work too"); });
+
+        long total = 0;
+        std::cout << "primes per block of 10000:";
+        for (auto &f : blocks) { long n = f.get(); total += n; std::cout << ' ' << n; }
+        std::cout << "\ntotal " << total << '\n';
+        try { broken.get(); } catch (const std::exception &e) { std::cout << "job failed: " << e.what() << '\n'; }
+        std::cout << greeting.get() << '\n';
+    }                                            // finish mode: everything queued runs, workers join
+    std::cout << ran << " counting jobs ran\n\n";
+
+    // Discard mode, made predictable: one worker, held busy by a gate while 9 jobs wait
+    std::promise<void> gate;
+    std::latch started(1);
+    {
+        JobQueue slow(1);
+        std::vector<std::future<int>> fs;
+        fs.push_back(slow.submit([&] { started.count_down(); gate.get_future().wait(); return 0; }));
+        for (int i = 1; i < 10; ++i) fs.push_back(slow.submit([i] { return i * i; }));
+        started.wait();                          // job 0 is running; jobs 1 to 9 are queued
+        std::cout << "dropped " << slow.close(JobQueue::Drain::discard) << " queued jobs\n";
+        try { slow.submit([] { return 1; }); } catch (const std::exception &e) { std::cout << "submit after close: " << e.what() << '\n'; }
+        gate.set_value();                        // let job 0 finish
+
+        std::cout << "job 0 -> " << fs[0].get() << '\n';
+        try { fs[5].get(); } catch (const std::future_error &e) { std::cout << "job 5 -> " << e.code().message() << '\n'; }
+    }
+}
+```
+
+```text
+primes per block of 10000: 1229 1033 983 958 930 924 878 902 876 879
+total 9592
+job failed: bad input file
+strings work too
+10 counting jobs ran
+
+dropped 9 queued jobs
+submit after close: queue is closed
+job 0 -> 0
+job 5 -> Broken promise
+```
+
+</Run>
+
+Things to notice:
+
+- **The lock is held only to touch the queue.** A worker takes the lock, pops a job, releases the lock and *then* runs the job, so four workers really do run four jobs at once. Running the job with the lock held would turn the pool back into one thread.
+- **`packaged_task` does the result plumbing.** It turns any callable into a job that fills a future, including the exception from `"bad input file"`. `std::move_only_function` (C++23) can store it; `std::function` can't, because a `packaged_task` can't be copied.
+- **Shutdown is ordered and explicit.** `close` flips one flag under the lock and wakes everyone; each worker exits only when the queue is closed *and* empty in finish mode. Discarding destroys the queued tasks, and their futures report `broken promise` instead of hanging forever.
+- **Member order matters.** `workers_` is declared last, so it's destroyed first; if the mutex or queue were destroyed while workers were still running, they would touch freed memory. The destructor also clears it explicitly so the order is obvious.
+- **The demo is deterministic on purpose.** A latch and a promise hold the single worker busy until the discard has happened, so the program always drops exactly nine jobs. Real tests of concurrent code need the same kind of control, which C++ 14 returns to.
+
+## Check yourself
+
+<Quiz q={[
+{q:"A std::thread object goes out of scope while still joinable. What happens?", o:["It joins automatically","It detaches automatically","std::terminate is called and the program aborts","Nothing; the thread keeps running"], a:2, w:"std::jthread joins in its destructor instead, which is why it's the better default."},
+{q:"Why should you call cv.wait(lock, predicate) rather than cv.wait(lock) alone?", o:["It's faster","The predicate is re-checked on every wakeup, which handles spurious wakeups and wakeups another thread already dealt with","wait without a predicate doesn't release the lock","The predicate version doesn't need a mutex"], a:1, w:"The predicate version is a loop: while (!pred()) wait(lock);."},
+{q:"Two threads call transfer(a, b) and transfer(b, a) at the same time. Each locks its first account with lock_guard, then the second. What can happen, and what fixes it?", o:["Nothing bad","A data race; fix with atomics","A deadlock, each holding one mutex and waiting for the other; std::scoped_lock(a.m, b.m) avoids it","A crash; fix with try/catch"], a:2, w:"scoped_lock locks several mutexes with a deadlock-avoidance algorithm, so the order of the arguments doesn't matter."},
+{q:"A writer stores data, then ready.store(true, release). A reader loops on ready.load(acquire) until true, then reads data. Is reading data safe?", o:["No, data must be atomic too","Yes: the acquire load that sees the release store makes everything written before the store visible","Only on x86","Only with seq_cst"], a:1, w:"Release and acquire create a happens-before edge between the two threads."},
+{q:"What does future.get() do if the task threw an exception?", o:["Returns a default value","Returns nullptr","Rethrows the exception in the calling thread","Terminates the program"], a:2, w:"The exception is stored in the shared state when the task throws, and get() rethrows it, so errors cross threads like return values."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A thread-safe cache with shared_mutex
+
+Write a `Cache` class mapping district names to populations. Reads (`get`, returning `std::optional<long>`) should run in parallel with each other; writes (`set`) need exclusive access. Use `std::shared_mutex`, with `std::shared_lock` for reads and `std::unique_lock` for writes. Run 4 reader threads doing many lookups while 1 writer updates values, and print the final contents and the number of successful reads.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A cache with many readers and one writer" lang="cpp" flags="-pthread">
+
+```cpp
+#include <atomic>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+class Cache {
+public:
+    std::optional<long> get(const std::string &key) const {
+        std::shared_lock lock(m_);                  // many readers may hold this at once
+        auto it = data_.find(key);
+        if (it == data_.end()) return std::nullopt;
+        return it->second;
+    }
+    void set(const std::string &key, long value) {
+        std::unique_lock lock(m_);                  // a writer is alone
+        data_[key] = value;
+    }
+    std::map<std::string, long> snapshot() const {
+        std::shared_lock lock(m_);
+        return data_;                               // a copy, safe to use without the lock
+    }
+private:
+    mutable std::shared_mutex m_;
+    std::map<std::string, long> data_;
+};
+
+int main() {
+    Cache cache;
+    const std::vector<std::string> districts{"Dhaka", "Chattogram", "Khulna", "Sylhet"};
+    for (const auto &d : districts) cache.set(d, 0);
+
+    std::atomic<long> found{0};
+    {
+        std::vector<std::jthread> ts;
+        for (int r = 0; r < 4; ++r)
+            ts.emplace_back([&] {
+                for (int i = 0; i < 50000; ++i)
+                    if (cache.get(districts[static_cast<std::size_t>(i % 4)])) ++found;
+            });
+        ts.emplace_back([&] {
+            for (int i = 1; i <= 1000; ++i) cache.set(districts[static_cast<std::size_t>(i % 4)], i * 1000L);
+        });
+    }
+    for (const auto &[name, pop] : cache.snapshot()) std::cout << name << ' ' << pop << '\n';
+    std::cout << found << " successful reads\n";
+}
+```
+
+```text
+Chattogram 997000
+Dhaka 1000000
+Khulna 998000
+Sylhet 999000
+200000 successful reads
+```
+
+</Run>
+
+Every key exists before the threads start, so all 200,000 reads succeed, and the final values are the writer's last update for each district whatever the interleaving. `snapshot` returns a copy so the caller can print without holding the lock. A `shared_mutex` is worth it only when reads greatly outnumber writes and take some time; for tiny critical sections a plain `mutex` is often faster, because a shared lock has to update a shared reader count, so measure before choosing.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Parallel word count with futures
+
+Split a block of text into 4 roughly equal parts at word boundaries, count the words in each part with `std::async`, and combine the counts. Then do the same with a `std::map` of word frequencies per part, merged at the end, so that no thread ever shares a map with another.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Counting words in parallel without sharing" lang="cpp" flags="-pthread" stdin="the cat sat on the mat and the dog sat on the log while the bird sang on the branch and the fish swam in the pond near the mat">
+
+```cpp
+#include <future>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using Counts = std::map<std::string, int>;
+
+Counts count_words(std::string_view part) {
+    Counts c;
+    std::istringstream in{std::string(part)};
+    std::string w;
+    while (in >> w) ++c[w];
+    return c;
+}
+
+int main() {
+    std::string text{std::istreambuf_iterator<char>(std::cin), {}};
+
+    // Cut into 4 pieces, moving each cut forward to the next space
+    std::vector<std::string_view> parts;
+    std::size_t start = 0;
+    for (int i = 1; i <= 4; ++i) {
+        std::size_t end = i == 4 ? text.size() : text.find(' ', text.size() * static_cast<std::size_t>(i) / 4);
+        if (end == std::string::npos) end = text.size();
+        parts.emplace_back(text.data() + start, end - start);
+        start = end;
+    }
+
+    std::vector<std::future<Counts>> jobs;
+    for (auto p : parts) jobs.push_back(std::async(std::launch::async, count_words, p));
+
+    Counts total;
+    int words = 0;
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        Counts c = jobs[i].get();                    // each thread's own map, merged here
+        int n = 0;
+        for (const auto &[w, k] : c) { total[w] += k; n += k; }
+        std::cout << "part " << i + 1 << ": " << n << " words\n";
+        words += n;
+    }
+    std::cout << words << " words, " << total.size() << " different; \"the\" appears " << total["the"]
+              << " times, \"on\" " << total["on"] << '\n';
+}
+```
+
+```text
+part 1: 9 words
+part 2: 7 words
+part 3: 7 words
+part 4: 7 words
+30 words, 17 different; "the" appears 9 times, "on" 3
+```
+
+</Run>
+
+Each `async` task builds its own `map` and returns it through its future, so there's no lock anywhere; the merge happens on the main thread after each `get()`. This *map, then reduce* shape is how most parallel data processing is organised, from `std::reduce` to Hadoop. Cutting at spaces matters: a cut in the middle of a word would count two half-words.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A rate-limited downloader with a semaphore and stop_token
+
+Simulate downloading 12 files with 12 `jthread`s, but allow only 3 downloads at once using `std::counting_semaphore`. Each download "takes" a few milliseconds per chunk and must stop early, leaving the file marked cancelled, if a stop is requested. Request a stop on the last 4 threads before they start, and print which files finished and which were cancelled.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Three at a time, cancellable" lang="cpp" flags="-pthread">
+
+```cpp
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <semaphore>
+#include <stop_token>
+#include <string>
+#include <thread>
+#include <vector>
+
+enum class Status { waiting, done, cancelled };
+
+int main() {
+    using namespace std::chrono_literals;
+    std::counting_semaphore<3> slots(3);
+    std::atomic<int> active{0}, peak{0};
+    std::vector<Status> status(12, Status::waiting);
+    {
+        std::vector<std::jthread> downloads;
+        std::vector<std::stop_source> stops(12);
+        for (std::size_t f = 8; f < 12; ++f) stops[f].request_stop();      // cancelled before starting
+
+        for (std::size_t f = 0; f < 12; ++f) {
+            std::stop_token st = stops[f].get_token();
+            downloads.emplace_back([&, f, st] {
+                if (st.stop_requested()) { status[f] = Status::cancelled; return; }
+                slots.acquire();
+                int now = ++active;
+                int p = peak.load();
+                while (now > p && !peak.compare_exchange_weak(p, now)) {}
+                for (int chunk = 0; chunk < 4 && !st.stop_requested(); ++chunk)
+                    std::this_thread::sleep_for(2ms);
+                status[f] = st.stop_requested() ? Status::cancelled : Status::done;
+                --active;
+                slots.release();
+            });
+        }
+    }
+    for (std::size_t f = 0; f < 12; ++f)
+        std::cout << "file" << f + 1 << (f < 9 ? " " : "") << ' '
+                  << (status[f] == Status::done ? "done" : status[f] == Status::cancelled ? "cancelled" : "?") << '\n';
+    std::cout << "at most 3 at once: " << std::boolalpha << (peak <= 3) << '\n';
+}
+```
+
+```text
+file1  done
+file2  done
+file3  done
+file4  done
+file5  done
+file6  done
+file7  done
+file8  done
+file9  cancelled
+file10 cancelled
+file11 cancelled
+file12 cancelled
+at most 3 at once: true
+```
+
+</Run>
+
+Each thread gets its own `stop_source`'s token, so files can be cancelled individually; a `jthread`'s built-in token would cancel only at shutdown. The check before `acquire` means a cancelled download never takes a slot, and the check inside the chunk loop lets a running download stop between chunks, which is the only place a thread can safely stop. Each thread writes only its own `status[f]`, and the joins at the closing brace make those writes visible to the printing loop, so no lock is needed.
+
+</details>
+</div>

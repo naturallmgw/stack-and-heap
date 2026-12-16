@@ -41,7 +41,7 @@ export const T=[
 ['p10','Templates, part 2: generic code','a','Variadic templates, fold expressions, type traits, SFINAE, if constexpr, concepts and requires (C++20), CRTP','A type-safe formatting function','generic-programming'],
 ['p11','Compile-time programming','a','constexpr, consteval, constinit, compile-time tables, template metaprogramming','A lookup table computed entirely at compile time','compile-time-programming'],
 ['p12','Modern C++: 17, 20 and 23','a','Structured bindings, string_view, span, variant, ranges and views, coroutines, modules, std::format and std::print, deducing this','Rebuild the word-frequency report with ranges and std::print','modern-cpp'],
-['p13','Concurrency in C++','a','std::thread and jthread, mutexes and scoped_lock, condition variables, atomics and memory order, futures, parallel algorithms','A concurrent job queue with clean shutdown'],
+['p13','Concurrency in C++','a','std::thread and jthread, mutexes and scoped_lock, condition variables, atomics and memory order, futures, parallel algorithms','A concurrent job queue with clean shutdown','concurrency-in-cpp'],
 ['p14','Design, testing and tooling','a','Value semantics, pimpl, type erasure, common patterns, API and ABI stability, GoogleTest or Catch2, CMake, vcpkg and Conan','Package your library with tests and continuous integration'],
 ['p15','Performance','a','Profiling with perf or VTune, cache-friendly data layout, data-oriented design, avoiding allocations, small buffer optimisation, benchmarking','Speed up a particle simulation and prove it with benchmarks'],
 ['p16','C++ capstone','a','Putting everything together on one real project','Pick one: a small game engine loop, a ray tracer or a key-value store']]},
