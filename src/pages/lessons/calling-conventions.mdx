@@ -1,0 +1,859 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The stack and calling conventions"
+track: k
+num: 4
+module: k4
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Every function call leaves a small record on the stack: where to come back to, the caller's frame pointer, and room for locals. A calling convention is the contract that says which register carries which argument, who saves what, and how the stack must be aligned. This lesson reads frames with gdb and objdump, then has programs measure their own frames, walk the chain of saved frame pointers, call functions written in assembly, overflow the stack on purpose, and watch tail calls turn into jumps."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A chain of frames
+
+<Fig name="k4-stack" wide caption="While <b>leaf</b> runs, the stack holds one frame per active call. Each frame starts with the <b>return address</b> its caller pushed and the caller's <b>saved rbp</b>, so the saved frame pointers form a linked list back to main. The table on the right is the contract both sides follow: which registers carry arguments, which a function must leave as it found them, and the extra space each ABI sets aside." />
+
+Three ideas carry this lesson:
+
+1. **A frame is a fixed layout, not a mystery.** A call pushes the return address; the callee usually pushes the old `rbp`, points `rbp` at it, and moves `rsp` down to make room for locals. Undo those steps in reverse and you're back in the caller. Debuggers, profilers and crash reporters all read this layout.
+2. **The calling convention is a contract between separately compiled code.** Your function and `printf` were compiled years apart by different people. They still agree that the first integer argument is in `rdi`, the result comes back in `rax`, and `rbx` survives the call, because both follow the System V x86-64 ABI. Windows follows a different contract, and code that mixes them must say so.
+3. **The stack is small and finite.** On Linux the main thread gets 8 MB by default and other threads often less. Deep recursion runs out of it and the program dies with a segmentation fault, unless the compiler turned the recursion into a loop with a tail call.
+
+Everything here is for x86-64, the architecture Compiler Explorer runs. ARM64 has the same ideas with different register names (`x0` to `x7` for arguments, `x29` as the frame pointer, `x30` for the return address).
+
+## <span class="sec-tag">The theory</span>What a call does, instruction by instruction
+
+### The registers and who owns them
+
+x86-64 has sixteen 64-bit integer registers and sixteen 128-bit `xmm` registers for floating point. Two have fixed jobs: `rsp` always points at the last thing pushed on the stack, and `rip` holds the address of the next instruction. Under the System V ABI, used by Linux, macOS and the BSDs, the rest split into two groups:
+
+- **Caller-saved** (also called volatile or scratch): `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11`, and every `xmm` register. A function may overwrite these freely. If the caller needs a value in one of them after a call, the caller must save it first.
+- **Callee-saved**: `rbx`, `rbp`, `r12` to `r15`. A function that wants to use one must save the old value and put it back before returning. In exchange, the caller can keep a value in `rbx` across any number of calls without doing anything.
+
+Arguments go in registers in a fixed order. Integers and pointers use `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`. Floating-point values use `xmm0` to `xmm7`. The two sequences are counted separately, so `f(int a, double b, int c)` puts `a` in `rdi`, `b` in `xmm0` and `c` in `rsi`. Anything beyond those goes on the stack, pushed by the caller from right to left so that argument 7 ends up at the lowest address. Results come back in `rax` (with `rdx` for a second word) or `xmm0`.
+
+A struct of up to 16 bytes is split into its two eightbytes and passed in registers by the same rules. A bigger struct is returned through memory: the caller makes space for it and passes its address as a hidden first argument in `rdi`, and the callee returns that same address in `rax`.
+
+### Prologue, body, epilogue
+
+Here is `middle` from a three-function program, compiled with `-O0` so nothing is optimised away:
+
+```c
+int leaf(int x) { int y = x * 2; return y + 1; }
+int middle(int a, int b) { int t = a + b; return leaf(t); }
+int main(void) { printf("%d\n", middle(3, 4)); return 0; }
+```
+
+```text
+$ gcc -g -O0 -fno-omit-frame-pointer walk.c -o walk
+$ objdump -d --no-show-raw-insn walk
+0000000000001164 <middle>:
+1168:  push   %rbp              # save the caller's frame pointer
+1169:  mov    %rsp,%rbp         # this frame's rbp = where that saved value sits
+116c:  sub    $0x18,%rsp        # 24 bytes for locals
+1170:  mov    %edi,-0x14(%rbp)  # spill a (arrived in edi)
+1173:  mov    %esi,-0x18(%rbp)  # spill b (arrived in esi)
+...
+1184:  mov    %eax,%edi         # t becomes leaf's first argument
+1186:  call   1149 <leaf>       # push 0x118b, jump to leaf
+118b:  leave                    # mov %rbp,%rsp ; pop %rbp
+118c:  ret                      # pop the return address into rip
+```
+
+The first three instructions are the **prologue**: link a new frame onto the chain and reserve space. The last two are the **epilogue**: `leave` throws the locals away and restores the caller's `rbp`, and `ret` pops the address that `call` pushed. In between, every local has a fixed offset from `rbp`, which is why debug builds address everything as `-0x14(%rbp)`.
+
+`leaf` is shorter. It calls nothing, so it never moves `rsp` at all:
+
+```text
+0000000000001149 <leaf>:
+114d:  push   %rbp
+114e:  mov    %rsp,%rbp
+1151:  mov    %edi,-0x14(%rbp)   # below rsp!
+...
+1162:  pop    %rbp
+1163:  ret
+```
+
+It stores its locals below `rsp`. That's allowed because System V promises a **red zone**: the 128 bytes below `rsp` belong to the current function, and signal handlers and the kernel won't write there. A leaf function can use it without the `sub` and `add`. Kernel code, which handles interrupts on the same stack, is compiled with `-mno-red-zone`.
+
+With optimisation the frames often disappear entirely. At `-O2`, GCC compiles both functions to two or three instructions, keeps everything in registers, and doesn't set up `rbp`:
+
+```text
+leaf:   leal 1(%rdi,%rdi), %eax      # x*2 + 1
+        ret
+middle: addl %esi, %edi              # a + b, then leaf inlined
+        leal 1(%rdi,%rdi), %eax
+        ret
+```
+
+This is `-fomit-frame-pointer`, the default at `-O1` and above. It frees `rbp` as a general register. The price is that tools can no longer walk the stack by following `rbp`; they read the **unwind tables** in `.eh_frame` instead, which describe for every instruction where the return address and saved registers are. Several Linux distributions now build everything with `-fno-omit-frame-pointer` again, because profilers that follow the chain are much faster than ones that read the tables.
+
+### Alignment
+
+The ABI requires `rsp` to be a multiple of 16 just before every `call`. The call pushes 8 bytes, so on entry to a function `rsp` is 8 more than a multiple of 16, and the `push %rbp` makes it aligned again. That's why frame sizes come in multiples of 16. Code that breaks this rule works until it calls something that uses aligned SSE loads, such as `printf` with a `double`, and then crashes with a general protection fault at an instruction like `movaps`. Hand-written assembly that calls C is the usual place to meet this.
+
+### Windows x64 is a different contract
+
+Windows uses only four argument registers, `rcx`, `rdx`, `r8`, `r9`, and they are shared between integers and floats by position: the second argument is in `rdx` if it's an integer and `xmm1` if it's a double. The caller must also reserve 32 bytes of **shadow space** just above the return address, where the callee may spill those four registers. There's no red zone, and `rdi`, `rsi` and `xmm6` to `xmm15` are callee-saved. GCC can call or define a Windows-convention function on Linux with `__attribute__((ms_abi))`, which program 4 uses.
+
+### Walking a stack by hand in gdb
+
+Stop the `-O0` program inside `leaf` and you can follow the chain yourself. `x/2gx $rbp` shows the two words at the frame pointer: the saved `rbp` of the caller, then the return address.
+
+```text
+$ gdb -q ./walk
+(gdb) break leaf
+(gdb) run
+Breakpoint 1, leaf (x=7) at walk.c:2
+(gdb) bt
+#0  leaf (x=7) at walk.c:2
+#1  0x000055555555518b in middle (a=3, b=4) at walk.c:3
+#2  0x00005555555551a4 in main () at walk.c:4
+(gdb) p $rbp
+$1 = (void *) 0x7fffffff72d8
+(gdb) p $rsp
+$2 = (void *) 0x7fffffff72d8          # same: leaf never moved rsp
+(gdb) x/2gx $rbp
+0x7fffffff72d8: 0x00007fffffff7300  0x000055555555518b
+(gdb) info symbol 0x000055555555518b
+middle + 39 in section .text
+(gdb) x/2gx 0x00007fffffff7300        # follow the link to middle's frame
+0x7fffffff7300: 0x00007fffffff7310  0x00005555555551a4
+(gdb) info symbol 0x00005555555551a4
+main + 23 in section .text
+(gdb) info frame
+Stack level 0, frame at 0x7fffffff72e8:
+ rip = 0x555555555154 in leaf (walk.c:2); saved rip = 0x55555555518b
+ called by frame at 0x7fffffff7310
+ Saved registers:
+  rbp at 0x7fffffff72d8, rip at 0x7fffffff72e0
+```
+
+That is exactly what `bt` did for you: read the return address, name the function it lands in, follow the saved `rbp`, repeat. The return address `0x...518b` is the instruction after `call leaf` in `middle`, the same `118b` objdump showed, moved to where the program was loaded. gdb's "frame at" address is the **canonical frame address**, the value `rsp` had just before the `call`; it's what the unwind tables are written relative to.
+
+<Callout kind="core">
+The stack only holds what the calling convention says it holds: return addresses, saved registers, spilled arguments and locals, and padding to keep 16-byte alignment. Nothing on it is labelled. A debugger, an exception unwinder and an attacker overwriting a return address all depend on knowing the layout, and the layout is fixed by the ABI, not by the language.
+</Callout>
+
+### Stack size and overflow
+
+The kernel gives the main thread a stack that can grow to the limit in `ulimit -s`, 8 MB by default on Linux. Below the stack there's an unmapped guard region. A function whose frame lands in it touches an address with no memory behind it, and the kernel sends `SIGSEGV`. There's no special "stack overflow" error on Linux; it looks like any other bad memory access, which is why a crash deep in infinite recursion shows a backtrace thousands of frames long.
+
+Threads created with `pthread_create` get a fixed-size stack, 8 MB with glibc by default but often set smaller, and the stack doesn't grow. Big local arrays, such as `char buf[1 << 20]`, use stack too and can overflow a thread stack in one call. Put large buffers on the heap.
+
+### Tail calls
+
+If the last thing a function does is call another function and return its result, the caller's frame has no work left. The compiler can pop the frame and **jump** to the callee instead of calling it, so the callee returns straight to the original caller. That's a tail call (or sibling call when the callee is a different function). GCC and Clang do it at `-O2` but not at `-O0`, and C doesn't require it, so code that relies on it for correctness is fragile. Clang offers `[[clang::musttail]]` to demand it or fail to compile.
+
+```text
+is_even:                     # return n == 0 ? 1 : is_odd(n - 1);
+    testq  %rdi, %rdi
+    jne    .L7
+    movl   $1, %eax
+    ret
+.L7:
+    subq   $1, %rdi
+    jmp    is_odd            # a jump, not a call: no new frame
+```
+
+## <span class="sec-tag">The code</span>Programs that look at their own stack
+
+Every program runs on Compiler Explorer with GCC 13 at `-O2` unless the title shows other flags. Each one prints a fact about its own frames.
+
+<Run title="1. Frames on the stack">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+// Each call gets its own frame. Record where a local lives at each depth.
+static uintptr_t where[6];
+
+__attribute__((noinline)) static int dive(int depth) {
+    volatile int local = depth;                 // forces a real slot on the stack
+    where[depth] = (uintptr_t)&local;
+    if (depth < 5) return dive(depth + 1) + local;
+    return local;
+}
+
+int main(void) {
+    int total = dive(0);
+    printf("sum of depths 0..5 = %d\n\n", total);
+    puts("depth  address of 'local' (relative to depth 0)");
+    for (int d = 0; d < 6; d++)
+        printf("  %d    %+6ld bytes\n", d, (long)(where[d] - where[0]));
+
+    long step = (long)(where[0] - where[1]);
+    int same = 1;
+    for (int d = 1; d < 6; d++) same &= (long)(where[d - 1] - where[d]) == step;
+    printf("\nthe stack grows: %s\n", where[1] < where[0] ? "downward (to lower addresses)" : "upward");
+    printf("every frame is the same size: %s\n", same ? "yes" : "no");
+    printf("frame size is a multiple of 16: %s\n", step % 16 == 0 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+sum of depths 0..5 = 15
+
+depth  address of 'local' (relative to depth 0)
+  0        +0 bytes
+  1       -32 bytes
+  2       -64 bytes
+  3       -96 bytes
+  4      -128 bytes
+  5      -160 bytes
+
+the stack grows: downward (to lower addresses)
+every frame is the same size: yes
+frame size is a multiple of 16: yes
+```
+
+</Run>
+
+`dive` takes the address of a `volatile` local at each depth. The addresses go down by the same 32 bytes each time: a return address, a saved register, the local and padding, rounded up to 16. Your numbers may differ by compiler, but the direction never does: on x86-64 and almost every other modern architecture, the stack grows toward lower addresses.
+
+<Run title="2. Walk the frame-pointer chain" flags="-O1 -fno-omit-frame-pointer -rdynamic">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+
+// With frame pointers on, every frame starts with two words:
+//   [rbp]     = the caller's saved rbp   (a link in a chain)
+//   [rbp + 8] = the return address       (where the caller resumes)
+static const char *name_of(void *pc) {
+    Dl_info info;
+    if (dladdr(pc, &info) && info.dli_sname) return info.dli_sname;
+    return "?";
+}
+
+__attribute__((noinline)) static void walk(void) {
+    void **fp = __builtin_frame_address(0);
+    puts("frame  return address lands in");
+    for (int depth = 0; fp && depth < 5; depth++) {
+        void *ret = fp[1];                    // the word just above the saved rbp
+        const char *who = name_of(ret);
+        printf("  %d    %s\n", depth, who);
+        if (who[0] == 'm' && who[1] == 'a' && who[2] == 'i' && who[3] == 'n' && !who[4]) break;
+        fp = (void **)fp[0];                  // follow the link to the caller's frame
+    }
+}
+
+__attribute__((noinline)) void c(void) { walk(); __asm__ volatile(""); }
+__attribute__((noinline)) void b(void) { c();    __asm__ volatile(""); }
+__attribute__((noinline)) void a(void) { b();    __asm__ volatile(""); }
+
+int main(void) {
+    a();
+    puts("\nread bottom-up, that is the call chain main -> a -> b -> c -> walk");
+    return 0;
+}
+```
+
+```text
+frame  return address lands in
+  0    c
+  1    b
+  2    a
+  3    main
+
+read bottom-up, that is the call chain main -> a -> b -> c -> walk
+```
+
+</Run>
+
+This is gdb's `bt` in twenty lines. `__builtin_frame_address(0)` gives this function's `rbp`. The word at `fp[1]` is the return address, and `fp[0]` is the caller's `rbp`, so `fp = fp[0]` steps one frame up. `dladdr` turns each return address into the name of the function it lands in, which needs `-rdynamic` so the program's own symbols are in the dynamic symbol table. Without `-fno-omit-frame-pointer`, `rbp` would be an ordinary register and the chain would be garbage.
+
+<Run title="3. Where the eight arguments arrive" flags="-O0">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+// Built with -O0, so every argument gets a home in the frame we can take
+// the address of. Where that home is tells you how the argument arrived.
+__attribute__((noinline))
+static void eight(long a1, long a2, long a3, long a4,
+                  long a5, long a6, long a7, long a8) {
+    char *fp = __builtin_frame_address(0);   // this function's rbp
+    long *args[] = { &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8 };
+    puts("arg  value  home              how it arrived");
+    for (int i = 0; i < 8; i++) {
+        long off = (char *)args[i] - fp;
+        if (off < 0)
+            printf(" a%d   %3ld     below rbp         in a register, spilled into the frame\n", i + 1, *args[i]);
+        else
+            printf(" a%d   %3ld     rbp%+ld            on the stack, pushed by the caller\n", i + 1, *args[i], off);
+    }
+    printf("\nrbp+0 holds the saved rbp, rbp+8 the return address, so a7 sits at rbp+16: %s\n",
+           (char *)&a7 - fp == 16 ? "yes" : "no");
+    printf("a8 is the next 8-byte slot up: %s\n", (char *)&a8 - (char *)&a7 == 8 ? "yes" : "no");
+}
+
+int main(void) {
+    eight(10, 20, 30, 40, 50, 60, 70, 80);
+    return 0;
+}
+```
+
+```text
+arg  value  home              how it arrived
+ a1    10     below rbp         in a register, spilled into the frame
+ a2    20     below rbp         in a register, spilled into the frame
+ a3    30     below rbp         in a register, spilled into the frame
+ a4    40     below rbp         in a register, spilled into the frame
+ a5    50     below rbp         in a register, spilled into the frame
+ a6    60     below rbp         in a register, spilled into the frame
+ a7    70     rbp+16            on the stack, pushed by the caller
+ a8    80     rbp+24            on the stack, pushed by the caller
+
+rbp+0 holds the saved rbp, rbp+8 the return address, so a7 sits at rbp+16: yes
+a8 is the next 8-byte slot up: yes
+```
+
+</Run>
+
+At `-O0` each parameter gets a home in the frame so you can take its address. The first six arrived in `rdi` to `r9`, and the prologue spilled them into the frame below `rbp`. The seventh and eighth were pushed by the caller, so they sit above the return address, at `rbp+16` and `rbp+24`. With optimisation the first six would usually stay in registers and have no address at all unless the code took one.
+
+<Run title="4. Functions written in assembly">
+
+```c
+#include <stdio.h>
+
+// Functions written straight in assembly. The C declarations promise the
+// compiler they follow the calling convention, and the results show they do.
+__asm__(
+    ".text\n"
+    // long add3(long a, long b, long c): a in rdi, b in rsi, c in rdx, result in rax
+    ".globl add3\n"
+    "add3:\n"
+    "  lea (%rdi,%rsi), %rax\n"
+    "  add %rdx, %rax\n"
+    "  ret\n"
+    // double mul(double x, double y): x in xmm0, y in xmm1, result in xmm0
+    ".globl mul\n"
+    "mul:\n"
+    "  mulsd %xmm1, %xmm0\n"
+    "  ret\n"
+    // struct big make_big(long v): too big for registers, so the caller passes
+    // a hidden pointer in rdi; we fill it and hand the same pointer back in rax
+    ".globl make_big\n"
+    "make_big:\n"
+    "  mov %rsi, 0(%rdi)\n"
+    "  lea 1(%rsi), %rax\n"
+    "  mov %rax, 8(%rdi)\n"
+    "  lea 2(%rsi), %rax\n"
+    "  mov %rax, 16(%rdi)\n"
+    "  mov %rdi, %rax\n"
+    "  ret\n"
+    // Windows x64 rules: first three integer arguments in rcx, rdx, r8
+    ".globl add3_win\n"
+    "add3_win:\n"
+    "  lea (%rcx,%rdx), %rax\n"
+    "  add %r8, %rax\n"
+    "  ret\n");
+
+struct big { long x, y, z; };     // 24 bytes: returned through memory
+
+long add3(long a, long b, long c);
+double mul(double x, double y);
+struct big make_big(long v);
+__attribute__((ms_abi)) long add3_win(long a, long b, long c);
+
+int main(void) {
+    printf("add3(1, 2, 3)      = %ld   (rdi, rsi, rdx -> rax)\n", add3(1, 2, 3));
+    printf("mul(1.5, 4.0)      = %.1f  (xmm0, xmm1 -> xmm0)\n", mul(1.5, 4.0));
+    struct big b = make_big(7);
+    printf("make_big(7)        = {%ld, %ld, %ld}  (hidden pointer in rdi, value in rsi)\n", b.x, b.y, b.z);
+    printf("add3_win(10,20,30) = %ld  (rcx, rdx, r8 -> rax, Windows x64)\n", add3_win(10, 20, 30));
+    return 0;
+}
+```
+
+```text
+add3(1, 2, 3)      = 6   (rdi, rsi, rdx -> rax)
+mul(1.5, 4.0)      = 6.0  (xmm0, xmm1 -> xmm0)
+make_big(7)        = {7, 8, 9}  (hidden pointer in rdi, value in rsi)
+add3_win(10,20,30) = 60  (rcx, rdx, r8 -> rax, Windows x64)
+```
+
+</Run>
+
+The C prototypes are a promise that each function follows the convention, and the results show the assembly kept it. `add3` reads `rdi`, `rsi`, `rdx`; `mul` multiplies `xmm0` by `xmm1`. `make_big` returns a 24-byte struct, so the caller passed the address of the result in `rdi` and the `long` argument moved over to `rsi`. `add3_win` follows the Windows rules, and `__attribute__((ms_abi))` on its declaration makes GCC put the arguments in `rcx`, `rdx`, `r8` at the call site.
+
+<Run title="5. Overflow the stack and catch it">
+
+```c
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+// Recurse until the stack runs out, then catch the crash.
+// The handler can't run on the stack that just overflowed, so it gets
+// a stack of its own with sigaltstack.
+static uintptr_t top;                 // address of a local in main
+static volatile uintptr_t deepest;    // lowest address we reached
+static volatile long calls;
+
+__attribute__((noinline)) static long dive(long n) {
+    volatile char pad[256];           // make each frame a bit bigger
+    if (n < 0) return 0;              // never true; keeps the compiler from calling this endless
+    pad[0] = (char)n;
+    deepest = (uintptr_t)pad;
+    calls++;
+    return dive(n + 1) + pad[0];      // not a tail call: the frame must stay
+}
+
+static void on_segv(int sig) {
+    (void)sig;
+    struct rlimit rl;
+    getrlimit(RLIMIT_STACK, &rl);
+    double used = (double)(top - deepest);
+    char buf[256];
+    int n = snprintf(buf, sizeof buf,
+        "caught SIGSEGV after %s calls\n"
+        "stack limit (ulimit -s): %ld KiB\n"
+        "used about the whole limit: %s\n",
+        calls > 10000 ? "more than 10000" : "fewer than 10000",
+        (long)(rl.rlim_cur / 1024),
+        used > 0.9 * rl.rlim_cur && used <= rl.rlim_cur ? "yes" : "no");
+    if (write(1, buf, n) < 0) {}      // printf isn't safe inside a signal handler
+    _exit(0);
+}
+
+int main(void) {
+    volatile int here;
+    top = (uintptr_t)&here;
+
+    static char alt[64 * 1024];
+    stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
+    sigaltstack(&ss, NULL);
+
+    struct sigaction sa = { .sa_handler = on_segv, .sa_flags = SA_ONSTACK };
+    sigaction(SIGSEGV, &sa, NULL);
+
+    return (int)dive(0);
+}
+```
+
+```text
+caught SIGSEGV after more than 10000 calls
+stack limit (ulimit -s): 8192 KiB
+used about the whole limit: yes
+```
+
+</Run>
+
+`dive` recurses with no base case. Each frame holds a 256-byte array, and the addition after the call keeps the frames alive. When a frame reaches the guard region the kernel sends `SIGSEGV`. The handler can't run on the stack that just ran out, so `sigaltstack` gives it a separate 64 KB stack and `SA_ONSTACK` asks for it to be used. The program then compares how far the stack went with the limit from `getrlimit`. Only async-signal-safe functions may be called in a handler, which is why it formats with `snprintf` into a buffer and writes it with `write` rather than calling `printf`.
+
+<Run title="6. Tail calls become jumps">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+// 1. A tail call: the recursive call is the very last thing the function
+//    does, so its frame has nothing left to do. GCC reuses the frame and
+//    turns the call into a jump, which makes the recursion a loop.
+__attribute__((noinline))
+static long sum_to(long n, long acc) {
+    if (n == 0) return acc;
+    return sum_to(n - 1, acc + n);
+}
+
+// 2. Tail calls between two different functions ("sibling calls") become
+//    plain jumps too.
+static int is_odd(unsigned long n);
+__attribute__((noinline)) static int is_even(unsigned long n) { return n == 0 ? 1 : is_odd(n - 1); }
+__attribute__((noinline)) static int is_odd(unsigned long n)  { return n == 0 ? 0 : is_even(n - 1); }
+
+// 3. Not a tail call: the addition waits for the call to return, and the
+//    volatile local needs a home in every frame. Each level keeps its frame.
+static uintptr_t lowest;
+__attribute__((noinline))
+static long keep(long n) {
+    volatile long here = n;
+    lowest = (uintptr_t)&here;
+    if (n == 0) return 0;
+    return keep(n - 1) + here;
+}
+
+int main(void) {
+    volatile long n = 10000000;               // ten million levels deep
+    printf("sum_to(10 million)  = %ld\n", sum_to(n, 0));
+    printf("is_even(10 million) = %d\n", is_even((unsigned long)n));
+    puts("ten million real frames would need hundreds of MB of stack, far past");
+    puts("the 8 MB limit, so both kinds of tail call must have become jumps");
+
+    volatile int top;
+    volatile long m = 1000;
+    long s = keep(m);
+    long used = (long)((uintptr_t)&top - lowest);
+    printf("\nkeep(1000)          = %ld\n", s);
+    printf("its 1000 frames used at least 16 KB of stack: %s\n", used >= 16000 ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+sum_to(10 million)  = 50000005000000
+is_even(10 million) = 1
+ten million real frames would need hundreds of MB of stack, far past
+the 8 MB limit, so both kinds of tail call must have become jumps
+
+keep(1000)          = 500500
+its 1000 frames used at least 16 KB of stack: yes
+```
+
+</Run>
+
+`sum_to` and the `is_even`/`is_odd` pair each go ten million levels deep. As real calls they'd need hundreds of megabytes of stack and crash like program 5; at `-O2` both finish because the tail calls were compiled to jumps. Build the same file with `-O0` and it dies with a segmentation fault. `keep` is not a tail call, because the addition and the `volatile` local still need the frame after the inner call returns, and its 1000 levels do use real stack. GCC is smart enough to rewrite a simple `n + f(n - 1)` into a loop as well, which is why `keep` uses a `volatile` local to stop it.
+
+<Run title="7. setjmp and longjmp save the registers the ABI protects">
+
+```c
+#include <setjmp.h>
+#include <stdio.h>
+
+// setjmp saves just enough of the CPU to resume here later: the stack
+// pointer, the frame pointer, the return address and the callee-saved
+// registers. longjmp puts them back, which throws away every frame
+// in between in one move.
+static jmp_buf escape;
+static int depth_reached;
+
+__attribute__((noinline)) static void deep(int n) {
+    if (n > 1000) return;              // never true; tells GCC the recursion can end
+    depth_reached = n;
+    if (n == 50) longjmp(escape, n);   // jump straight back to main
+    deep(n + 1);
+    puts("never printed: this frame was abandoned, not returned through");
+}
+
+int main(void) {
+    printf("a jmp_buf here is %zu bytes\n", sizeof(jmp_buf));
+    puts("the first 64 bytes are 8 saved registers:");
+    puts("  rbx, rbp, r12, r13, r14, r15, rsp and the return address");
+    puts("the rest is room for a saved signal mask, used by sigsetjmp\n");
+
+    volatile int tries = 0;            // volatile: must survive the longjmp
+    int got = setjmp(escape);
+    tries++;
+    if (got == 0) {
+        puts("setjmp returned 0: first time through, going deep");
+        deep(1);
+    } else {
+        printf("setjmp returned %d: we came back from depth %d\n", got, depth_reached);
+        printf("main ran the setjmp line %d times\n", tries);
+    }
+    return 0;
+}
+```
+
+```text
+a jmp_buf here is 200 bytes
+the first 64 bytes are 8 saved registers:
+  rbx, rbp, r12, r13, r14, r15, rsp and the return address
+the rest is room for a saved signal mask, used by sigsetjmp
+
+setjmp returned 0: first time through, going deep
+setjmp returned 50: we came back from depth 50
+main ran the setjmp line 2 times
+```
+
+</Run>
+
+`setjmp` stores what a function needs to resume: the callee-saved registers, the stack pointer and a return address. `longjmp` restores them, so execution continues from `setjmp` a second time with a different return value, and every frame between was abandoned, never returned through. That's why `tries` is `volatile`: a non-volatile local kept in a register might hold its value from the time of `setjmp`. The C++ equivalent, exceptions, unwinds frames one at a time and runs destructors; `longjmp` runs nothing, which is why mixing it with C++ objects is undefined.
+
+## <span class="sec-tag">Build it</span>A backtrace by hand
+
+The project for this module is to walk a stack by hand in gdb, which the theory section did step by step. This program does the same walk from inside a running program, measures each frame from the distance between two saved frame pointers, and checks the result against glibc's `backtrace()`, which reads the unwind tables instead of following `rbp`.
+
+<Run title="8. Project: a hand-written backtrace" flags="-O1 -fno-omit-frame-pointer -rdynamic -fno-inline -fno-optimize-sibling-calls">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// Project: walk the stack by hand, the way gdb's "bt" does when frame
+// pointers are on, then check the answer against glibc's backtrace().
+struct frame { void **fp; void *ret; };
+
+static const char *name_of(void *pc) {
+    Dl_info info;
+    return dladdr(pc, &info) && info.dli_sname ? info.dli_sname : "?";
+}
+
+__attribute__((noinline)) static void report(void) {
+    // 1. by hand: follow the saved-rbp chain
+    const char *mine[16];
+    int n = 0;
+    void **fp = __builtin_frame_address(0);
+    puts("by hand (frame-pointer chain)");
+    puts("  #  function        frame size");
+    while (fp && n < 16) {
+        void **up = (void **)fp[0];
+        const char *who = name_of(fp[1]);
+        mine[n] = who;
+        long size = up ? (long)((char *)up - (char *)fp) : 0;
+        printf("  %d  %-14s  %ld bytes\n", n, who, size);
+        n++;
+        if (strcmp(who, "main") == 0) break;
+        fp = up;
+    }
+
+    // 2. glibc: backtrace() reads the unwind tables instead
+    void *pcs[16];
+    int m = backtrace(pcs, 16);
+    puts("\nglibc backtrace() (unwind tables)");
+    int agree = 1;
+    for (int i = 1; i < m && i <= n; i++) {          // pcs[0] is report itself
+        const char *who = name_of(pcs[i]);
+        printf("  %d  %s\n", i - 1, who);
+        agree &= strcmp(who, mine[i - 1]) == 0;
+        if (strcmp(who, "main") == 0) break;
+    }
+    printf("\nthe two walks agree: %s\n", agree ? "yes" : "no");
+}
+
+__attribute__((noinline)) void parse(const char *s) {
+    char buf[100];                      // a big local makes a big frame
+    strncpy(buf, s, sizeof buf - 1);
+    buf[sizeof buf - 1] = 0;
+    report();
+    __asm__ volatile("" ::"r"(buf) : "memory");
+}
+__attribute__((noinline)) void load(const char *path) { parse(path); __asm__ volatile(""); }
+__attribute__((noinline)) void start(void) { load("config.txt"); __asm__ volatile(""); }
+
+int main(void) {
+    start();
+    return 0;
+}
+```
+
+```text
+by hand (frame-pointer chain)
+  #  function        frame size
+  0  parse           144 bytes
+  1  load            16 bytes
+  2  start           16 bytes
+  3  main            16 bytes
+
+glibc backtrace() (unwind tables)
+  0  parse
+  1  load
+  2  start
+  3  main
+
+the two walks agree: yes
+```
+
+</Run>
+
+Things to notice:
+
+- The two walks agree but work completely differently. The hand-written one trusts `rbp`; glibc's uses `.eh_frame`, the same tables C++ exceptions use, and would still work with `-fomit-frame-pointer`.
+- `parse` has a 100-byte buffer and its frame measures 144 bytes; the others measure 16, just a saved `rbp` and a return address, because at `-O1` they keep nothing in memory. The sizes are always multiples of 16.
+- `-fno-optimize-sibling-calls` matters. Without it, `load` would tail-call `parse` with a jump, and `load` would vanish from both backtraces. This is why crash reports from optimised builds sometimes skip a function you know was called.
+- `-fno-inline` keeps the small functions as real calls. Inlined functions have no frame of their own; debuggers recover them from DWARF debug information, not from the stack.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Under the System V x86-64 ABI, f(int a, double b, long c) is called. Where does c arrive?", o:["rdx","rsi","the stack","xmm1"], a:1, w:"Integer and floating-point arguments are counted separately. a takes the first integer register, rdi; b takes xmm0; c is the second integer argument, so it goes in rsi."},
+{q:"A function uses rbx for a loop counter. What must it do?", o:["Nothing, rbx is a scratch register","Save rbx on entry and restore it before returning, because rbx is callee-saved","Tell the caller in its prototype","Use only the low 32 bits"], a:1, w:"rbx, rbp and r12 to r15 are callee-saved. The caller is allowed to assume they survive the call, so a function that uses one must push the old value and pop it back."},
+{q:"With frame pointers on, what is at [rbp+8] inside a function?", o:["The first argument","The caller's saved rbp","The return address","The first local variable"], a:2, w:"The call pushed the return address, then the prologue pushed rbp and pointed rbp at it. So [rbp] is the saved rbp and [rbp+8] is the return address. Stack-passed arguments start at [rbp+16]."},
+{q:"A recursive function compiled at -O2 handles a depth of ten million without crashing, but the -O0 build segfaults. The most likely reason is:", o:["-O2 gives the program a bigger stack","The recursive call is a tail call, and -O2 turned it into a jump that reuses the frame","-O0 adds stack canaries that use the stack up","-O2 removes the recursion's base case"], a:1, w:"Tail-call optimisation is on at -O2 and off at -O0. With it, each level reuses one frame, so depth costs no stack. C doesn't require it, which makes relying on it risky."},
+{q:"Why does a leaf function at -O0 store locals below rsp without moving rsp first?", o:["It's a bug in -O0 code","System V reserves a 128-byte red zone below rsp that signal handlers and the kernel won't overwrite","Leaf functions have no locals","The locals are really in registers"], a:1, w:"The red zone lets a function that calls nothing skip the sub and add on rsp. Windows has no red zone, and kernels compile with -mno-red-zone because interrupts reuse the same stack."},
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Write max3 and avg in assembly
+
+Write `long max3(long a, long b, long c)` and `double avg(double x, double y)` in a top-level `__asm__` block, using only the registers the System V ABI gives you, and call them from C. Make sure negative numbers and ties work.
+
+<details>
+<summary>Show a solution</summary>
+
+`max3` starts with `a` and uses `cmovg`, a conditional move, to replace it whenever `b` or `c` is bigger, so there are no branches. `avg` adds the two doubles in `xmm0` and divides by 2.0, which it builds in `xmm1` by converting the integer 2.
+
+<Run title="max3 and avg in assembly">
+
+```c
+#include <stdio.h>
+
+// long max3(long a, long b, long c)   a=rdi, b=rsi, c=rdx -> rax
+// double avg(double x, double y)      x=xmm0, y=xmm1      -> xmm0
+__asm__(
+    ".text\n"
+    ".globl max3\n"
+    "max3:\n"
+    "  mov %rdi, %rax\n"        // best = a
+    "  cmp %rax, %rsi\n"
+    "  cmovg %rsi, %rax\n"      // if b > best, best = b
+    "  cmp %rax, %rdx\n"
+    "  cmovg %rdx, %rax\n"      // if c > best, best = c
+    "  ret\n"
+    ".globl avg\n"
+    "avg:\n"
+    "  addsd %xmm1, %xmm0\n"    // x + y
+    "  mov $2, %eax\n"
+    "  cvtsi2sd %eax, %xmm1\n"  // xmm1 = 2.0 (we may overwrite it: not callee-saved)
+    "  divsd %xmm1, %xmm0\n"
+    "  ret\n");
+
+long max3(long a, long b, long c);
+double avg(double x, double y);
+
+int main(void) {
+    printf("max3(4, 9, 2)    = %ld\n", max3(4, 9, 2));
+    printf("max3(-5, -1, -8) = %ld\n", max3(-5, -1, -8));
+    printf("max3(7, 7, 3)    = %ld\n", max3(7, 7, 3));
+    printf("avg(3.0, 4.0)    = %.2f\n", avg(3.0, 4.0));
+    printf("avg(-1.0, 2.5)   = %.2f\n", avg(-1.0, 2.5));
+    return 0;
+}
+```
+
+```text
+max3(4, 9, 2)    = 9
+max3(-5, -1, -8) = -1
+max3(7, 7, 3)    = 7
+avg(3.0, 4.0)    = 3.50
+avg(-1.0, 2.5)   = 0.75
+```
+
+</Run>
+
+Both functions touch only caller-saved registers (`rax`, `rdi`, `rsi`, `rdx`, `xmm0`, `xmm1`), so neither needs a prologue. Overwriting `xmm1`, which held `y`, is fine because every `xmm` register is caller-saved on System V. On Windows `xmm6` and up are callee-saved, so the same code would have to stay below them.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Who called me?
+
+Write a function that prints the name of its caller using `__builtin_return_address(0)`, and checks that the instruction just before the return address is a `call`. Call it from two functions and from `main`.
+
+<details>
+<summary>Show a solution</summary>
+
+A direct `call` on x86-64 is 5 bytes: the opcode `0xe8` and a 4-byte offset to the target. The return address points just past it, so the byte 5 before it is `0xe8`.
+
+<Run title="Who called me?" flags="-rdynamic">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+// Who called me? The return address points just past the call
+// instruction. A direct call on x86-64 is 5 bytes: opcode 0xe8 and a
+// 4-byte offset, so the byte 5 before the return address should be 0xe8.
+__attribute__((noinline)) static void who_called(void) {
+    unsigned char *ret = __builtin_return_address(0);
+    Dl_info info;
+    const char *name = dladdr(ret, &info) && info.dli_sname ? info.dli_sname : "?";
+    printf("called from %-8s  byte at ret-5 is 0x%02x (a call): %s\n",
+           name, ret[-5], ret[-5] == 0xe8 ? "yes" : "no");
+}
+
+__attribute__((noinline)) void alpha(void) { who_called(); __asm__ volatile(""); }
+__attribute__((noinline)) void beta(void)  { who_called(); __asm__ volatile(""); }
+
+int main(void) {
+    alpha();
+    beta();
+    who_called();
+    return 0;
+}
+```
+
+```text
+called from alpha     byte at ret-5 is 0xe8 (a call): yes
+called from beta      byte at ret-5 is 0xe8 (a call): yes
+called from main      byte at ret-5 is 0xe8 (a call): yes
+```
+
+</Run>
+
+`dladdr` finds the symbol whose address range contains the return address, which is the caller. `-rdynamic` puts `alpha`, `beta` and `main` in the dynamic symbol table so `dladdr` can see them. The check on `ret[-5]` would fail for an indirect call through a pointer, `call *%rax`, which is only 2 bytes, so a real tool decodes backwards more carefully.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A variadic sum of doubles
+
+Write `double sum(int count, ...)` that adds `count` doubles, and call it with a `float` among the arguments and with more than eight values. Explain why `va_arg(ap, float)` would be wrong.
+
+<details>
+<summary>Show a solution</summary>
+
+In a call to a variadic function the compiler doesn't know the parameter types past the `...`, so it applies the default argument promotions: `float` becomes `double`, and `char` and `short` become `int`. So a `float` arrives as a `double`, and `va_arg` must ask for `double`.
+
+<Run title="A variadic sum">
+
+```c
+#include <stdarg.h>
+#include <stdio.h>
+
+// A variadic function can't know the argument types from its prototype,
+// so C promotes them: float becomes double, char and short become int.
+// va_arg must ask for the promoted type.
+static double sum(int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    double total = 0;
+    for (int i = 0; i < count; i++)
+        total += va_arg(ap, double);      // va_arg(ap, float) would be wrong
+    va_end(ap);
+    return total;
+}
+
+int main(void) {
+    float f = 0.25f;
+    printf("sum of 3 doubles      = %.2f\n", sum(3, 1.0, 2.5, 4.0));
+    printf("sum with a float in   = %.2f   (0.25f arrived as a double)\n", sum(2, 1.0, f));
+    printf("sum of 10 values      = %.1f\n", sum(10, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0));
+    puts("the first 8 doubles came in xmm0..xmm7; the last 2 came on the stack");
+    return 0;
+}
+```
+
+```text
+sum of 3 doubles      = 7.50
+sum with a float in   = 1.25   (0.25f arrived as a double)
+sum of 10 values      = 55.0
+the first 8 doubles came in xmm0..xmm7; the last 2 came on the stack
+```
+
+</Run>
+
+The first eight doubles came in `xmm0` to `xmm7` and the last two on the stack. The callee doesn't know how many were in registers, so System V has the caller put the number of vector registers used in `al`, and the prologue of a variadic function saves all of them into a register save area that `va_arg` walks through. `va_arg(ap, float)` is undefined behaviour, and GCC warns that it will abort if reached.
+
+</details>
+</div>
