@@ -1,0 +1,912 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Errors and exceptions"
+track: p
+num: 8
+module: p8
+meta: C++ · Advanced · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "In C every function that can fail returns an error code, and every caller has to check it, pass it up and clean up by hand on the way. Forget one check and the program carries on with bad data. C++ gives you three better tools: exceptions, which jump straight to the code that can handle the problem and clean up everything in between; std::optional, for a value that may simply be missing; and std::expected from C++23, for a value or an explanation of why there isn't one. This lesson covers all three, the guarantees that make code safe when things go wrong, and ends with a config loader that reports errors each way."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Unwinding the stack
+
+<Fig name="p8-unwind" wide caption="parse_number finds bad input and throws. The exception leaves parse_number, parse_line and load_config without running the rest of their code, but on the way out every local object is destroyed in reverse order: the lock is released, the strings and vectors free their memory, the file is closed. The first catch that matches the type, here in main, handles it." />
+
+Three ideas carry this lesson:
+
+1. **An error should go to whoever can deal with it.** The function that discovers a problem rarely knows what to do about it: `parse_number` can't decide whether to show a dialog, use a default or give up. A `throw` sends the problem up the call stack to the nearest `catch` that wants it, without every function in between checking and forwarding a code.
+2. **Cleanup happens by itself, if objects own resources.** Leaving a function by an exception runs the destructors of everything that function built, so RAII types from C++ 3 never leak. Code written that way is *exception safe* almost for free; code with raw `new` and `fclose` isn't.
+3. **Not every failure is exceptional.** A key that isn't in a map, or a line of user input that doesn't parse, is an ordinary outcome. For those, return `std::optional` (maybe a value) or `std::expected` (a value or an error), and the caller handles it right there.
+
+## <span class="sec-tag">The theory</span>Three ways to report failure
+
+### throw, try and catch
+
+```cpp
+double parse_price(const std::string &s) {
+    std::size_t used = 0;
+    double v = std::stod(s, &used);          // throws std::invalid_argument on "abc"
+    if (used != s.size()) throw std::invalid_argument("trailing junk in " + s);
+    return v;
+}
+
+try {
+    total += parse_price(field);
+} catch (const std::invalid_argument &e) {
+    std::cerr << "skipping: " << e.what() << '\n';
+}
+```
+
+You can throw any type, but throw objects of classes derived from `std::exception` so callers can catch them generally and call `what()`. Always catch by `const &`: catching by value copies the exception and slices off the derived part.
+
+Handlers are tried in order and the first match wins, so put the most derived types first. `catch (...)` catches anything. Inside a handler, a bare `throw;` rethrows the same exception object unchanged.
+
+### The standard exception family
+
+`std::exception` sits at the top. Below it, `std::logic_error` (bugs the caller could have avoided: `invalid_argument`, `out_of_range`, `length_error`) and `std::runtime_error` (things that go wrong at run time: `range_error`, `overflow_error`, `system_error`). `std::bad_alloc` comes from a failed `new`. Your own exception types should derive from one of these, usually `std::runtime_error`, which stores the message for you.
+
+### Stack unwinding and destructors
+
+When an exception leaves a scope, the objects in that scope are destroyed in reverse order of construction. If no handler is found anywhere, `std::terminate` is called and the program ends. Two rules follow:
+
+- **Destructors must not throw.** If a destructor throws while another exception is already unwinding, there are two exceptions at once, and the program terminates. Destructors are `noexcept` by default.
+- **Constructors throw to fail.** If a constructor throws, the object never existed: its destructor won't run, but destructors of the members and bases already built do.
+
+### noexcept
+
+`void f() noexcept;` promises that `f` won't throw. If it does anyway, the program terminates instead of unwinding. The promise is useful to the caller and to the compiler: `std::vector` moves its elements when it grows only if their move constructor is `noexcept`, because a move that throws halfway would leave both the old and new blocks broken. Otherwise it copies, which is slower but safe. Mark move constructors, move assignment, `swap` and destructors `noexcept`.
+
+### Exception-safety guarantees
+
+Every operation should give one of these, and say which:
+
+- **No-throw**: it never fails. Destructors, `swap`, moves.
+- **Strong**: if it throws, nothing changed, as if it was never called. Often done by building the new state on the side and swapping it in.
+- **Basic**: if it throws, nothing leaks and every object is still valid, but values may have changed.
+
+Without at least the basic guarantee, code isn't exception safe.
+
+### std::optional and std::expected
+
+`std::optional<T>` holds a `T` or nothing. Test it like a bool, read it with `*opt` or `opt.value()`, or supply a fallback with `opt.value_or(x)`.
+
+`std::expected<T, E>` (C++23) holds either a `T` or an error of type `E`. Return a value normally; return a failure with `std::unexpected(error)`. The caller checks `if (r)` and reads `*r` or `r.error()`. Both types have `and_then`, `transform` and `or_else` (C++23), which chain steps so that the first failure skips the rest.
+
+Use exceptions for errors that are rare and that the caller can't handle locally; use `optional` when absence is normal and needs no explanation; use `expected` when the caller needs to know why it failed and will usually handle it straight away.
+
+<Callout kind="core">
+GCC, Clang and MSVC on 64-bit use <em>zero-cost</em> exceptions: a <code>try</code> block costs nothing at run time when nothing is thrown, with no flag checks and no extra instructions on the normal path. Instead the compiler writes <em>unwind tables</em> into the <code>.eh_frame</code> and <code>.gcc_except_table</code> sections, describing for each range of instructions which destructors to run and which handlers exist. A <code>throw</code> calls <code>__cxa_allocate_exception</code> and <code>__cxa_throw</code>, and the unwinder walks the stack using those tables, which is slow, often thousands of times slower than returning an error code. That's the trade: free when nothing goes wrong, expensive when something does. So exceptions suit rare failures, not ordinary control flow. Core 9 follows a throw through these tables in a debugger.
+</Callout>
+
+## <span class="sec-tag">The code</span>Failing well
+
+<Run title="1. throw and catch, and the standard exceptions" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+double parse_price(const std::string &s) {
+    std::size_t used = 0;
+    double v = std::stod(s, &used);            // throws invalid_argument or out_of_range
+    if (used != s.size()) throw std::invalid_argument("trailing junk in \"" + s + "\"");
+    if (v < 0) throw std::domain_error("negative price " + s);
+    return v;
+}
+
+int main() {
+    std::vector<std::string> fields{"120.50", "abc", "75", "1e999", "30kg", "-5", "12"};
+    double total = 0;
+    for (const auto &f : fields) {
+        try {
+            total += parse_price(f);
+            std::cout << "ok     " << f << '\n';
+        } catch (const std::out_of_range &) {        // more specific first
+            std::cout << "range  " << f << " is too big\n";
+        } catch (const std::invalid_argument &e) {
+            std::cout << "bad    " << e.what() << '\n';
+        } catch (const std::exception &e) {        // anything else from the standard family
+            std::cout << "other  " << e.what() << '\n';
+        }
+    }
+    std::cout << "total " << total << '\n';
+
+    std::vector<int> v{1, 2, 3};
+    try {
+        std::cout << v.at(7);
+    } catch (const std::out_of_range &e) {
+        std::cout << "vector says: " << e.what() << '\n';
+    }
+}
+```
+
+```text
+ok     120.50
+bad    stod
+ok     75
+range  1e999 is too big
+bad    trailing junk in "30kg"
+other  negative price -5
+ok     12
+total 207.5
+vector says: vector::_M_range_check: __n (which is 7) >= this->size() (which is 3)
+```
+
+</Run>
+
+`std::stod("abc")` throws `invalid_argument` and `"1e999"` throws `out_of_range` without us writing either check. The message from `std::stod` is just `stod`, which is why wrapping it with our own message is worth the trouble. Order matters: if `catch (const std::exception &)` came first, it would catch everything and the specific handlers would never run. GCC warns about that.
+
+<Run title="2. Stack unwinding runs the destructors" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+struct Noisy {
+    std::string name;
+    explicit Noisy(std::string n) : name(std::move(n)) { std::cout << "  make " << name << '\n'; }
+    ~Noisy() { std::cout << "  drop " << name << '\n'; }
+};
+
+void level3(int x) {
+    Noisy c("buffer in level3");
+    if (x > 2) throw std::runtime_error("x too big in level3");
+    std::cout << "  level3 finished\n";
+}
+
+void level2(int x) {
+    Noisy b("lock in level2");
+    level3(x);
+    std::cout << "  level2 finished\n";             // skipped when level3 throws
+}
+
+void level1(int x) {
+    Noisy a("file in level1");
+    try {
+        level2(x);
+    } catch (const std::exception &e) {
+        std::cout << "  level1 logs \"" << e.what() << "\" and rethrows\n";
+        throw;                                       // same exception, passed on up
+    }
+}
+
+int main() {
+    for (int x : {1, 5}) {
+        std::cout << "run with x = " << x << '\n';
+        try {
+            level1(x);
+            std::cout << "  all good\n";
+        } catch (const std::runtime_error &e) {
+            std::cout << "  main handles: " << e.what() << '\n';
+        }
+    }
+}
+```
+
+```text
+run with x = 1
+  make file in level1
+  make lock in level2
+  make buffer in level3
+  level3 finished
+  drop buffer in level3
+  level2 finished
+  drop lock in level2
+  drop file in level1
+  all good
+run with x = 5
+  make file in level1
+  make lock in level2
+  make buffer in level3
+  drop buffer in level3
+  drop lock in level2
+  level1 logs "x too big in level3" and rethrows
+  drop file in level1
+  main handles: x too big in level3
+```
+
+</Run>
+
+With `x = 5`, "level3 finished" and "level2 finished" never print, but every `Noisy` is dropped, innermost first. Notice the order: `level2`'s lock is dropped *before* `level1` logs, because the exception has already left `level2` when `level1`'s handler runs. `throw;` sends the same object onwards; `throw e;` would copy it and lose the type if `e` were a base-class reference.
+
+<Run title="3. Your own exception types" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+class AppError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;           // inherit the constructors
+};
+
+class ParseError : public AppError {
+public:
+    ParseError(int line, const std::string &msg)
+        : AppError("line " + std::to_string(line) + ": " + msg), line_(line) {}
+    int line() const noexcept { return line_; }
+private:
+    int line_;
+};
+
+class NetworkError : public AppError {
+public:
+    NetworkError(const std::string &host, int code)
+        : AppError(host + " answered " + std::to_string(code)), code_(code) {}
+    bool worth_retrying() const noexcept { return code_ >= 500; }
+private:
+    int code_;
+};
+
+void step(int which) {
+    switch (which) {
+    case 0: throw ParseError(14, "expected '=' after key");
+    case 1: throw NetworkError("api.example.com", 503);
+    case 2: throw NetworkError("api.example.com", 404);
+    case 3: throw std::bad_alloc();
+    }
+}
+
+int main() {
+    for (int i = 0; i < 4; ++i) {
+        try {
+            step(i);
+        } catch (const ParseError &e) {
+            std::cout << "fix the file at line " << e.line() << " (" << e.what() << ")\n";
+        } catch (const NetworkError &e) {
+            std::cout << e.what() << (e.worth_retrying() ? ", retrying later\n" : ", giving up\n");
+        } catch (const AppError &e) {
+            std::cout << "app error: " << e.what() << '\n';
+        } catch (const std::exception &e) {
+            std::cout << "not ours: " << e.what() << '\n';
+        }
+    }
+}
+```
+
+```text
+fix the file at line 14 (line 14: expected '=' after key)
+api.example.com answered 503, retrying later
+api.example.com answered 404, giving up
+not ours: std::bad_alloc
+```
+
+</Run>
+
+A small hierarchy lets callers choose how much detail they care about. Code that only wants to log can catch `AppError`; code that can retry can catch `NetworkError` and ask it. Each type carries the facts its handler needs, such as the line number, as real members rather than text inside the message. The last case shows `std::bad_alloc`, whose `what()` text comes from the library.
+
+<Run title="4. noexcept and why vector cares" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+int copies = 0, moves = 0;
+
+struct Safe {
+    std::string data = "payload";
+    Safe() = default;
+    Safe(const Safe &o) : data(o.data) { ++copies; }
+    Safe(Safe &&o) noexcept : data(std::move(o.data)) { ++moves; }     // promises not to throw
+};
+
+struct Risky {
+    std::string data = "payload";
+    Risky() = default;
+    Risky(const Risky &o) : data(o.data) { ++copies; }
+    Risky(Risky &&o) : data(std::move(o.data)) { ++moves; }            // no promise
+};
+
+void quick() noexcept {}
+void slow() {}
+
+template <typename T>
+void grow(const char *name) {
+    copies = moves = 0;
+    std::vector<T> v;
+    for (int i = 0; i < 100; ++i) v.emplace_back();
+    std::cout << name << ": " << copies << " copies, " << moves << " moves while growing\n";
+}
+
+int main() {
+    std::cout << std::boolalpha;
+    std::cout << "quick() noexcept? " << noexcept(quick()) << '\n';
+    std::cout << "slow() noexcept? " << noexcept(slow()) << '\n';
+    std::cout << "Safe move noexcept? " << std::is_nothrow_move_constructible_v<Safe> << '\n';
+    std::cout << "Risky move noexcept? " << std::is_nothrow_move_constructible_v<Risky> << '\n';
+    grow<Safe>("Safe ");
+    grow<Risky>("Risky");
+}
+```
+
+```text
+quick() noexcept? true
+slow() noexcept? false
+Safe move noexcept? true
+Risky move noexcept? false
+Safe : 0 copies, 127 moves while growing
+Risky: 127 copies, 0 moves while growing
+```
+
+</Run>
+
+The two types are identical except for one word, and growing a vector of `Risky` copies every element at every reallocation. `noexcept(expr)` is also an operator: it asks the compiler, at compile time, whether an expression is declared not to throw. `std::vector` uses that question (through `std::move_if_noexcept`) to keep its strong guarantee for `push_back`: if the move might throw partway through, it copies, so the old block stays intact.
+
+<Run title="5. Exception-safety guarantees" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+bool fail_on_third = false;
+
+std::string checked_name(const std::string &n, int index) {
+    if (fail_on_third && index == 2) throw std::runtime_error("bad name: " + n);
+    return n;
+}
+
+class Roster {
+public:
+    // Basic guarantee: no leaks, still valid, but may be half-updated
+    void add_all_basic(const std::vector<std::string> &names) {
+        for (int i = 0; i < static_cast<int>(names.size()); ++i)
+            people_.push_back(checked_name(names[static_cast<std::size_t>(i)], i));
+    }
+
+    // Strong guarantee: build a copy, then swap it in (swap can't throw)
+    void add_all_strong(const std::vector<std::string> &names) {
+        std::vector<std::string> next = people_;
+        for (int i = 0; i < static_cast<int>(names.size()); ++i)
+            next.push_back(checked_name(names[static_cast<std::size_t>(i)], i));
+        people_.swap(next);                            // no-throw guarantee
+    }
+
+    void show(const char *label) const {
+        std::cout << label << ':';
+        for (const auto &p : people_) std::cout << ' ' << p;
+        std::cout << " (" << people_.size() << ")\n";
+    }
+private:
+    std::vector<std::string> people_{"Anika"};
+};
+
+int main() {
+    std::vector<std::string> batch{"Bashir", "Chaity", "Dipu", "Esha"};
+    fail_on_third = true;
+
+    Roster a, b;
+    try { a.add_all_basic(batch); } catch (const std::exception &e) { std::cout << e.what() << '\n'; }
+    a.show("basic ");
+    try { b.add_all_strong(batch); } catch (const std::exception &e) { std::cout << e.what() << '\n'; }
+    b.show("strong");
+
+    fail_on_third = false;
+    b.add_all_strong(batch);
+    b.show("strong, no failure");
+}
+```
+
+```text
+bad name: Dipu
+basic : Anika Bashir Chaity (3)
+bad name: Dipu
+strong: Anika (1)
+strong, no failure: Anika Bashir Chaity Dipu Esha (5)
+```
+
+</Run>
+
+Both versions are exception safe: no memory leaks and both rosters are still valid. But after the failure, the basic version has two of the four new names in it, and the caller can't tell which. The strong version builds the whole result on the side and only commits with a `swap`, which can't fail, so a failure leaves the roster exactly as it was. The strong guarantee costs a copy; decide whether callers need it.
+
+<Run title="6. std::optional: maybe a value" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <map>
+#include <optional>
+#include <string>
+
+std::map<std::string, std::string> phone_book{{"Rina", "01711-000111"}, {"Tamal", "01811-222333"}};
+
+std::optional<std::string> phone_of(const std::string &name) {
+    auto it = phone_book.find(name);
+    if (it == phone_book.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<int> to_int(const std::string &s) {
+    try {
+        std::size_t used = 0;
+        int v = std::stoi(s, &used);
+        if (used == s.size()) return v;
+    } catch (const std::exception &) {}
+    return std::nullopt;
+}
+
+int main() {
+    for (const char *who : {"Rina", "Zubair"}) {
+        if (auto p = phone_of(who)) std::cout << who << ": " << *p << '\n';
+        else std::cout << who << ": not in the book\n";
+    }
+    std::cout << "Zubair, or the front desk: " << phone_of("Zubair").value_or("01999-000000") << '\n';
+
+    // C++23: transform and and_then chain steps; an empty optional skips the rest
+    for (const char *input : {"21", "seven", "40"}) {
+        auto doubled = to_int(input)
+                           .and_then([](int x) -> std::optional<int> { return x <= 30 ? std::optional(x) : std::nullopt; })
+                           .transform([](int x) { return x * 2; });
+        std::cout << input << " -> " << (doubled ? std::to_string(*doubled) : "nothing") << '\n';
+    }
+
+    std::optional<std::string> empty;
+    try {
+        std::cout << empty.value();               // value() checks and throws
+    } catch (const std::bad_optional_access &e) {
+        std::cout << "value() on an empty optional: " << e.what() << '\n';
+    }
+}
+```
+
+```text
+Rina: 01711-000111
+Zubair: not in the book
+Zubair, or the front desk: 01999-000000
+21 -> 42
+seven -> nothing
+40 -> nothing
+value() on an empty optional: bad optional access
+```
+
+</Run>
+
+The return type `std::optional<std::string>` tells every caller that the lookup can come back empty, and the code won't compile if they try to use it as a plain string. `if (auto p = …)` tests and names the result in one line. `*p` doesn't check, like a pointer; `value()` does. The chain in the second loop reads top to bottom: parse, keep it only if it's 30 or less, then double it, and stop quietly at the first step that gives nothing.
+
+<Run title="7. std::expected: a value or the reason why not" lang="cpp">
+
+```cpp
+#include <expected>
+#include <iostream>
+#include <string>
+
+enum class DateError { BadFormat, BadMonth, BadDay };
+
+const char *explain(DateError e) {
+    switch (e) {
+    case DateError::BadFormat: return "expected YYYY-MM-DD";
+    case DateError::BadMonth: return "month must be 1 to 12";
+    case DateError::BadDay: return "no such day in that month";
+    }
+    return "?";
+}
+
+struct Date { int y, m, d; };
+
+std::expected<Date, DateError> parse_date(const std::string &s) {
+    if (s.size() != 10 || s[4] != '-' || s[7] != '-') return std::unexpected(DateError::BadFormat);
+    for (std::size_t i : {0u, 1u, 2u, 3u, 5u, 6u, 8u, 9u})
+        if (s[i] < '0' || s[i] > '9') return std::unexpected(DateError::BadFormat);
+    Date dt{std::stoi(s.substr(0, 4)), std::stoi(s.substr(5, 2)), std::stoi(s.substr(8, 2))};
+    if (dt.m < 1 || dt.m > 12) return std::unexpected(DateError::BadMonth);
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    bool leap = (dt.y % 4 == 0 && dt.y % 100 != 0) || dt.y % 400 == 0;
+    int max = days[dt.m - 1] + (dt.m == 2 && leap ? 1 : 0);
+    if (dt.d < 1 || dt.d > max) return std::unexpected(DateError::BadDay);
+    return dt;
+}
+
+std::expected<int, DateError> day_of_year(const Date &dt) {
+    static const int before[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    bool leap = (dt.y % 4 == 0 && dt.y % 100 != 0) || dt.y % 400 == 0;
+    return before[dt.m - 1] + dt.d + (leap && dt.m > 2 ? 1 : 0);
+}
+
+int main() {
+    for (const char *s : {"2026-12-16", "2024-02-29", "2026-02-29", "2026-13-01", "16/12/2026"}) {
+        auto r = parse_date(s).and_then(day_of_year);       // stops at the first error
+        if (r) std::cout << s << " is day " << *r << " of the year\n";
+        else std::cout << s << ": " << explain(r.error()) << '\n';
+    }
+}
+```
+
+```text
+2026-12-16 is day 350 of the year
+2024-02-29 is day 60 of the year
+2026-02-29: no such day in that month
+2026-13-01: month must be 1 to 12
+16/12/2026: expected YYYY-MM-DD
+```
+
+</Run>
+
+`std::expected<Date, DateError>` puts the failure into the function's signature, like `optional`, but it also carries *why*. There's no hidden jump: the caller sees the error right where the call is. `and_then(day_of_year)` runs the next step only on success and passes any error along unchanged, so the loop handles every failure in one place. This style is common in code that can't use exceptions, such as games, embedded systems and code compiled with `-fno-exceptions`.
+
+## <span class="sec-tag">Build it</span>A config loader, three ways
+
+A program reads settings from a file of `key = value` lines. Lines can be blank, can be comments starting with `#`, and can be wrong. The same parser is wrapped three ways so you can compare them: one that throws on the first bad line, one that returns `std::optional` for a single lookup, and one that returns `std::expected` with every problem listed.
+
+<Run title="8. Project: a config loader with three error styles" lang="cpp" stdin="# server settings
+port = 8080
+host = localhost
+workers = four
+timeout = 30
+name
+debug = yes
+retries = 3">
+
+```cpp
+#include <charconv>
+#include <expected>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct ConfigError : std::runtime_error {
+    int line;
+    ConfigError(int l, const std::string &msg)
+        : std::runtime_error("line " + std::to_string(l) + ": " + msg), line(l) {}
+};
+
+std::string trim(const std::string &s) {
+    auto b = s.find_first_not_of(" \t\r");
+    if (b == std::string::npos) return "";
+    auto e = s.find_last_not_of(" \t\r");
+    return s.substr(b, e - b + 1);
+}
+
+struct Line { int number; std::string key, value; };
+
+// Shared parsing step: one line -> key and value, or an error message
+std::expected<Line, std::string> parse_line(int number, const std::string &raw) {
+    std::string t = trim(raw);
+    auto eq = t.find('=');
+    if (eq == std::string::npos) return std::unexpected("no '=' in \"" + t + "\"");
+    Line l{number, trim(t.substr(0, eq)), trim(t.substr(eq + 1))};
+    if (l.key.empty()) return std::unexpected("empty key");
+    return l;
+}
+
+using Settings = std::map<std::string, std::string>;
+
+// Style 1: exceptions. The first bad line stops everything.
+Settings load_or_throw(const std::vector<std::string> &lines) {
+    Settings s;
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+        std::string t = trim(lines[static_cast<std::size_t>(i)]);
+        if (t.empty() || t[0] == '#') continue;
+        auto l = parse_line(i + 1, t);
+        if (!l) throw ConfigError(i + 1, l.error());
+        s[l->key] = l->value;
+    }
+    return s;
+}
+
+// Style 2: optional. Look up one integer setting; missing or not a number gives nothing.
+std::optional<int> get_int(const Settings &s, const std::string &key) {
+    auto it = s.find(key);
+    if (it == s.end()) return std::nullopt;
+    int v = 0;
+    auto [end, ec] = std::from_chars(it->second.data(), it->second.data() + it->second.size(), v);
+    if (ec != std::errc{} || end != it->second.data() + it->second.size()) return std::nullopt;
+    return v;
+}
+
+// Style 3: expected. Read everything, keep the good lines, and report every problem.
+std::expected<Settings, std::vector<std::string>> load_all(const std::vector<std::string> &lines) {
+    Settings s;
+    std::vector<std::string> problems;
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+        std::string t = trim(lines[static_cast<std::size_t>(i)]);
+        if (t.empty() || t[0] == '#') continue;
+        if (auto l = parse_line(i + 1, t)) s[l->key] = l->value;
+        else problems.push_back("line " + std::to_string(i + 1) + ": " + l.error());
+    }
+    for (const char *k : {"port", "workers", "timeout", "retries"})
+        if (s.contains(k) && !get_int(s, k)) problems.push_back(std::string(k) + " is not a whole number: " + s[k]);
+    if (!problems.empty()) return std::unexpected(problems);
+    return s;
+}
+
+int main() {
+    std::vector<std::string> lines;
+    for (std::string l; std::getline(std::cin, l);) lines.push_back(l);
+
+    std::cout << "== 1. exceptions\n";
+    try {
+        Settings s = load_or_throw(lines);
+        std::cout << "loaded " << s.size() << " settings\n";
+    } catch (const ConfigError &e) {
+        std::cout << "stopped: " << e.what() << " (open the file at line " << e.line << ")\n";
+    }
+
+    std::cout << "== 2. optional lookups (on the lines that parse)\n";
+    Settings partial;
+    for (int i = 0; i < static_cast<int>(lines.size()); ++i)
+        if (auto l = parse_line(i + 1, lines[static_cast<std::size_t>(i)]); l && lines[static_cast<std::size_t>(i)][0] != '#')
+            partial[l->key] = l->value;
+    for (const char *k : {"port", "workers", "threads"})
+        std::cout << k << " = " << get_int(partial, k).value_or(-1)
+                  << (get_int(partial, k) ? "" : "  (missing or not a number, using -1)") << '\n';
+
+    std::cout << "== 3. expected, every problem at once\n";
+    if (auto all = load_all(lines)) {
+        std::cout << "config is clean\n";
+    } else {
+        std::cout << all.error().size() << " problems:\n";
+        for (const auto &p : all.error()) std::cout << "  " << p << '\n';
+    }
+}
+```
+
+```text
+== 1. exceptions
+stopped: line 6: no '=' in "name" (open the file at line 6)
+== 2. optional lookups (on the lines that parse)
+port = 8080
+workers = -1  (missing or not a number, using -1)
+threads = -1  (missing or not a number, using -1)
+== 3. expected, every problem at once
+2 problems:
+  line 6: no '=' in "name"
+  workers is not a whole number: four
+```
+
+</Run>
+
+Things to notice:
+
+- **Exceptions** suit a program that can't start without a valid config: stop at the first problem, say where it is, and let `main` decide what to do. Nothing between the throw and `main` had to check anything.
+- **optional** suits a single lookup with a sensible default. `get_int` doesn't say whether the key was missing or malformed, and here that's fine.
+- **expected** suits a validator that should list every problem in one go, the way a compiler reports all its errors instead of stopping at the first. Its error type here is a whole vector of messages.
+- `std::from_chars` is the fastest standard number parser, and it reports errors through a return code instead of throwing, so it fits naturally with `optional`.
+- Change the input to make it clean (fix `workers` and `name`) and run it again.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Why should you catch exceptions by const reference, as in catch (const std::exception &e)?", o:["It's faster to type","Catching by value copies the exception and slices off the derived part, so e.what() and the type are wrong","References can't be null","The standard forbids catching by value"], a:1, w:"Catch by const& and throw by value. A bare throw; inside a handler rethrows the original object."},
+{q:"What happens to local objects when an exception leaves a function?", o:["They leak","Their destructors run, in reverse order of construction","They're destroyed only if the exception is caught in that function","The program terminates"], a:1, w:"That's stack unwinding, and it's why RAII types make code exception safe."},
+{q:"Why does std::vector copy, rather than move, its elements when it grows, if their move constructor isn't noexcept?", o:["Moving is not allowed in vectors","To keep the strong guarantee: if a move threw halfway, both the old and new blocks would be damaged","Copying is faster","It's a bug in the standard library"], a:1, w:"Mark move constructors noexcept so containers can use them."},
+{q:"An operation fails partway and leaves the object valid but with some changes applied. Which guarantee is that?", o:["No-throw","Strong","Basic","None"], a:2, w:"Strong would mean no visible change at all, usually achieved by building on the side and swapping in."},
+{q:"When is std::expected<T, E> a better choice than throwing?", o:["Never","When failure is an ordinary outcome the caller will handle right away and needs to know the reason","Only for integers","When the error must cross many layers of code"], a:1, w:"Exceptions suit rare failures handled far away; optional suits absence without a reason; expected suits failure with a reason, handled close by."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A safe division calculator
+
+Read lines like `84 / 7`, `5 / 0` and `9 ^ 2`, and print each result. Write `divide` and the other operations so they throw a custom `MathError` for division by zero and an unknown operator, and let `std::stod` throw for bad numbers. One `try` block per line should report the problem and carry on with the next line.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a calculator that keeps going" lang="cpp" stdin="84 / 7
+5 / 0
+2.5 * 4
+9 ^ 2
+ten - 3
+100 - 58.5">
+
+```cpp
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+struct MathError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+double apply(double a, char op, double b) {
+    switch (op) {
+    case '+': return a + b;
+    case '-': return a - b;
+    case '*': return a * b;
+    case '/':
+        if (b == 0) throw MathError("division by zero");
+        return a / b;
+    }
+    throw MathError(std::string("unknown operator '") + op + "'");
+}
+
+int main() {
+    std::string line;
+    int ok = 0, failed = 0;
+    while (std::getline(std::cin, line)) {
+        std::istringstream in(line);
+        std::string a, b;
+        char op = 0;
+        in >> a >> op >> b;
+        try {
+            double r = apply(std::stod(a), op, std::stod(b));
+            std::cout << line << " = " << r << '\n';
+            ++ok;
+        } catch (const MathError &e) {
+            std::cout << line << ": maths problem, " << e.what() << '\n';
+            ++failed;
+        } catch (const std::invalid_argument &) {
+            std::cout << line << ": not a number\n";
+            ++failed;
+        }
+    }
+    std::cout << ok << " worked, " << failed << " failed\n";
+}
+```
+
+```text
+84 / 7 = 12
+5 / 0: maths problem, division by zero
+2.5 * 4 = 10
+9 ^ 2: maths problem, unknown operator '^'
+ten - 3: not a number
+100 - 58.5 = 41.5
+3 worked, 3 failed
+```
+
+</Run>
+
+The loop survives every bad line because each one gets its own `try`. `apply` doesn't need to know how errors are shown; it states the problem and throws. Note that the order of `std::stod(a)` and `std::stod(b)` inside the call isn't fixed by the language, so for a line where both numbers were bad, either could be the one that throws.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A bank transfer with the strong guarantee
+
+Write `transfer(from, to, amount)` between two `Account`s in a `std::map`. It should throw if either account doesn't exist, if the amount isn't positive, or if `from` doesn't have enough. Make it strong: after any failure, every balance must be exactly what it was. Show it with a few good and bad transfers.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="transfers that never half-happen" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+using Bank = std::map<std::string, long>;     // name -> balance in taka
+
+void transfer(Bank &bank, const std::string &from, const std::string &to, long amount) {
+    // Check everything first: nothing has changed yet, so throwing is harmless
+    if (amount <= 0) throw std::invalid_argument("amount must be positive");
+    auto f = bank.find(from), t = bank.find(to);
+    if (f == bank.end()) throw std::out_of_range("no account " + from);
+    if (t == bank.end()) throw std::out_of_range("no account " + to);
+    if (f == t) throw std::invalid_argument("same account");
+    if (f->second < amount) throw std::runtime_error(from + " has only " + std::to_string(f->second));
+    // Commit: two integer updates that can't throw
+    f->second -= amount;
+    t->second += amount;
+}
+
+void show(const Bank &b) {
+    long total = 0;
+    for (const auto &[name, bal] : b) { std::cout << name << '=' << bal << ' '; total += bal; }
+    std::cout << "(total " << total << ")\n";
+}
+
+int main() {
+    Bank bank{{"Farhan", 5000}, {"Gita", 1200}, {"Hasan", 0}};
+    show(bank);
+    struct T { const char *from, *to; long amt; };
+    for (T t : {T{"Farhan", "Hasan", 1500}, T{"Gita", "Hasan", 2000}, T{"Hasan", "Imran", 100},
+                T{"Gita", "Farhan", -50}, T{"Hasan", "Gita", 1500}}) {
+        try {
+            transfer(bank, t.from, t.to, t.amt);
+            std::cout << "sent " << t.amt << " from " << t.from << " to " << t.to << '\n';
+        } catch (const std::exception &e) {
+            std::cout << "refused: " << e.what() << '\n';
+        }
+    }
+    show(bank);
+}
+```
+
+```text
+Farhan=5000 Gita=1200 Hasan=0 (total 6200)
+sent 1500 from Farhan to Hasan
+refused: Gita has only 1200
+refused: no account Imran
+refused: amount must be positive
+sent 1500 from Hasan to Gita
+Farhan=3500 Gita=2700 Hasan=0 (total 6200)
+```
+
+</Run>
+
+The pattern is *check, then commit*. All the code that can throw runs before anything changes, and the commit is made only of operations that can't throw, so there's no moment where money has left one account and not arrived in the other. When the commit itself could throw, as with building a new string or vector, you build it on the side and `swap` it in, as in Run 5. The total never changes, which is the property a bank actually cares about.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>From error codes to expected
+
+A C-style function `int read_temp(const char *sensor, double *out)` returns 0 on success, -1 if the sensor is unknown and -2 if the reading is out of range. Wrap it in `std::expected<double, std::string> temperature(const std::string &)`, then use `and_then` and `transform` to convert to Fahrenheit and to refuse readings above a limit, printing one line per sensor.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="wrapping a C error code in expected" lang="cpp">
+
+```cpp
+#include <cstring>
+#include <expected>
+#include <iostream>
+#include <string>
+
+// The old C interface we've been given
+int read_temp(const char *sensor, double *out) {
+    if (std::strcmp(sensor, "kitchen") == 0) { *out = 31.5; return 0; }
+    if (std::strcmp(sensor, "freezer") == 0) { *out = -18.0; return 0; }
+    if (std::strcmp(sensor, "boiler") == 0)  { *out = 412.0; return -2; }
+    if (std::strcmp(sensor, "attic") == 0)   { *out = 44.0; return 0; }
+    return -1;
+}
+
+std::expected<double, std::string> temperature(const std::string &sensor) {
+    double v = 0;
+    switch (read_temp(sensor.c_str(), &v)) {
+    case 0: return v;
+    case -1: return std::unexpected("unknown sensor");
+    case -2: return std::unexpected("reading out of range");
+    default: return std::unexpected("unexpected error code");
+    }
+}
+
+std::expected<double, std::string> safe_limit(double c) {
+    if (c > 40) return std::unexpected("too hot: " + std::to_string(static_cast<int>(c)) + " C");
+    return c;
+}
+
+int main() {
+    for (const char *s : {"kitchen", "freezer", "attic", "boiler", "garage"}) {
+        auto f = temperature(s)
+                     .and_then(safe_limit)
+                     .transform([](double c) { return c * 9 / 5 + 32; });
+        std::cout << s << ": ";
+        if (f) std::cout << *f << " F\n";
+        else std::cout << "no reading (" << f.error() << ")\n";
+    }
+}
+```
+
+```text
+kitchen: 88.7 F
+freezer: -0.4 F
+attic: no reading (too hot: 44 C)
+boiler: no reading (reading out of range)
+garage: no reading (unknown sensor)
+```
+
+</Run>
+
+The wrapper is the only place that knows about the magic numbers -1 and -2; everything after it works with a clear `expected` and readable messages. `and_then` takes a function that can fail and returns another `expected`, while `transform` takes one that can't and just maps the value. Each sensor's failure is reported at its own line, not by a jump somewhere else, which makes this style easy to follow in a loop like this one.
+
+</details>
+</div>
