@@ -1,0 +1,924 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Modern C++: 17, 20 and 23"
+track: p
+num: 12
+module: p12
+meta: C++ · Advanced · about 100 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Every three years the standard adds features, and the last three releases changed how everyday C++ looks more than anything since C++11. Code that once took a loop, an output parameter and a comment now takes one line that says what it means. This lesson tours the parts you'll use daily: structured bindings, string_view and span, optional and variant, ranges and views, std::format, coroutines, modules, three-way comparison and deducing this, and ends by rebuilding the word-frequency report from C++ 7 with ranges and format."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Pipelines instead of loops
+
+<Fig name="p12-modern" wide caption="A ranges pipeline from this lesson. The view stores no data and does nothing until the for loop asks for an element; then each score flows through filter, transform and take one at a time. Below, the headline features of the three most recent standards, all covered in this lesson." />
+
+Three ideas carry this lesson:
+
+1. **Say what, not how.** `scores | views::filter(passed) | views::transform(grade) | views::take(3)` reads like the sentence that describes it. The loop, the counter and the early exit are still there, but the library writes them, and it doesn't make off-by-one mistakes.
+2. **Borrow, don't copy.** `std::string_view` and `std::span` are a pointer and a length: they let one function accept any text or any array without copying it or caring where it lives. The price is that you must make sure what they point at outlives them.
+3. **Let the type say what can happen.** `std::optional` says "maybe no value", `std::variant` says "exactly one of these types", `std::expected` (C++ 8) says "a value or an error". The compiler then makes callers deal with each case, where C code would rely on a comment and a special value like `-1`.
+
+## <span class="sec-tag">The theory</span>What changed, and what to use
+
+### C++17: smaller everyday wins
+
+- **Structured bindings** unpack a struct, pair, tuple or array into named variables: `auto [name, score] = entry;`. With `for (const auto &[key, value] : map)` the `.first` and `.second` noise disappears.
+- **`if` and `switch` with an initialiser**: `if (auto it = m.find(k); it != m.end())` keeps `it` scoped to the `if` and its `else`, so it can't leak into the rest of the function.
+- **`std::string_view`**: a read-only window onto characters owned by someone else. Pass it by value to any function that only reads text; a literal, a `std::string` or a piece of a buffer all convert to it without copying.
+- **`std::optional<T>`, `std::variant<Ts...>` and `std::any`**: vocabulary types for "maybe a T", "one of these" and "anything". `std::visit` calls the right function for whichever type a variant currently holds.
+- **Class template argument deduction**: `std::pair p{1, 2.5};` and `std::vector v{1, 2, 3};` without writing the template arguments.
+- Also: `std::filesystem` for paths and directories, parallel algorithms (C++ 13), `[[nodiscard]]`, inline variables and fold expressions (C++ 10).
+
+### C++20: the big one
+
+- **Ranges.** A *range* is anything with `begin()` and `end()`. The algorithms in `std::ranges` take the whole container instead of two iterators, and accept a *projection*: `ranges::sort(people, {}, &Person::age)` sorts by age without writing a comparison lambda.
+- **Views** are lazy, cheap-to-copy ranges that compute their elements on demand: `views::filter`, `transform`, `take`, `drop`, `reverse`, `iota`, `split`, `keys` and more. The `|` operator chains them. Nothing runs until something iterates, and nothing is stored in between.
+- **`std::span<T>`**: `string_view` for any contiguous sequence. `std::span<const int>` accepts a `vector<int>`, a `std::array`, a C array or a part of one.
+- **`std::format`**: Python-style `{}` placeholders, type-safe and checked at compile time, faster than `iostream` and safer than `printf`.
+- **Concepts** (C++ 10), **coroutines**, **modules**, **three-way comparison** `<=>`, designated initialisers, `consteval` and `constinit` (C++ 11), `contains` on maps and sets, `starts_with` and `ends_with` on strings, `std::erase_if` for every container.
+
+### C++23: rounding off
+
+- **`std::print` and `std::println`**: `std::format` that writes straight to the console. It's in GCC 14 and later; this site runs GCC 13, so the programs use `std::cout << std::format(...)` or a two-line `print` helper that does the same.
+- **`std::expected`** (C++ 8), **`std::generator`** for coroutines (GCC 14), **`std::mdspan`** for multi-dimensional views.
+- More views: `zip`, `enumerate`, `chunk`, `slide`, `chunk_by`, `join_with`, `cartesian_product`, and `ranges::to` to collect a view into a container (GCC 14).
+- **Deducing `this`**, explained below.
+
+### Coroutines
+
+A coroutine is a function that can stop part-way, hand back a value, and later carry on from where it stopped with its local variables intact. Any function whose body uses `co_yield`, `co_await` or `co_return` is one. The compiler moves its local variables into a heap-allocated *coroutine frame* so they survive while it's suspended, and returns to the caller an object that can resume it. Generators (produce a sequence lazily) and asynchronous I/O (wait for a network reply without blocking a thread) are the two big uses. The language supplies the mechanism but very few ready-made types: C++23 adds `std::generator`, and before that you write a small class yourself, as program 6 does, or use a library.
+
+### Modules
+
+Headers are pasted into every file that includes them, so a program with 500 files compiles `<iostream>` 500 times, and a macro in one header can break another. A module is compiled once and imported:
+
+```cpp
+// maths.cppm
+export module maths;
+export int square(int x) { return x * x; }
+int helper();                 // not exported: invisible to importers
+
+// main.cpp
+import maths;
+import std;                   // C++23: the whole standard library, in one fast import
+int main() { std::println("{}", square(7)); }
+```
+
+Modules need support from the build system as well as the compiler, because files must now be compiled in dependency order. GCC 14, Clang 17 and Visual Studio 2022 support them, with CMake 3.28 or later; `import std;` needs CMake 3.30. Most code you'll meet still uses headers, and the two mix freely, so this site's programs keep using `#include`.
+
+### Deducing this
+
+C++23 lets a member function take the object as an explicit first parameter, written `this Self &&self`. One template then covers the `const`, non-`const`, `&` and `&&` versions that used to be written out four times, and a lambda can call itself recursively:
+
+```cpp
+struct Grid {
+    std::vector<int> cells;
+    template <typename Self>
+    auto &at(this Self &&self, std::size_t i) { return self.cells[i]; }   // const and non-const in one
+};
+
+auto fact = [](this auto self, int n) -> long { return n <= 1 ? 1 : n * self(n - 1); };
+```
+
+It also replaces most uses of CRTP (C++ 10): a base class can find the derived type through `Self` without being a template. It needs GCC 14, Clang 18 or Visual Studio 2022 17.2, so the programs below don't use it.
+
+<Callout kind="core">
+None of this costs speed. A view is a small struct holding an iterator into the source and your lambdas; its iterator's <code>operator++</code> calls the filter's predicate in a loop, and with optimisation the whole pipeline is inlined into the same machine code as the hand-written loop. <code>std::format</code> parses the format string at compile time with a <code>consteval</code> constructor, the same technique as the C++ 10 project, so <code>std::format("{:d}", "text")</code> fails to compile rather than printing garbage. <code>std::string_view</code> is two words, a pointer and a length, passed in registers. A coroutine is the one feature with a run-time price: its frame is allocated with <code>operator new</code>, though compilers remove the allocation when they can see the coroutine's whole lifetime. Core 12 shows how to check the generated code for yourself.
+</Callout>
+
+## <span class="sec-tag">The code</span>Modern C++ in practice
+
+<Run title="1. Structured bindings and if with an initialiser" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <map>
+#include <string>
+#include <tuple>
+
+struct Reading {
+    std::string station;
+    double temp;
+    int humidity;
+};
+
+std::tuple<double, double, double> low_high_mean(const std::array<double, 7> &week) {
+    auto [lo, hi] = std::minmax_element(week.begin(), week.end());
+    double sum = 0;
+    for (double t : week) sum += t;
+    return {*lo, *hi, sum / 7};
+}
+
+int main() {
+    Reading r{"Sylhet", 24.5, 88};
+    auto [where, temp, hum] = r;                             // unpacks the three members
+    std::cout << where << ": " << temp << " C, " << hum << "%\n";
+
+    std::array<double, 7> week{31.0, 33.5, 29.0, 35.5, 34.0, 30.5, 32.0};
+    auto [lo, hi, mean] = low_high_mean(week);               // three results, no output parameters
+    std::cout << "week: low " << lo << ", high " << hi << ", mean " << mean << '\n';
+
+    std::map<std::string, int> rain{{"Sylhet", 4200}, {"Dhaka", 2100}, {"Rajshahi", 1500}};
+    for (const auto &[city, mm] : rain) std::cout << city << ' ' << mm << " mm\n";
+
+    // The variables declared in the if exist only inside the if and its else
+    if (auto [it, inserted] = rain.insert({"Dhaka", 9999}); !inserted)
+        std::cout << "Dhaka was already there with " << it->second << " mm\n";
+
+    switch (int band = r.humidity / 10; band) {
+    case 8: case 9: std::cout << "very humid\n"; break;
+    default: std::cout << "comfortable\n";
+    }
+}
+```
+
+```text
+Sylhet: 24.5 C, 88%
+week: low 29, high 35.5, mean 32.2143
+Dhaka 2100 mm
+Rajshahi 1500 mm
+Sylhet 4200 mm
+Dhaka was already there with 2100 mm
+very humid
+```
+
+</Run>
+
+`auto [where, temp, hum] = r` copies `r` into a hidden variable and gives names to its members; write `auto &[...]` to refer to the original instead. Returning a `std::tuple` (or better, a small named struct) and unpacking it replaces C's habit of passing pointers for extra results. `rain.insert` returns a pair of an iterator and a `bool`, and structured bindings name both in one line, inside an `if` that keeps them out of the rest of `main`.
+
+<Run title="2. string_view and span: borrow without copying" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// Accepts a literal, a std::string, or part of one, and never copies the text
+std::size_t count_words(std::string_view s) {
+    std::size_t n = 0;
+    bool in_word = false;
+    for (char c : s) {
+        bool letter = c != ' ' && c != '\n';
+        if (letter && !in_word) ++n;
+        in_word = letter;
+    }
+    return n;
+}
+
+std::string_view extension(std::string_view path) {
+    auto dot = path.rfind('.');
+    return dot == std::string_view::npos ? "" : path.substr(dot + 1);    // a window into path
+}
+
+// Accepts a vector, a std::array, a C array, or part of one
+double average(std::span<const int> xs) {
+    long sum = 0;
+    for (int x : xs) sum += x;
+    return xs.empty() ? 0.0 : static_cast<double>(sum) / static_cast<double>(xs.size());
+}
+
+void double_all(std::span<int> xs) {
+    for (int &x : xs) x *= 2;
+}
+
+int main() {
+    std::string line = "the quick brown fox jumps";
+    std::cout << count_words("hello world") << ' ' << count_words(line) << ' '
+              << count_words(std::string_view(line).substr(4, 11)) << '\n';
+    std::cout << extension("report.final.pdf") << " [" << extension("Makefile") << "]\n";
+
+    std::string_view sv = "   padded   ";
+    sv.remove_prefix(sv.find_first_not_of(' '));            // moves the start, copies nothing
+    sv.remove_suffix(sv.size() - sv.find_last_not_of(' ') - 1);
+    std::cout << '[' << sv << "] " << sv.size() << " chars\n";
+
+    std::vector<int> marks{78, 92, 65, 88, 71};
+    int raw[] = {10, 20, 30};
+    std::cout << average(marks) << ' ' << average(raw) << ' '
+              << average(std::span(marks).subspan(1, 3)) << '\n';
+    double_all(raw);
+    std::cout << raw[0] << ' ' << raw[1] << ' ' << raw[2] << '\n';
+
+    // A view must not outlive what it points at. This would dangle at the semicolon:
+    // std::string_view bad = std::string("temporary") + "!";
+}
+```
+
+```text
+2 5 2
+pdf []
+[padded] 6 chars
+78.8 20 81.6667
+20 40 60
+```
+
+</Run>
+
+`count_words(std::string_view(line).substr(4, 11))` counts the words in `"quick brown"` without making a new string: `substr` on a `string_view` returns another `string_view`, where `std::string::substr` would allocate. `average` takes `std::span<const int>`, so a vector, a C array and a slice of a vector all work with one function and no templates. The commented-out line is the trap: the temporary `std::string` is destroyed at the end of the statement, leaving the view pointing at freed memory. Use views for parameters, and be careful storing them.
+
+<Run title="3. optional and variant: types that say what can happen" lang="cpp">
+
+```cpp
+#include <cmath>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+// Combines several lambdas into one object with an overloaded operator()
+template <typename... Fs>
+struct overloaded : Fs... { using Fs::operator()...; };
+
+struct Circle { double r; };
+struct Rect { double w, h; };
+struct Triangle { double a, b, c; };
+using Shape = std::variant<Circle, Rect, Triangle>;
+
+double area(const Shape &s) {
+    return std::visit(overloaded{
+        [](const Circle &c) { return 3.14159265 * c.r * c.r; },
+        [](const Rect &r) { return r.w * r.h; },
+        [](const Triangle &t) {
+            double p = (t.a + t.b + t.c) / 2;                   // Heron's formula
+            return std::sqrt(p * (p - t.a) * (p - t.b) * (p - t.c));
+        },
+    }, s);
+}
+
+std::optional<int> find_mark(const std::vector<std::pair<std::string, int>> &marks, const std::string &who) {
+    for (const auto &[name, mark] : marks)
+        if (name == who) return mark;
+    return std::nullopt;                                        // "no value", not a magic -1
+}
+
+int main() {
+    std::vector<Shape> shapes{Circle{1.0}, Rect{3, 4}, Triangle{3, 4, 5}};
+    for (const auto &s : shapes) std::cout << "kind " << s.index() << ", area " << area(s) << '\n';
+    std::cout << "sizeof(Shape) = " << sizeof(Shape) << '\n';
+
+    Shape s = Rect{2, 5};
+    if (const Rect *r = std::get_if<Rect>(&s)) std::cout << "a " << r->w << " by " << r->h << " rectangle\n";
+    try {
+        std::cout << std::get<Circle>(s).r << '\n';
+    } catch (const std::bad_variant_access &) {
+        std::cout << "it isn't a circle\n";
+    }
+
+    std::vector<std::pair<std::string, int>> marks{{"Rafi", 72}, {"Nusrat", 91}};
+    for (std::string who : {"Nusrat", "Imran"}) {
+        if (auto m = find_mark(marks, who)) std::cout << who << ": " << *m << '\n';
+        else std::cout << who << ": not found, using " << find_mark(marks, who).value_or(0) << '\n';
+    }
+}
+```
+
+```text
+kind 0, area 3.14159
+kind 1, area 12
+kind 2, area 6
+sizeof(Shape) = 32
+a 2 by 5 rectangle
+it isn't a circle
+Nusrat: 91
+Imran: not found, using 0
+```
+
+</Run>
+
+A `variant` stores its largest member plus a small tag saying which one is live, all inside the object with no heap allocation: 24 bytes for a `Triangle` plus 8 for the tag and padding. `std::visit` with the `overloaded` helper is the modern alternative to the virtual functions of C++ 5 when the set of types is closed. Add a fourth shape to `Shape` and forget its lambda, and `area` stops compiling, which is exactly what you want. `std::get` on the wrong type throws; `std::get_if` returns a null pointer instead. `optional` converts to `bool` in the `if`, `*m` reads the value, and `value_or` supplies a default.
+
+<Run title="4. Ranges and views" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <iostream>
+#include <ranges>
+#include <string>
+#include <vector>
+
+namespace rv = std::views;
+namespace rg = std::ranges;
+
+struct Student {
+    std::string name;
+    int score;
+};
+
+int main() {
+    std::vector<int> scores{72, 38, 91, 55, 20, 64, 88};
+    auto grade = [](int s) { return s >= 80 ? 'A' : s >= 70 ? 'B' : s >= 55 ? 'C' : 'D'; };
+
+    int tested = 0;
+    auto top = scores
+             | rv::filter([&](int s) { ++tested; return s >= 40; })
+             | rv::transform(grade)
+             | rv::take(3);
+    std::cout << "pipeline built, " << tested << " scores tested so far\n";
+    for (char g : top) std::cout << g << ' ';
+    std::cout << "\ntested " << tested << " of " << scores.size() << " scores\n";
+
+    // Algorithms take the whole container, plus an optional projection
+    std::vector<Student> cls{{"Rafi", 72}, {"Nusrat", 91}, {"Tanvir", 55}, {"Ayesha", 88}};
+    rg::sort(cls, rg::greater{}, &Student::score);             // by score, highest first
+    for (const auto &s : cls) std::cout << s.name << ' ';
+    auto it = rg::find(cls, std::string{"Tanvir"}, &Student::name);
+    std::cout << "\nTanvir is at index " << (it - cls.begin()) << '\n';
+
+    for (int x : rv::iota(1, 20) | rv::filter([](int n) { return n % 3 == 0; }) | rv::reverse)
+        std::cout << x << ' ';
+    std::cout << '\n';
+
+    // C++23 views
+    std::vector<std::string> names{"Rafi", "Nusrat", "Tanvir"};
+    std::vector<int> ages{21, 23, 22};
+    for (auto [name, age] : rv::zip(names, ages)) std::cout << name << '=' << age << ' ';
+    std::cout << '\n';
+    for (auto [i, s] : rv::enumerate(scores | rv::take(3))) std::cout << i << ':' << s << ' ';
+    std::cout << '\n';
+    for (auto group : scores | rv::chunk(3)) {
+        std::cout << '[';
+        for (int s : group) std::cout << ' ' << s;
+        std::cout << " ] ";
+    }
+    std::cout << '\n';
+}
+```
+
+```text
+pipeline built, 0 scores tested so far
+B A C 
+tested 6 of 7 scores
+Nusrat Ayesha Rafi Tanvir 
+Tanvir is at index 3
+18 15 12 9 6 3 
+Rafi=21 Nusrat=23 Tanvir=22 
+0:72 1:38 2:91 
+[ 72 38 91 ] [ 55 20 64 ] [ 88 ]
+```
+
+</Run>
+
+The counter shows the laziness. Building `top` tests nothing; the `for` loop then pulls grades one at a time, and once `take(3)` has its three, iteration stops, so the last score is never tested at all. (The filter does look one step ahead, at 20 and 64, because moving the iterator past `C` means finding the next score that passes.) `&Student::score` as a projection means "compare by this member", so `rg::sort` needs no lambda. `rv::iota(1, 20)` is the numbers 1 to 19, generated on demand. `zip` walks two ranges side by side, `enumerate` adds an index, and `chunk` splits into groups, with the last group shorter.
+
+<Run title="5. std::format: type-safe formatting" lang="cpp">
+
+```cpp
+#include <format>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct Money { long paisa; };            // 100 paisa to the taka
+
+// Teach format about Money, reusing the string formatter's width and alignment
+template <>
+struct std::formatter<Money> : std::formatter<std::string> {
+    auto format(const Money &m, std::format_context &ctx) const {
+        std::string s = std::format("Tk {}.{:02}", m.paisa / 100, m.paisa % 100);
+        return std::formatter<std::string>::format(s, ctx);
+    }
+};
+
+// std::print(fmt, args...) is C++23 and needs GCC 14; this does the same job on GCC 13
+template <typename... Args>
+void print(std::format_string<Args...> fmt, Args &&...args) {
+    std::cout << std::format(fmt, std::forward<Args>(args)...);
+}
+
+int main() {
+    std::cout << std::format("{} has {} students, average {:.1f}\n", "Class 9B", 42, 71.4567);
+    print("[{:<10}] [{:>10}] [{:^10}] [{:*^10}]\n", "left", "right", "centre", "star");
+    print("{:d} {:x} {:X} {:o} {:b} {:#x} {:08.3f} {:+d}\n", 255, 255, 255, 255, 5, 255, 3.14159, 7);
+    print("{1} before {0}, then {0} again\n", "first", "second");
+    print("{:e} {:.3g} [{:8.2f}]\n", 1234567.0, 0.000123456, 2.5);
+
+    std::vector<std::pair<std::string, Money>> bill{
+        {"Rice, 5 kg", {45000}}, {"Lentils", {13550}}, {"Oil, 1 L", {18900}}};
+    long total = 0;
+    for (const auto &[item, cost] : bill) {
+        print("{:<12}{:>12}\n", item, cost);
+        total += cost.paisa;
+    }
+    print("{:<12}{:>12}\n", "Total", Money{total});
+
+    std::string cell = std::format("{:>6}", 42);     // into a string, no stream needed
+    std::cout << '[' << cell << "] is " << cell.size() << " chars\n";
+    // std::format("{:d}", "text");                    // won't compile: checked at compile time
+}
+```
+
+```text
+Class 9B has 42 students, average 71.5
+[left      ] [     right] [  centre  ] [***star***]
+255 ff FF 377 101 0xff 0003.142 +7
+second before first, then first again
+1.234567e+06 0.000123 [    2.50]
+Rice, 5 kg     Tk 450.00
+Lentils        Tk 135.50
+Oil, 1 L       Tk 189.00
+Total          Tk 774.50
+[    42] is 6 chars
+```
+
+</Run>
+
+A format string is a template for the output: `{}` takes the next argument, `{1}` takes a numbered one, and what follows the colon is a spec of fill, alignment, sign, width, precision and type. The specs are close to `printf`'s, but the argument types are known, so there's no `%ld` versus `%d` to get wrong and nothing to overflow. The `formatter<Money>` specialisation is how your own types join in; inheriting from `formatter<std::string>` gives it the same `{:>12}` support for free. The format string is checked when the program is compiled: uncomment the last line and the build fails.
+
+<Run title="6. Coroutines: a generator written by hand" lang="cpp">
+
+```cpp
+#include <coroutine>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <utility>
+
+// A minimal generator. C++23's std::generator (GCC 14) is a complete version of this.
+template <typename T>
+class Generator {
+public:
+    struct promise_type {
+        T current{};
+        Generator get_return_object() {
+            return Generator{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }   // don't start until asked
+        std::suspend_always final_suspend() noexcept { return {}; }
+        std::suspend_always yield_value(T v) { current = std::move(v); return {}; }
+        void return_void() {}
+        void unhandled_exception() { std::terminate(); }
+    };
+
+    explicit Generator(std::coroutine_handle<promise_type> h) : h_(h) {}
+    Generator(Generator &&o) noexcept : h_(std::exchange(o.h_, {})) {}
+    Generator(const Generator &) = delete;
+    ~Generator() { if (h_) h_.destroy(); }                                // frees the frame
+
+    bool next() { h_.resume(); return !h_.done(); }    // run to the next co_yield
+    const T &value() const { return h_.promise().current; }
+
+private:
+    std::coroutine_handle<promise_type> h_;
+};
+
+Generator<std::uint64_t> fibonacci() {
+    std::uint64_t a = 0, b = 1;
+    for (;;) {                          // endless, but it only runs when someone asks
+        co_yield a;
+        a = std::exchange(b, a + b);
+    }
+}
+
+Generator<int> countdown(int from) {
+    std::cout << "  (countdown starts)\n";
+    for (int i = from; i > 0; --i) co_yield i;
+    std::cout << "  (countdown ends)\n";
+}
+
+int main() {
+    auto fib = fibonacci();
+    for (int i = 0; i < 12 && fib.next(); ++i) std::cout << fib.value() << ' ';
+    std::cout << '\n';
+
+    auto c = countdown(3);
+    std::cout << "created, but nothing has run yet\n";
+    while (c.next()) std::cout << c.value() << '\n';
+    std::cout << "done\n";
+}
+```
+
+```text
+0 1 1 2 3 5 8 13 21 34 55 89 
+created, but nothing has run yet
+  (countdown starts)
+3
+2
+1
+  (countdown ends)
+done
+```
+
+</Run>
+
+`fibonacci` contains an infinite loop and still finishes, because it's a coroutine: each `co_yield` suspends it, saving `a` and `b` in its frame, and it only runs again when `next()` resumes it. `countdown`'s output shows the order: creating it runs nothing (that's `initial_suspend` returning `suspend_always`), each `next()` runs to the next `co_yield`, and the last `next()` runs off the end. The `promise_type` is the hook the compiler looks for; it decides what `co_yield` does with the value. Writing it once per program is tedious, which is why libraries, and now the standard, provide it.
+
+<Run title="7. Smaller conveniences: <=>, designated initialisers and friends" lang="cpp">
+
+```cpp
+#include <compare>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+struct Version {
+    int major = 0, minor = 0, patch = 0;
+    auto operator<=>(const Version &) const = default;     // all six comparisons, member by member
+};
+
+struct Options {
+    int width = 80;
+    bool colour = true;
+    std::string theme = "dark";
+};
+
+enum class Level { debug, info, warning, error };
+
+const char *name(Level l) {
+    using enum Level;                                       // C++20: no Level:: needed below
+    switch (l) {
+    case debug: return "debug";
+    case info: return "info";
+    case warning: return "warning";
+    case error: return "error";
+    }
+    return "?";
+}
+
+int main() {
+    Version a{1, 4, 2}, b{1, 10, 0};
+    std::cout << std::boolalpha << (a < b) << ' ' << (a == Version{1, 4, 2}) << ' ' << (b >= a) << '\n';
+    auto order = a <=> b;
+    std::cout << (order < 0 ? "a is older" : order > 0 ? "a is newer" : "same version") << '\n';
+    std::set<Version> releases{{2, 0, 0}, {1, 10, 0}, {1, 4, 2}, {1, 4, 10}};
+    for (const auto &v : releases) std::cout << v.major << '.' << v.minor << '.' << v.patch << ' ';
+    std::cout << '\n';
+
+    Options o{.width = 120, .theme = "light"};               // name the members you set
+    std::cout << o.width << ' ' << o.colour << ' ' << o.theme << '\n';
+
+    std::map<std::string, int> stock{{"pens", 40}, {"ink", 0}, {"paper", 500}};
+    std::cout << stock.contains("ink") << ' ' << stock.contains("glue") << '\n';
+    std::string file = "lesson-12.mdx";
+    std::cout << file.starts_with("lesson") << ' ' << file.ends_with(".md") << '\n';
+
+    std::vector<int> v{5, 0, 3, 0, 0, 8};
+    auto removed = std::erase(v, 0);                         // replaces the erase-remove idiom
+    std::erase_if(stock, [](const auto &kv) { return kv.second == 0; });
+    std::cout << removed << " zeros removed, " << v.size() << " left; " << stock.size() << " items in stock\n";
+    std::cout << name(Level::warning) << '\n';
+}
+```
+
+```text
+true true true
+a is older
+1.4.2 1.4.10 1.10.0 2.0.0 
+120 true light
+true false
+true false
+3 zeros removed, 3 left; 2 items in stock
+warning
+```
+
+</Run>
+
+One defaulted `operator<=>` gives `Version` all six comparison operators, comparing `major`, then `minor`, then `patch`, which is exactly version ordering, so it works as a `std::set` key with no more code. The result of `<=>` is compared with `0`: less than means "before". Designated initialisers name the members you set and leave the rest at their defaults; they must follow declaration order. `contains`, `starts_with` and `std::erase` each replace a small idiom that people regularly got wrong.
+
+## <span class="sec-tag">Build it</span>The word-frequency report, rebuilt
+
+C++ 7 built a word-frequency report with containers, iterators and hand-written loops. Here is the same report with the tools of this lesson: `chunk_by` splits the text into words, views clean and count them, projections replace comparison lambdas, and `std::format` lays out the table. The output matches C++ 7 line for line, apart from the numbered ranking.
+
+<Run title="8. Project: word frequencies with ranges and format" lang="cpp" stdin="The river is wide and the river is deep. A boat crossed the river at dawn, and the boatman sang. The song was old; the river was older. Rivers remember every boat, every song, every dawn.">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <format>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace rv = std::views;
+namespace rg = std::ranges;
+
+template <typename... Args>
+void print(std::format_string<Args...> fmt, Args &&...args) {     // std::print from GCC 14
+    std::cout << std::format(fmt, std::forward<Args>(args)...);
+}
+
+int main() {
+    const std::string text{std::istreambuf_iterator<char>(std::cin), {}};
+
+    auto is_word_char = [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '\''; };
+    auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+
+    // Split into runs of word characters and runs of everything else, keep the words
+    std::map<std::string, int> count;                              // sorted by word
+    for (auto run : text | rv::chunk_by([&](char a, char b) { return is_word_char(a) == is_word_char(b); })
+                         | rv::filter([&](auto r) { return is_word_char(r.front()); })) {
+        std::string word;
+        for (char c : run | rv::transform(lower)) word += c;
+        ++count[word];
+    }
+
+    int total = 0;
+    for (int n : count | rv::values) total += n;
+
+    // Highest count first; stable_sort keeps the map's alphabetical order within a count
+    std::vector<std::pair<std::string, int>> ranked(count.begin(), count.end());
+    rg::stable_sort(ranked, rg::greater{}, &std::pair<std::string, int>::second);
+
+    print("{} words, {} different\n\nTop 5:\n", total, count.size());
+    for (auto [i, entry] : rv::enumerate(ranked | rv::take(5))) {
+        const auto &[word, n] = entry;
+        print("{}. {:>7} {:#<{}} {}\n", i + 1, word, "", n, n);
+    }
+
+    auto once = ranked | rv::filter([](const auto &p) { return p.second == 1; }) | rv::keys;
+    print("\nUsed once ({}):", rg::distance(once));
+    for (const auto &w : once) print(" {}", w);
+
+    auto longest = rg::max(count | rv::keys, {}, [](const std::string &w) { return w.size(); });
+    print("\nLongest word: {}\n", longest);
+
+    std::array<int, 26> letters{};
+    auto is_az = [](char c) { return c >= 'a' && c <= 'z'; };
+    for (const auto &[word, n] : count)                            // each word's letters, n times over
+        for (char c : word | rv::filter(is_az)) letters[static_cast<std::size_t>(c - 'a')] += n;
+
+    std::vector<int> order(26);
+    rg::copy(rv::iota(0, 26), order.begin());
+    rg::stable_sort(order, rg::greater{}, [&](int i) { return letters[static_cast<std::size_t>(i)]; });
+    print("\nCommonest letters:");
+    for (int i : order | rv::take(5)) print(" {}={}", static_cast<char>('a' + i), letters[static_cast<std::size_t>(i)]);
+    print("\n");
+}
+```
+
+```text
+36 words, 20 different
+
+Top 5:
+1.     the ###### 6
+2.   river #### 4
+3.   every ### 3
+4.     and ## 2
+5.    boat ## 2
+
+Used once (11): a at boatman crossed deep old older remember rivers sang wide
+Longest word: remember
+
+Commonest letters: e=25 r=17 a=13 s=10 t=10
+```
+
+</Run>
+
+Things to notice:
+
+- **`chunk_by` replaces the reading loop.** It groups neighbouring characters while the predicate holds, so the text becomes alternating runs of letters and non-letters; the filter keeps the letter runs. Unlike `std::cin >> word`, it also splits `"dawn,and"` correctly if a space is missing.
+- **Projections replace lambdas.** `rg::stable_sort(ranked, rg::greater{}, &pair::second)` says "sort by the count, highest first" directly. Because the `map` was already alphabetical and the sort is stable, ties come out alphabetically with no second comparison.
+- **Views chain into new questions cheaply.** `once` is a view over `ranked`, so counting and printing it costs no copies; `rv::keys` picks the first member of each pair; `rg::max` with a projection finds the longest word.
+- **Format does the layout.** `{:#<{}}` fills an empty string with `#` to a width taken from the next argument, which draws the bar without building a temporary string.
+- Compare the program with C++ 7's version: about the same length, but each line now says what it does rather than how.
+
+## Check yourself
+
+<Quiz q={[
+{q:"auto top = v | views::filter(f) | views::transform(g); What has happened after this line runs?", o:["f and g have been called on every element","A new vector holding the results has been built","Nothing has been computed yet: top is a lazy view that calls f and g as it's iterated","v has been modified in place"], a:2, w:"Views compute on demand. That's why they can work on infinite ranges like views::iota(0) and stop early with take."},
+{q:"Which function signature accepts a std::vector<int>, a std::array<int, 5> and an int[10] without copying and without being a template?", o:["void f(std::vector<int> v)","void f(const int *p)","void f(std::span<const int> xs)","void f(std::string_view s)"], a:2, w:"std::span carries a pointer and a length, so unlike a raw pointer it knows how many elements there are."},
+{q:"std::string_view name = get_user().name; where get_user() returns a User by value. What's wrong?", o:["Nothing","string_view can't be built from a std::string","The User temporary and its name are destroyed at the end of the statement, so name points at freed memory","It copies the string, which is slow"], a:2, w:"A view doesn't own anything. Keep a std::string when the data must outlive the expression that produced it."},
+{q:"You add a fourth type to a std::variant used with std::visit and an overloaded set of three lambdas. What happens?", o:["The fourth type is silently ignored","The visit call fails to compile until you handle it","It throws std::bad_variant_access at run time","It calls the first lambda"], a:1, w:"visit must be able to call the visitor for every alternative, so the compiler checks that the cases are complete."},
+{q:"What does a function need for the compiler to treat it as a coroutine?", o:["The coroutine keyword before its name","A return type of std::coroutine_handle","A body that uses co_yield, co_await or co_return","To be declared async"], a:2, w:"The return type then has to provide a promise_type, which tells the compiler what those keywords do."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A CSV line splitter with string_view
+
+Write `std::vector<std::string_view> split(std::string_view line, char sep)` that returns views into the original line, with no copies. Use it to read lines of `name,district,marks`, skip a header line, and print each student and the total and average of the marks column. Convert numbers with `std::from_chars`, which works directly on a `string_view` and doesn't throw.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Splitting CSV lines into views" lang="cpp" stdin="name,district,marks
+Rafi,Khulna,72
+Nusrat,Barishal,91
+Tanvir,Rangpur,55
+Ayesha,Sylhet,88">
+
+```cpp
+#include <charconv>
+#include <format>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+std::vector<std::string_view> split(std::string_view line, char sep) {
+    std::vector<std::string_view> parts;
+    while (true) {
+        auto pos = line.find(sep);
+        parts.push_back(line.substr(0, pos));       // a window, not a copy
+        if (pos == std::string_view::npos) break;
+        line.remove_prefix(pos + 1);
+    }
+    return parts;
+}
+
+int to_int(std::string_view s) {
+    int value = 0;
+    auto [end, err] = std::from_chars(s.data(), s.data() + s.size(), value);
+    return err == std::errc{} && end == s.data() + s.size() ? value : -1;
+}
+
+int main() {
+    std::string line;
+    std::getline(std::cin, line);                   // header
+    int total = 0, count = 0;
+    while (std::getline(std::cin, line)) {          // line owns the text; views into it are used before it changes
+        auto f = split(line, ',');
+        if (f.size() != 3) continue;
+        int marks = to_int(f[2]);
+        std::cout << std::format("{:<8} {:<10} {:>3}\n", f[0], f[1], marks);
+        total += marks;
+        ++count;
+    }
+    std::cout << std::format("{} students, total {}, average {:.2f}\n", count, total, count ? double(total) / count : 0.0);
+}
+```
+
+```text
+Rafi     Khulna      72
+Nusrat   Barishal    91
+Tanvir   Rangpur     55
+Ayesha   Sylhet      88
+4 students, total 306, average 76.50
+```
+
+</Run>
+
+The comment on the `while` is the important line: the views in `f` point into `line`, which `getline` overwrites on the next pass. Using them within the same pass is safe; storing them in a vector that outlives the loop would not be. `std::from_chars` is the fastest standard way to parse a number: no locale, no exceptions, no allocation, and it reports where it stopped, so `"7x"` is detected as bad input.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An event log with variant
+
+A shop's log holds three kinds of event: `Login{user}`, `Purchase{user, paisa}` and `Logout{user, minutes}`. Store them in one `std::vector<std::variant<...>>`, then use `std::visit` to print each event and to total the sales and the minutes spent per user. Make sure adding a fourth event type would stop the program compiling until it's handled.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A log of different event types in one vector" lang="cpp">
+
+```cpp
+#include <format>
+#include <iostream>
+#include <map>
+#include <string>
+#include <variant>
+#include <vector>
+
+template <typename... Fs>
+struct overloaded : Fs... { using Fs::operator()...; };
+
+struct Login { std::string user; };
+struct Purchase { std::string user; long paisa; };
+struct Logout { std::string user; int minutes; };
+using Event = std::variant<Login, Purchase, Logout>;
+
+int main() {
+    std::vector<Event> log{
+        Login{"rafi"}, Login{"nusrat"}, Purchase{"rafi", 45000}, Purchase{"nusrat", 12050},
+        Purchase{"rafi", 9900}, Logout{"rafi", 14}, Logout{"nusrat", 6}};
+
+    std::map<std::string, long> spent;
+    std::map<std::string, int> minutes;
+    for (const Event &e : log) {
+        std::visit(overloaded{
+            [&](const Login &l) { std::cout << std::format("{:<7} logs in\n", l.user); },
+            [&](const Purchase &p) {
+                std::cout << std::format("{:<7} buys Tk {}.{:02}\n", p.user, p.paisa / 100, p.paisa % 100);
+                spent[p.user] += p.paisa;
+            },
+            [&](const Logout &o) {
+                std::cout << std::format("{:<7} logs out after {} min\n", o.user, o.minutes);
+                minutes[o.user] += o.minutes;
+            },
+        }, e);
+    }
+
+    std::cout << "\nuser     spent       minutes\n";
+    for (const auto &[user, paisa] : spent)
+        std::cout << std::format("{:<8} Tk {:>7.2f} {:>6}\n", user, paisa / 100.0, minutes[user]);
+    std::cout << std::format("{} events, sizeof(Event) = {}\n", log.size(), sizeof(Event));
+}
+```
+
+```text
+rafi    logs in
+nusrat  logs in
+rafi    buys Tk 450.00
+nusrat  buys Tk 120.50
+rafi    buys Tk 99.00
+rafi    logs out after 14 min
+nusrat  logs out after 6 min
+
+user     spent       minutes
+nusrat   Tk  120.50      6
+rafi     Tk  549.00     14
+7 events, sizeof(Event) = 48
+```
+
+</Run>
+
+Each event is stored inline in the vector, with no pointers and no virtual functions, so the whole log is one contiguous block. Every lambda must exist for `visit` to compile: delete the `Logout` lambda and the error points straight at the missing case. Compare this with C++ 5's class hierarchy: a variant suits a fixed set of types that many functions process, and virtual functions suit an open set of types that share a few operations.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Two weeks of temperatures with views
+
+Given 14 daily maximum temperatures, use views to print: each day's name and temperature with `zip` (cycle the day names with `views::repeat` or index them), a 3-day moving average with `views::slide`, the hottest day of each week with `views::chunk`, and the first day above 35 °C with `ranges::find_if`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Moving averages and weekly peaks with views" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <format>
+#include <iostream>
+#include <numeric>
+#include <ranges>
+#include <string_view>
+#include <vector>
+
+namespace rv = std::views;
+namespace rg = std::ranges;
+
+int main() {
+    const std::array<std::string_view, 7> day_names{"Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri"};
+    const std::vector<double> temps{31.5, 33.0, 34.5, 36.0, 35.5, 32.0, 30.5,
+                                    29.5, 31.0, 33.5, 35.0, 37.5, 36.5, 34.0};
+
+    auto names = rv::iota(0, 14) | rv::transform([&](int i) { return day_names[static_cast<std::size_t>(i % 7)]; });
+    for (auto [i, pair] : rv::enumerate(rv::zip(names, temps))) {
+        auto [name, t] = pair;
+        std::cout << std::format("{}{}:{:5.1f}", i % 7 == 0 ? "" : "  ", name, t);
+        if (i % 7 == 6) std::cout << '\n';
+    }
+
+    std::cout << "3-day average:";
+    for (auto window : temps | rv::slide(3))
+        std::cout << std::format(" {:.1f}", std::accumulate(window.begin(), window.end(), 0.0) / 3);
+    std::cout << '\n';
+
+    for (auto [week, days] : rv::enumerate(temps | rv::chunk(7))) {
+        auto hottest = rg::max_element(days);
+        auto index = rg::distance(days.begin(), hottest);
+        std::cout << std::format("week {}: hottest {} at {:.1f}\n", week + 1, day_names[static_cast<std::size_t>(index)], *hottest);
+    }
+
+    auto first_hot = rg::find_if(temps, [](double t) { return t > 35.0; });
+    if (first_hot != temps.end())
+        std::cout << std::format("first day above 35: day {} ({})\n", first_hot - temps.begin() + 1,
+                                 day_names[static_cast<std::size_t>((first_hot - temps.begin()) % 7)]);
+}
+```
+
+```text
+Sat: 31.5  Sun: 33.0  Mon: 34.5  Tue: 36.0  Wed: 35.5  Thu: 32.0  Fri: 30.5
+Sat: 29.5  Sun: 31.0  Mon: 33.5  Tue: 35.0  Wed: 37.5  Thu: 36.5  Fri: 34.0
+3-day average: 33.0 34.5 35.3 34.5 32.7 30.7 30.3 31.3 33.2 35.3 36.3 36.0
+week 1: hottest Tue at 36.0
+week 2: hottest Wed at 37.5
+first day above 35: day 4 (Tue)
+```
+
+</Run>
+
+`slide(3)` gives overlapping windows (days 1 to 3, 2 to 4, and so on), so 14 days give 12 averages; `chunk(7)` gives non-overlapping groups. Each window and chunk is itself a view into `temps`, which is why `rg::max_element` and `std::accumulate` can run on them directly with nothing copied. The day names come from a `transform` over `iota`; an endless supply of names would need `views::repeat`, which arrives in GCC 14.
+
+</details>
+</div>
