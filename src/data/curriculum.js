@@ -57,7 +57,7 @@ export const T=[
 ['k9','Lifetimes and exceptions underneath','x','Static initialisation order, global constructors, zero-cost exceptions and unwind tables, what destructors compile to','Trace an exception from throw to catch in a debugger','lifetimes-and-exceptions-underneath','C++ 8'],
 ['k10','Templates and the library underneath','x','Instantiation, two-phase lookup, argument-dependent lookup, code bloat, how vector grows, small string optimisation, why iterators get invalidated','Write a minimal vector that grows like std::vector','templates-underneath','C++ 9'],
 ['k11','The memory model','x','Caches and cache lines, false sharing, atomics, memory orders, happens-before, lock-free basics','A lock-free single-producer, single-consumer queue','memory-model','C++ 13'],
-['k12','Optimisation and the compiler','x','What -O2 and -O3 do, inlining, link-time and profile-guided optimisation, vectorisation, restrict and aliasing','Get the compiler to vectorise a loop and show it in the assembly',null,'Core 7'],
+['k12','Optimisation and the compiler','x','What -O2 and -O3 do, inlining, link-time and profile-guided optimisation, vectorisation, restrict and aliasing','Get the compiler to vectorise a loop and show it in the assembly','optimisation','Core 7'],
 ['k13','Inside the toolchain','x','How a compiler is built (front end, IR, back end, LLVM), debug info and DWARF, build systems and caching','A tiny compiler for arithmetic expressions that emits assembly',null,'Core 12']]}
 ];
 

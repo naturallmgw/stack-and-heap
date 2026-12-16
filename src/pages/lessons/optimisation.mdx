@@ -1,0 +1,784 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Optimisation and the compiler"
+track: k
+num: 12
+module: k12
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "The compiler does not translate your code line by line. It is free to produce any machine code that behaves the same as your program, and at -O2 it rewrites a great deal: it copies functions into their callers, works out values at compile time, deletes code whose results nobody reads and turns loops into SIMD instructions. This lesson shows what the optimisation levels do, why inlining matters more than any single trick, how aliasing and floating-point rules limit the optimiser, and what link-time and profile-guided optimisation add. The project gets a loop vectorised and proves it from the compiler's own report."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Passes, copies and lanes
+
+<Fig name="k12-optimisation" wide caption="The optimiser works on the compiler's intermediate representation in many passes. Inlining copies a small function into its caller, after which constant folding can finish the job at compile time. Possible aliasing forces reloads from memory; restrict removes them. A vectorised loop works on four floats per instruction, but only when the loop's order of operations may be changed." />
+
+Three ideas carry this lesson:
+
+1. **The compiler only has to keep what you can observe.** Output, volatile accesses and calls into code it can't see must happen as written. Everything else, including your loops, temporaries and function calls, is a description of the result, and the compiler may reach it another way.
+2. **Inlining is the optimisation that makes the others possible.** Once a function body sits inside its caller, the compiler can see the actual arguments, fold constants, remove checks and vectorise across what used to be a call boundary.
+3. **The optimiser is limited by what it can prove.** If two pointers might overlap, or reordering floating-point additions might change the result, it must keep the slow version. You can help by telling it more: restrict, final, local copies, or flags that relax the rules.
+
+## <span class="sec-tag">The theory</span>What the optimiser may do
+
+### The as-if rule
+
+The C and C++ standards describe an abstract machine that runs your program one statement at a time. A real compiler only has to produce the same **observable behaviour**: the same output, the same reads and writes of `volatile` objects, the same calls to code it cannot see. This is the **as-if rule**, and it is what gives the optimiser room to work. A loop that adds a billion numbers whose count is known can be replaced by its answer. A variable that is written but never read can disappear. Two stores to the same place can be merged into one.
+
+Undefined behaviour is the other side of the same rule. The compiler assumes your program never has any, so a signed overflow, an out-of-bounds read or a data race can be "optimised" into something that makes no sense. Core 6 covered this in detail; here it is enough to know that the optimiser's freedom is exactly as large as the language's rules allow.
+
+### What the levels mean
+
+- `-O0`, the default: no optimisation. Every variable lives in memory, every function call happens, and each statement compiles on its own. It is the easiest to debug and often five to twenty times slower.
+- `-O1`: cheap optimisations that don't increase code size much. Values in registers, simple constant folding, dead code removal.
+- `-O2`: the usual choice for release builds. Adds inlining of small functions, common subexpression elimination across blocks, loop optimisations, instruction scheduling and, since GCC 12, cautious vectorisation.
+- `-O3`: more aggressive inlining, loop unrolling and vectorisation with a more generous cost model. Often a little faster, sometimes slower because the code grows.
+- `-Os` and `-Oz`: optimise for size. `-Og`: optimise without making debugging confusing.
+
+None of these change the target processor. By default GCC on x86-64 assumes only SSE2, which every 64-bit x86 has. `-march=native` lets it use whatever your own CPU supports, such as 32-byte AVX2 registers, at the price of a binary that may crash on an older machine. `-ffast-math` lets the compiler treat floating-point arithmetic as if it were exact, which is faster and changes results.
+
+### Inlining
+
+A function call costs a few cycles: arguments go into registers, the call pushes a return address, the callee may save registers. That cost is rarely the point. The real loss is that the compiler, looking at the caller, can't see inside the callee, and looking at the callee, doesn't know the arguments. **Inlining** copies the body into the call site, and then constant propagation, dead code elimination, loop optimisations and vectorisation all see one piece of code.
+
+GCC inlines when a function is small, or called from only one place, or marked `inline` and still reasonably small. The function must be visible: its definition has to be in the same translation unit, which is why templates and small functions in headers inline so well, and why a call through a function pointer or a virtual call usually doesn't inline at all. `static` helps, because a function no other file can call can be deleted after it has been inlined everywhere. `[[gnu::always_inline]]` and `[[gnu::noinline]]` override the heuristics when you know better.
+
+### Devirtualisation
+
+A virtual call loads the object's vptr, loads the function address from the vtable and makes an indirect call, which can't be inlined. If the compiler can prove the dynamic type, it calls the function directly, and then it can inline it. It can prove the type when the object is a local variable whose type it saw constructed, when the class or the function is marked `final`, or when the class is in an anonymous namespace and nothing derives from it. GCC also does **speculative devirtualisation**: it guesses the most likely type, checks the vptr, and inlines that case.
+
+### Aliasing
+
+Two pointers **alias** when they refer to the same memory. If a function receives `int* total` and `const int* step`, a store to `*total` might change `*step`, so the compiler must read `*step` again after every such store, and it can't vectorise a loop that writes through one pointer and reads through the other without first checking that the ranges don't overlap.
+
+You can give it the missing fact. C's `restrict` keyword, spelled `__restrict` in C++ compilers, promises that while the function runs, the memory reached through that pointer is reached through no other. If the promise is false, the behaviour is undefined. Often the simpler fix is to copy a value into a local variable before the loop, which says the same thing for one value without any promise.
+
+The language also gives the compiler a rule of its own. Under **strict aliasing**, an object may only be read through its own type, a compatible type, or a character type (`char`, `unsigned char`, `std::byte`). So the compiler may assume that an `int*` and a `float*` never point at the same object, and keep values in registers across stores through the other. Reading a float's bits through an `int*` breaks this rule; `std::bit_cast` or `memcpy` is the legal way.
+
+<Callout kind="core">
+The optimiser keeps only what your program can observe, and it can change only what it can prove is safe to change. Inlining gives it sight across function boundaries, and constants, aliasing facts and types give it proofs. When code is slower than you expect, the usual reason is a fact the compiler could not establish: that two pointers don't overlap, which type an object has, or that reordering additions is acceptable.
+</Callout>
+
+### Vectorisation
+
+A modern core can do the same operation on several values at once with **SIMD** instructions. An SSE `xmm` register holds four floats or four ints, an AVX2 `ymm` register eight. The **auto-vectoriser** turns a loop that handles one element per iteration into one that handles four or eight, plus a short scalar loop for the leftovers. It needs a loop whose trip count can be computed before it starts, no dependence from one iteration to the next except recognised reductions, and memory accesses it can prove don't overlap or can check at run time.
+
+Floating point is a special case. Vectorising a sum means keeping four partial sums and combining them at the end, which adds the numbers in a different order. Because each addition rounds, the result can differ in the last digits, so the compiler won't do it unless you allow reassociation with `-ffast-math` or `-fassociative-math`, or write the four partial sums yourself. Integer addition, even with wrap-around, gives the same answer in any order and vectorises freely.
+
+### Link-time and profile-guided optimisation
+
+Normally each `.cpp` file is optimised on its own, so a call to a function defined in another file can't be inlined. With **link-time optimisation**, `-flto`, the compiler writes its intermediate representation into the object files, and the linker runs the optimiser over the whole program at once. Small functions in other files inline, unused ones disappear, and constants cross file boundaries. Builds get slower and use more memory; ThinLTO in Clang splits the work to keep that manageable.
+
+**Profile-guided optimisation** uses measurements instead of guesses. You build with `-fprofile-generate`, run the program on realistic input so it records which branches are taken and which functions are hot, then rebuild with `-fprofile-use`. The compiler lays out hot code together, inlines more aggressively on hot paths, and arranges branches so the common case falls through. Large programs such as browsers and compilers routinely gain 10 to 20 percent from PGO and LTO together.
+
+## <span class="sec-tag">The code</span>Watching the optimiser work
+
+Each program prints a result, but the interesting part is often the assembly. Every program has an "Open in Compiler Explorer" link that shows the machine code next to the source, with matching lines in the same colour. The timing programs show results from a four-core test machine; yours will differ.
+
+<Run title="1. The as-if rule" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// The as-if rule: the compiler may produce any machine code whose observable
+// behaviour (output, volatile accesses, what reaches the OS) matches the
+// abstract machine. Everything else, including the loop you wrote, is a
+// suggestion. Open this in Compiler Explorer and look at sum_below.
+
+long sum_below(long n) {
+    long total = 0;
+    for (long i = 0; i < n; ++i)        // when n is known at the call, GCC works
+        total += i;                      // out the answer while compiling
+    return total;
+}
+
+int square_plus(int x) {
+    int a = x * x;
+    int unused = a * 1000;               // dead code: nothing ever reads it
+    (void)unused;
+    return a + 1;
+}
+
+static int helper(int v) { return v * 3 + 2; }   // small and static: inlined
+
+int main() {
+    std::printf("sum_below(10)         = %ld\n", sum_below(10));
+    std::printf("sum_below(1000000000) = %ld\n", sum_below(1'000'000'000));  // no loop runs
+    std::printf("square_plus(7)        = %d\n", square_plus(7));
+
+    int folded = helper(10) + helper(20);     // computed at compile time: 32 + 62
+    std::printf("helper(10) + helper(20) = %d\n", folded);
+
+    // volatile is observable behaviour: each read and write must happen, in order.
+    volatile int sensor = 0;
+    for (int i = 0; i < 3; ++i) sensor = sensor + 1;
+    std::printf("volatile counter      = %d (three loads and three stores kept)\n", (int)sensor);
+    return 0;
+}
+```
+
+```text
+sum_below(10)         = 45
+sum_below(1000000000) = 499999999500000000
+square_plus(7)        = 50
+helper(10) + helper(20) = 94
+volatile counter      = 3 (three loads and three stores kept)
+```
+
+</Run>
+
+Open this one in Compiler Explorer and look at `main`. The billion-iteration call `sum_below(1000000000)` is gone: GCC worked out the loop's result while compiling and the code just loads it, `movabs rdx, 499999999500000000`. The same happened to `helper(10) + helper(20)`, which became `mov edx, 94`. `square_plus` compiles to `imul edi, edi` and `lea eax, [rdi+1]`: the unused `a * 1000` never appears. The standalone copy of `sum_below` still contains a loop, because for an unknown `n` GCC 13 only unrolls it (Clang replaces it with the formula). The `volatile` counter shows the limit of the rule: its three loads and three stores are all there, in order, because accesses to a volatile object are observable behaviour.
+
+<Run title="2. Inlining: qsort against std::sort (your times will differ)" check="skip" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+// Inlining. qsort gets the comparison as a function pointer and must make a real
+// call for each of the tens of millions of comparisons. std::sort is a template:
+// the lambda is part of its type, so the compiler copies the comparison straight
+// into the sorting loop, where it becomes one cmp instruction.
+
+static int compare_ints(const void* a, const void* b) {
+    int x = *static_cast<const int*>(a), y = *static_cast<const int*>(b);
+    return (x > y) - (x < y);
+}
+
+int main() {
+    constexpr int n = 2'000'000;
+    std::vector<int> data(n);
+    unsigned seed = 12345;
+    for (int& v : data) { seed = seed * 1103515245u + 12345u; v = static_cast<int>(seed >> 1); }
+
+    auto a = data, b = data;
+    auto t0 = std::chrono::steady_clock::now();
+    std::qsort(a.data(), a.size(), sizeof(int), compare_ints);
+    auto t1 = std::chrono::steady_clock::now();
+    std::sort(b.begin(), b.end(), [](int x, int y) { return x < y; });
+    auto t2 = std::chrono::steady_clock::now();
+
+    auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    std::printf("sorting %d ints\n", n);
+    std::printf("  qsort, comparison through a pointer: %7.1f ms\n", ms(t1 - t0));
+    std::printf("  std::sort, comparison inlined:       %7.1f ms\n", ms(t2 - t1));
+    std::printf("  same result? %s\n", a == b ? "yes" : "no");
+    std::printf("  std::sort was %.1fx faster\n", ms(t1 - t0) / ms(t2 - t1));
+    return 0;
+}
+```
+
+```text
+sorting 2000000 ints
+  qsort, comparison through a pointer:   305.8 ms
+  std::sort, comparison inlined:         150.7 ms
+  same result? yes
+  std::sort was 2.0x faster
+```
+
+</Run>
+
+Both sort the same two million numbers into the same order. `qsort` is compiled once, in the C library, and calls `compare_ints` through a pointer for every comparison it makes. `std::sort` is a template, and the lambda's type is part of its instantiation, so the comparison is inlined into the sorting loop as a single compare instruction. The difference is about two times, with the same algorithmic complexity. This is the main reason C++ algorithms with lambdas are usually faster than C library functions that take callbacks.
+
+<Run title="3. Aliasing and restrict" lang="cpp">
+
+```cpp
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+
+// Aliasing: two pointers alias when they point at the same memory. If the
+// compiler can't prove they don't, every store through one may change what the
+// other reads, so it must reload. That limits what it can keep in registers.
+
+void add_twice(int* total, const int* step) {
+    *total += *step;     // if total == step, this store changes *step ...
+    *total += *step;     // ... so *step must be read again here
+}
+
+// __restrict (C has the keyword restrict) is your promise that nothing else
+// reaches this memory while the function runs. The compiler may then load *step
+// once. Breaking the promise is undefined behaviour.
+void add_twice_restrict(int* __restrict total, const int* __restrict step) {
+    *total += *step;
+    *total += *step;
+}
+
+// Strict aliasing: the compiler may also assume that an int* and a float* never
+// point at the same object, because the language says objects are only read
+// through their own type (or char, unsigned char and std::byte).
+float bits_to_float(std::uint32_t bits) {
+    return std::bit_cast<float>(bits);   // the legal way to reinterpret the bytes
+}
+
+int main() {
+    int t = 10, s = 3;
+    add_twice(&t, &s);
+    std::printf("separate:   total = %d (10 + 3 + 3)\n", t);
+
+    int x = 10;
+    add_twice(&x, &x);   // total and step are the same int
+    std::printf("same int:   total = %d (10 + 10, then 20 + 20)\n", x);
+
+    int u = 10, v = 3;
+    add_twice_restrict(&u, &v);   // keeps the promise: same answer as the first
+    std::printf("restrict:   total = %d\n", u);
+
+    std::printf("\nbit_cast<float>(0x40490fdb) = %.6f\n", bits_to_float(0x40490fdbu));
+    std::printf("bit_cast<uint32_t>(1.0f)    = 0x%08x\n", std::bit_cast<std::uint32_t>(1.0f));
+    return 0;
+}
+```
+
+```text
+separate:   total = 16 (10 + 3 + 3)
+same int:   total = 40 (10 + 10, then 20 + 20)
+restrict:   total = 16
+
+bit_cast<float>(0x40490fdb) = 3.141593
+bit_cast<uint32_t>(1.0f)    = 0x3f800000
+```
+
+</Run>
+
+When `total` and `step` are the same `int`, the first `+=` doubles it, and the second adds the new value, giving 40. The compiler has to allow for that, so `add_twice` compiles to a load of `*step`, an add, a store to `*total`, then a second load of `*step` for the second add. `add_twice_restrict` is three instructions: load `*step`, double it, add it to `*total` once. It gives the same answer when the pointers really are separate, and calling it with the same pointer twice would be undefined behaviour. The last two lines show `std::bit_cast`, which reinterprets a value's bytes as another type without breaking strict aliasing: `0x40490fdb` is the float nearest to pi, and `1.0f` is stored as `0x3f800000`.
+
+<Run title="4. Floating-point order matters" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <vector>
+
+// Floating-point addition is not associative: (a + b) + c can differ from
+// a + (b + c), because every addition rounds. A vectorised sum adds the values
+// in a different order (eight running totals instead of one), so the compiler
+// may not vectorise a float reduction unless you allow it with -ffast-math or
+// -fassociative-math. Integer addition has no such problem.
+
+int main() {
+    float big = 1e8f, small = 1.0f;
+    std::printf("(1e8 + 1) - 1e8 = %.1f\n", (big + small) - big);
+    std::printf("(1e8 - 1e8) + 1 = %.1f\n", (big - big) + small);
+
+    // A million values: sum them in order, then the way an 8-wide vector loop would.
+    std::vector<float> v(1'000'000);
+    for (int i = 0; i < (int)v.size(); ++i) v[i] = 1.0f / (1 + i % 1000);
+
+    float in_order = 0;
+    for (float x : v) in_order += x;
+
+    float lanes[8] = {};
+    for (std::size_t i = 0; i < v.size(); ++i) lanes[i % 8] += v[i];
+    float by_lanes = 0;
+    for (float l : lanes) by_lanes += l;
+
+    double exact = 0;
+    for (float x : v) exact += x;
+
+    std::printf("\nsum of 1,000,000 floats\n");
+    std::printf("  one running total:    %.4f\n", in_order);
+    std::printf("  eight running totals: %.4f\n", by_lanes);
+    std::printf("  in double precision:  %.4f\n", exact);
+
+    // Integers wrap but are associative, so any order gives the same answer.
+    long ia = 0, ib = 0;
+    for (int i = 0; i < 1'000'000; ++i) ia += i % 1000;
+    for (int lane = 0; lane < 8; ++lane)
+        for (int i = lane; i < 1'000'000; i += 8) ib += i % 1000;
+    std::printf("\nintegers, either order: %ld and %ld\n", ia, ib);
+    return 0;
+}
+```
+
+```text
+(1e8 + 1) - 1e8 = 0.0
+(1e8 - 1e8) + 1 = 1.0
+
+sum of 1,000,000 floats
+  one running total:    7483.5039
+  eight running totals: 7485.1982
+  in double precision:  7485.4709
+
+integers, either order: 499500000 and 499500000
+```
+
+</Run>
+
+`1e8 + 1` is not representable as a float, so it rounds back to `1e8`, and subtracting `1e8` gives 0. Doing the subtraction first gives 1. The same effect in a long sum makes the eight-lane total differ from the single running total from the fourth significant digit onwards, and in this case the eight-lane one is closer to the exact answer, because each partial sum stays smaller. Neither is wrong, but they are different, and the language promises you the single running total. Integer sums agree in any order, which is why the compiler vectorises them without asking.
+
+<Run title="5. The particle loop at -O0 (your times will differ)" flags="-O0" check="skip" lang="cpp">
+
+```cpp
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+#include <vector>
+
+// The same source, built twice: once with -O0 (no optimisation, the default if
+// you pass no flag) and once with -O2. Every abstraction here, the vector, its
+// iterators, the lambda and std::accumulate, is a real function call at -O0.
+// At -O2 they all inline away into one tight loop.
+
+struct Particle { float x, y, vx, vy; };
+
+int main() {
+    std::vector<Particle> ps(100'000);
+    for (std::size_t i = 0; i < ps.size(); ++i)
+        ps[i] = {float(i % 100), float(i % 37), 0.5f, -0.25f};
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int step = 0; step < 200; ++step)
+        for (auto& p : ps) { p.x += p.vx; p.y += p.vy; }   // move every particle
+    double total = std::accumulate(ps.begin(), ps.end(), 0.0,
+                                   [](double acc, const Particle& p) { return acc + p.x + p.y; });
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::printf("200 steps of 100,000 particles: %.1f ms (checksum %.0f)\n", ms, total);
+    return 0;
+}
+```
+
+```text
+200 steps of 100,000 particles: 113.0 ms (checksum 11749857)
+```
+
+</Run>
+
+<Run title="6. The same source at -O2 (your times will differ)" check="skip" lang="cpp">
+
+```cpp
+#include <chrono>
+#include <cstdio>
+#include <numeric>
+#include <vector>
+
+// The same source, built twice: once with -O0 (no optimisation, the default if
+// you pass no flag) and once with -O2. Every abstraction here, the vector, its
+// iterators, the lambda and std::accumulate, is a real function call at -O0.
+// At -O2 they all inline away into one tight loop.
+
+struct Particle { float x, y, vx, vy; };
+
+int main() {
+    std::vector<Particle> ps(100'000);
+    for (std::size_t i = 0; i < ps.size(); ++i)
+        ps[i] = {float(i % 100), float(i % 37), 0.5f, -0.25f};
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (int step = 0; step < 200; ++step)
+        for (auto& p : ps) { p.x += p.vx; p.y += p.vy; }   // move every particle
+    double total = std::accumulate(ps.begin(), ps.end(), 0.0,
+                                   [](double acc, const Particle& p) { return acc + p.x + p.y; });
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::printf("200 steps of 100,000 particles: %.1f ms (checksum %.0f)\n", ms, total);
+    return 0;
+}
+```
+
+```text
+200 steps of 100,000 particles: 15.6 ms (checksum 11749857)
+```
+
+</Run>
+
+The two programs are identical; only the flag differs. At `-O0` every range-for step calls the vector's `begin`, `end` and iterator operators as real functions, `p.x` is loaded from memory and stored back on every use, and `std::accumulate` calls the lambda through a full call for each particle. At `-O2` all of that inlines into a loop of a few SSE instructions per particle, about seven times faster on the test machine. This is why you should never measure performance at `-O0`, and why a debug build can feel much slower than the release build.
+
+<Run title="7. Devirtualisation and layout (your times will differ)" check="skip" lang="cpp">
+
+```cpp
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <vector>
+
+// Devirtualisation. A virtual call normally loads the vptr, loads the function
+// address from the vtable and calls it, which blocks inlining. If the compiler
+// can prove the dynamic type, because the class is final or the object's type is
+// known, it calls the function directly and can inline it.
+
+struct Shape {
+    virtual ~Shape() = default;
+    virtual double area() const = 0;
+};
+
+struct Circle : Shape {
+    double r;
+    explicit Circle(double r) : r(r) {}
+    double area() const override { return 3.14159265358979 * r * r; }
+};
+
+struct Square final : Shape {            // final: nothing can override area() again
+    double s;
+    explicit Square(double s) : s(s) {}
+    double area() const override { return s * s; }
+};
+
+double total_any(const std::vector<std::unique_ptr<Shape>>& shapes) {
+    double t = 0;
+    for (const auto& p : shapes) t += p->area();   // type unknown: indirect call
+    return t;
+}
+
+double total_squares(const std::vector<std::unique_ptr<Square>>& squares) {
+    double t = 0;
+    for (const auto& sq : squares) t += sq->area(); // Square is final: direct, inlined
+    return t;
+}
+
+double total_values(const std::vector<Square>& squares) {
+    double t = 0;
+    for (const auto& sq : squares) t += sq.area(); // final and contiguous: no pointers at all
+    return t;
+}
+
+int main() {
+    constexpr int n = 1'000'000;
+    std::vector<std::unique_ptr<Shape>> mixed;
+    std::vector<std::unique_ptr<Square>> squares;   // same layout: one heap object each
+    std::vector<Square> values;                     // the squares stored side by side
+    for (int i = 0; i < n; ++i) {
+        double v = 1 + i % 10;
+        if (i % 2) mixed.push_back(std::make_unique<Circle>(v));
+        else       mixed.push_back(std::make_unique<Square>(v));
+        squares.push_back(std::make_unique<Square>(v));
+        values.emplace_back(v);
+    }
+
+    auto time = [](auto f) {
+        auto t0 = std::chrono::steady_clock::now();
+        double r = 0;
+        for (int rep = 0; rep < 20; ++rep) r += f();
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return std::pair{ms, r};
+    };
+    auto [ms_any, r_any] = time([&] { return total_any(mixed); });
+    auto [ms_sq, r_sq] = time([&] { return total_squares(squares); });
+    auto [ms_v, r_v] = time([&] { return total_values(values); });
+
+    std::printf("20 passes over 1,000,000 shapes\n");
+    std::printf("  Shape*, virtual call:          %6.1f ms (sum %.0f)\n", ms_any, r_any);
+    std::printf("  Square*, final, inlined:       %6.1f ms (sum %.0f)\n", ms_sq, r_sq);
+    std::printf("  Square values, side by side:   %6.1f ms (sum %.0f)\n", ms_v, r_v);
+    return 0;
+}
+```
+
+```text
+20 passes over 1,000,000 shapes
+  Shape*, virtual call:            78.1 ms (sum 1712300768)
+  Square*, final, inlined:         60.4 ms (sum 770000000)
+  Square values, side by side:     19.0 ms (sum 770000000)
+```
+
+</Run>
+
+The first two loops both follow a pointer to a separate heap object for each shape. The first makes an indirect call through the vtable, because the element type is `Shape`. The second knows the type is `Square`, and since `Square` is `final`, `area` can't be overridden, so the call is direct and inlined to one multiply. That saves about a quarter of the time here. The third loop does the same arithmetic on squares stored next to each other in one vector, and it is three to four times faster again. Devirtualisation helps, but most of the cost in the first loop is chasing pointers to scattered memory, which no optimisation flag can remove. Changing the data layout can.
+
+## <span class="sec-tag">Build it</span>Getting a loop vectorised
+
+The project takes one loop, `out[i] = a[i] * k + b[i]`, and asks the compiler to vectorise it. It is built with `-O3 -fopt-info-vec-optimized`, so GCC prints a line for every loop it vectorised, before the program's own output. Line numbers in the report match the lines of the source.
+
+<Run title="Vectorising scale_add, with the compiler's report (your times will differ)" flags="-O3 -fopt-info-vec-optimized" check="skip nowarn" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+
+// Getting the compiler to vectorise. This program is built with
+//   -O3 -fopt-info-vec-optimized
+// so the compiler reports each loop it turned into SIMD code, by line number,
+// before the program's own output. SSE2 is the baseline on x86-64: one xmm
+// register holds four floats, so one instruction does four of the additions.
+
+// 1. Plain pointers: out might overlap a or b, so GCC makes two versions of the
+//    loop and picks one at run time after checking the addresses.
+[[gnu::noinline]] void scale_add(float* out, const float* a, const float* b, float k, int n) {
+    for (int i = 0; i < n; ++i) out[i] = a[i] * k + b[i];
+}
+
+// 2. __restrict promises no overlap, so there is only the vector loop.
+[[gnu::noinline]] void scale_add_r(float* __restrict out, const float* __restrict a,
+                 const float* __restrict b, float k, int n) {
+    for (int i = 0; i < n; ++i) out[i] = a[i] * k + b[i];
+}
+
+// 3. The same loop with vectorisation switched off, to time against.
+[[gnu::noinline, gnu::optimize("no-tree-vectorize")]]
+void scale_add_scalar(float* __restrict out, const float* __restrict a,
+                      const float* __restrict b, float k, int n) {
+    for (int i = 0; i < n; ++i) out[i] = a[i] * k + b[i];
+}
+
+// 4. An int sum vectorises: integer addition can be done in any order.
+[[gnu::noinline]] int sum_ints(const int* v, int n) {
+    int s = 0;
+    for (int i = 0; i < n; ++i) s += v[i];
+    return s;
+}
+
+// 5. A float sum is reported as vectorised too, but look at the assembly: it is
+//    four addss (add one float) in a row, still in order, because four partial
+//    sums would round differently. Only -ffast-math lets it use addps.
+[[gnu::noinline]] float sum_floats(const float* v, int n) {
+    float s = 0;
+    for (int i = 0; i < n; ++i) s += v[i];
+    return s;
+}
+
+constexpr int n = 4096;
+float a[n], b[n], out1[n], out2[n], out3[n];
+int ints[n];
+
+int main() {
+    for (int i = 0; i < n; ++i) { a[i] = i * 0.5f; b[i] = 1.0f; ints[i] = i; }
+
+    auto time = [](auto f) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < 20'000; ++rep) f();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    double t_scalar = time([&] { scale_add_scalar(out3, a, b, 2.0f, n); });
+    double t_vector = time([&] { scale_add_r(out2, a, b, 2.0f, n); });
+    scale_add(out1, a, b, 2.0f, n);
+
+    std::printf("\nout[10] = %.1f, all three versions agree: %s\n", out1[10],
+                std::equal(out1, out1 + n, out2) && std::equal(out2, out2 + n, out3) ? "yes" : "no");
+    std::printf("sum_ints = %d, sum_floats = %.1f\n", sum_ints(ints, n), sum_floats(a, n));
+    std::printf("\n20,000 runs over 4096 floats\n");
+    std::printf("  scalar loop:     %6.1f ms\n", t_scalar);
+    std::printf("  vectorised loop: %6.1f ms (%.1fx faster)\n", t_vector, t_scalar / t_vector);
+    return 0;
+}
+```
+
+```text
+<source>:20:23: optimized: loop vectorized using 16 byte vectors
+<source>:14:23: optimized: loop vectorized using 16 byte vectors
+<source>:14:23: optimized:  loop versioned for vectorization because of possible aliasing
+<source>:14:23: optimized: loop vectorized using 8 byte vectors
+<source>:20:23: optimized: loop vectorized using 16 byte vectors
+<source>:20:23: optimized: loop vectorized using 8 byte vectors
+<source>:33:23: optimized: loop vectorized using 16 byte vectors
+<source>:42:23: optimized: loop vectorized using 16 byte vectors
+<source>:51:23: optimized: loop vectorized using 16 byte vectors
+
+out[10] = 11.0, all three versions agree: yes
+sum_ints = 8386560, sum_floats = 4193280.0
+
+20,000 runs over 4096 floats
+  scalar loop:       32.7 ms
+  vectorised loop:    7.5 ms (4.4x faster)
+```
+
+</Run>
+
+Things to notice:
+
+- Line 14, plain pointers: "loop vectorized using 16 byte vectors" and "loop versioned for vectorization because of possible aliasing". GCC built two copies of the loop and checks at run time whether `out` overlaps `a` or `b`. The "8 byte vectors" line is the epilogue, which handles a pair of leftover elements.
+- Line 20, the `__restrict` version, has no versioning line: the promise removed the check.
+- Line 27, the scalar version, doesn't appear at all, because the `optimize` attribute turned the vectoriser off for that function.
+- Line 33, the int sum, is vectorised into `paddd` instructions that add four ints at a time.
+- Line 42, the float sum, is reported as vectorised, but open it in Compiler Explorer: it is four `addss` instructions in a row, each adding one float to the same running total in the original order. GCC vectorised the loads and kept the additions sequential, so there is no speed-up. Add `-ffast-math` to the flags and it becomes `addps`.
+- Line 51 is `main`'s setup loop. Even code you didn't think about gets vectorised.
+
+The vectorised `scale_add_r` runs four to five times faster than the scalar loop on the test machine, slightly more than the four lanes alone would explain, because the scalar loop also does more bookkeeping per element. With `-march=native` on a machine with AVX2 the loop would use 32-byte registers and eight floats per instruction. The lesson of the project is the method: ask the compiler what it did, read the report, check the assembly for the loop you care about, and when a loop isn't vectorised, look for the fact it couldn't prove.
+
+## Check yourself
+
+<Quiz q={[
+  {q:"Under the as-if rule, which of these must the optimised program still do exactly as written?", o:["Keep every local variable in memory","Perform each read and write of a volatile object","Call every function the source calls","Run loops in the order they are written"], a:1, w:"Observable behaviour is output, volatile accesses and calls into code the compiler cannot see. Locals, calls to visible functions and loop structure can all be changed."},
+  {q:"Why is std::sort with a lambda usually faster than qsort with a comparison function?", o:["std::sort uses a better algorithm","The lambda's type is part of the template instantiation, so the comparison is inlined","qsort copies the array first","Lambdas run on a separate thread"], a:1, w:"qsort calls the comparison through a function pointer every time. std::sort is instantiated for the lambda's type, so the comparison becomes a single inlined instruction."},
+  {q:"A function takes float* out and const float* in. Why might the compiler add a run-time check before vectorising its loop?", o:["To check that the floats are finite","Because out and in might overlap, and the vector loop would then give different results","To check that the CPU supports SSE2","Because floats cannot be vectorised"], a:1, w:"If the ranges overlap, writing four results at once could overwrite inputs the scalar loop would have read first. Without restrict, GCC versions the loop and checks the addresses."},
+  {q:"Why won't GCC vectorise a plain float sum into addps at -O3?", o:["addps does not exist on x86-64","Adding in four lanes changes the order of the additions, and float addition rounds, so the result could change","Float sums cannot be loops","It needs -O0"], a:1, w:"Floating-point addition is not associative. The vector version is a different sum. -ffast-math, -fassociative-math, or writing the partial sums yourself allows it."},
+  {q:"What does link-time optimisation make possible that normal compilation does not?", o:["Inlining a function defined in a different .cpp file","Removing all virtual calls","Running the program faster at -O0","Compiling without a linker"], a:0, w:"Each file is normally optimised alone. With -flto the optimiser sees the whole program at link time, so it can inline and remove code across files."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Read it once
+
+`scale_down(float* v, const float* len, int n)` divides every element by `*len`. Explain why the compiler can't simply load `*len` once, write a version that makes the single read explicit, and show a call where the two versions give different answers.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A local copy instead of a reload" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// The compiler must reload *len on every pass, because v[i] = ... might have
+// just changed it: len could point into v. Copying it into a local first says
+// "the value at the start is the one I mean", which removes the reload and lets
+// the loop vectorise without a run-time overlap check.
+
+void scale_down(float* v, const float* len, int n) {
+    for (int i = 0; i < n; ++i) v[i] /= *len;        // *len read n times
+}
+
+void scale_down_local(float* v, const float* len, int n) {
+    const float l = *len;                             // read once
+    for (int i = 0; i < n; ++i) v[i] /= l;
+}
+
+int main() {
+    float a[4] = {2, 4, 6, 8}, b[4] = {2, 4, 6, 8};
+    float len = 2;
+    scale_down(a, &len, 4);
+    scale_down_local(b, &len, 4);
+    std::printf("separate len:   %g %g %g %g   and   %g %g %g %g\n", a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+
+    // Now len is v[0]. The first division turns v[0] into 1, and the original
+    // loop then divides everything else by 1.
+    float c[4] = {2, 4, 6, 8}, d[4] = {2, 4, 6, 8};
+    scale_down(c, &c[0], 4);
+    scale_down_local(d, &d[0], 4);
+    std::printf("len is v[0]:    %g %g %g %g   and   %g %g %g %g\n", c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]);
+    return 0;
+}
+```
+
+```text
+separate len:   1 2 3 4   and   1 2 3 4
+len is v[0]:    1 4 6 8   and   1 2 3 4
+```
+
+</Run>
+
+Because `len` might point into `v`, a store to `v[i]` might change `*len`, so the original loop must reload it on every pass. Copying it into the local `l` removes that. With separate arrays both versions agree. When `len` is `&v[0]`, the first division turns `v[0]` into 1, and the original loop then divides the rest by 1, leaving them unchanged; the local copy divides everything by the original 2. The compiler is right to be careful: it can't know which behaviour you meant, so it keeps the one the source describes. In Compiler Explorer with `-O3 -fopt-info-vec-optimized`, the original loop is reported as versioned for aliasing and the local-copy loop is not.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Four lanes by hand
+
+Write `sum_four_lanes`, a float sum that keeps four running totals and combines them at the end. Compare its result with the in-order sum and with an exact sum in `double`, and check in Compiler Explorer that its main loop uses `addps`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Four running totals" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// A float sum can't be vectorised as written, because the vector version would
+// add in a different order. You can choose a different order yourself: four
+// running totals, combined at the end. The compiler then keeps the four totals
+// in one xmm register and adds four floats per addps instruction.
+
+float sum_in_order(const float* v, int n) {
+    float s = 0;
+    for (int i = 0; i < n; ++i) s += v[i];
+    return s;
+}
+
+float sum_four_lanes(const float* v, int n) {
+    float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += v[i];
+        s1 += v[i + 1];
+        s2 += v[i + 2];
+        s3 += v[i + 3];
+    }
+    for (; i < n; ++i) s0 += v[i];          // the 0 to 3 left over
+    return (s0 + s1) + (s2 + s3);
+}
+
+int main() {
+    static float v[100'003];
+    double exact = 0;
+    for (int i = 0; i < 100'003; ++i) { v[i] = 1.0f / (1 + i % 97); exact += v[i]; }
+    std::printf("in order:     %.4f\n", sum_in_order(v, 100'003));
+    std::printf("four lanes:   %.4f\n", sum_four_lanes(v, 100'003));
+    std::printf("exact:        %.4f\n", exact);
+    return 0;
+}
+```
+
+```text
+in order:     5318.0195
+four lanes:   5316.6963
+exact:        5316.8998
+```
+
+</Run>
+
+Because the source itself now adds in four separate orders, the compiler may keep the four totals in one `xmm` register: the main loop is `movups` (load four floats) and `addps` (add four floats), with no `-ffast-math`. The leftover loop handles the 0 to 3 elements at the end. The four-lane result is also closer to the exact sum than the in-order one, because each partial total stays smaller and loses less to rounding. You chose the order, so the compiler no longer has to preserve a different one.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Division without dividing
+
+Compilers replace division by a constant with a multiplication. Write `div10(uint32_t x)` using the magic number `0xCCCCCCCD` and a shift of 35, and check it on hundreds of millions of values without using the `/` operator in the check.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Magic-number division" lang="cpp">
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+
+// Division is slow: a 32-bit div takes over 20 cycles on many x86 cores, a
+// multiply about 3. When the divisor is a constant, compilers replace x / 10
+// with a multiply by a "magic" number and a shift. Here is that trick by hand.
+// The check doesn't divide (the compiler would use the same trick for x / 10):
+// q is right exactly when 10q <= x < 10q + 10.
+
+std::uint32_t div10(std::uint32_t x) {
+    // 0xCCCCCCCD is 2^35 / 10, rounded up. Multiply in 64 bits, keep the top part.
+    return static_cast<std::uint32_t>((std::uint64_t(x) * 0xCCCCCCCDu) >> 35);
+}
+
+int main() {
+    std::uint32_t wrong = 0;
+    std::uint64_t checked = 0;
+    for (std::uint64_t x = 0; x <= 0xFFFFFFFFu; x += 7) {      // every 7th value: about 614 million
+        std::uint64_t q = div10(std::uint32_t(x));
+        if (!(10 * q <= x && x < 10 * q + 10)) ++wrong;
+        ++checked;
+    }
+    std::uint32_t last = 0xFFFFFFFFu;
+    if (div10(last) != 429496729u) ++wrong;               // 4294967295 / 10, worked out by hand
+    std::printf("checked %llu values, including 4294967295: %u wrong\n",
+                (unsigned long long)checked + 1, wrong);
+    std::printf("div10(1234567890) = %u\n", div10(1234567890u));
+    return 0;
+}
+```
+
+```text
+checked 613566758 values, including 4294967295: 0 wrong
+div10(1234567890) = 123456789
+```
+
+</Run>
+
+`0xCCCCCCCD` is 2 to the power 35 divided by 10, rounded up. Multiplying a 32-bit `x` by it in 64 bits and shifting right by 35 gives `x / 10` exactly for every 32-bit value; the rounding error is too small to change the integer part. The check uses the definition of division instead of `/`, since the compiler would turn `x / 10` into this same multiply: `q` is correct when `10q` is at most `x` and `x` is less than `10q + 10`. In Compiler Explorer, `div10` compiles to `imul` and `shr`, the same two instructions GCC emits for a plain `x / 10`. A `div` instruction takes over 20 cycles on many cores, the multiply about 3.
+
+</details>
+
+</div>

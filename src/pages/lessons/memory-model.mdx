@@ -7,8 +7,8 @@ module: k11
 meta: Core · Internals · about 80 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "Threads share memory, but they don't see it the same way at the same time. Caches move data in 64-byte lines, cores keep their writes in private buffers, and both the compiler and the CPU reorder instructions that look independent. The C++ memory model is the contract that says which orders you can rely on. This lesson covers cache lines and false sharing, what atomics guarantee, the memory orders from relaxed to seq_cst, the happens-before relation that ties them together, and compare-and-swap. The project is a lock-free queue between two threads."
 next:
-  href: "#track-f"
-  label: "Back to the course map"
+  href: lessons/optimisation/
+  label: "Next: optimisation and the compiler"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';
