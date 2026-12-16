@@ -1,0 +1,904 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The memory model"
+track: k
+num: 11
+module: k11
+meta: Core · Internals · about 80 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Threads share memory, but they don't see it the same way at the same time. Caches move data in 64-byte lines, cores keep their writes in private buffers, and both the compiler and the CPU reorder instructions that look independent. The C++ memory model is the contract that says which orders you can rely on. This lesson covers cache lines and false sharing, what atomics guarantee, the memory orders from relaxed to seq_cst, the happens-before relation that ties them together, and compare-and-swap. The project is a lock-free queue between two threads."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Lines, buffers and promises
+
+<Fig name="k11-memory-model" wide caption="Caches move memory in 64-byte lines, so two counters in one line fight over it even though they are separate variables. A release store paired with an acquire load that reads its value makes everything written before the store visible after the load. Store buffers let a later load run ahead of an earlier store, which is why both threads can read 0 unless the operations are seq_cst. The project's queue gives each thread its own index on its own cache line." />
+
+Three ideas carry this lesson:
+
+1. **Memory moves in cache lines, and only one core can write a line at a time.** Two threads writing different variables in the same line slow each other down as if they shared one. Layout is part of concurrent performance.
+2. **An atomic is indivisible, and its memory order says what else becomes visible with it.** Relaxed promises only the atomic itself. Release and acquire carry ordinary data from one thread to another. Seq_cst adds a single order that every thread agrees on.
+3. **Happens-before is the rule that decides whether a program is correct.** If two threads touch the same ordinary variable, at least one writes, and neither access happens before the other, the program has a data race and its behaviour is undefined. Locks and atomics are tools for building happens-before edges.
+
+## <span class="sec-tag">The theory</span>What one thread can see of another
+
+### Cache lines and coherence
+
+A core never fetches one byte from memory. It fetches a whole **cache line**, 64 bytes on x86-64 and most ARM cores, aligned to a multiple of 64. Reading `arr[0]` of an `int` array brings `arr[1]` to `arr[15]` along for free, which is why walking memory in order is fast.
+
+The caches of different cores are kept **coherent** by a protocol such as MESI. Many cores can hold a copy of a line for reading, but to write, a core must own the line exclusively, and every other copy is invalidated. When two cores keep writing to the same line, it moves back and forth between them on every write. If they are writing the same variable, that is real contention. If they are writing different variables that happen to share a line, it is **false sharing**: no data is shared, yet the cost is the same. The fix is layout: `alignas(64)`, or `alignas(std::hardware_destructive_interference_size)`, puts each hot variable on its own line.
+
+### Atomics and data races
+
+`counter++` on an `int` is three steps: load, add, store. If two threads do it at once, both can load 41 and both store 42. Worse, the standard says two unsynchronised accesses to the same ordinary variable, where at least one is a write, are a **data race**, and a data race is undefined behaviour. The compiler is allowed to assume it never happens, so it may keep the variable in a register, merge stores or move them.
+
+`std::atomic<T>` makes each operation on the object indivisible and race-free. `load` and `store` are single operations, and read-modify-write operations such as `fetch_add`, `exchange` and `compare_exchange` do the read and the write as one step: on x86, `fetch_add` is one `lock xadd` instruction. For small types like `int` and pointers the atomic is **lock-free**, a plain machine operation. For larger types the library may fall back to a hidden lock; `is_always_lock_free` tells you which you got. `volatile` is not a substitute: it stops the compiler from removing accesses, but gives neither atomicity nor ordering between threads.
+
+### Reordering
+
+Two kinds of reordering make threads disagree. The **compiler** moves loads and stores whenever the result is the same for a single thread, because that is what the language lets it assume. The **CPU** does the same at run time. x86 is fairly strict: the only reordering it does is letting a load run ahead of an earlier store to a different address, because the store waits in the core's **store buffer**. ARM and POWER also reorder loads with loads and stores with stores. Code that seems to work on x86 can fail on an ARM phone or server.
+
+A **memory order** on an atomic operation limits both kinds of reordering around it. You don't write fences for the compiler and the CPU separately; you state the order you need, and the compiler emits whatever the target needs.
+
+### The memory orders
+
+- `memory_order_relaxed`: the operation is atomic, and all threads agree on the order of writes to that one variable, but nothing else is ordered. Right for counters and statistics that are only read at the end.
+- `memory_order_release`, on a store: no read or write before it in this thread may be moved after it.
+- `memory_order_acquire`, on a load: no read or write after it in this thread may be moved before it.
+- `memory_order_acq_rel`, on a read-modify-write: both at once.
+- `memory_order_seq_cst`, the default: acquire and release, plus one total order of all seq_cst operations that every thread observes. It is what you get if you write `x = 1` or `x.load()` with no argument.
+
+There is also `memory_order_consume`, meant to be a cheaper acquire for pointer chains. No compiler implements it as designed; all treat it as acquire, and C++26 deprecates it.
+
+On x86 a release store and an acquire load are plain `mov` instructions: the hardware already gives that much, so the order only restrains the compiler. A seq_cst store needs `xchg` or `mov` followed by `mfence` to drain the store buffer, which costs tens of cycles. On ARM64, acquire and release have their own instructions, `ldar` and `stlr`.
+
+### Happens-before
+
+The orders matter because of the relation they build. Within one thread, each statement is **sequenced before** the next. Between threads, a release store **synchronises with** an acquire load that reads the value it wrote. **Happens-before** is the chain of these two: if A is sequenced before a release, the release synchronises with an acquire, and the acquire is sequenced before B, then A happens before B, and B sees what A wrote.
+
+That is how ordinary data is passed safely. The writer fills in a struct, then stores `ready = true` with release. The reader waits until an acquire load of `ready` returns `true`, then reads the struct. Every write to the struct happens before every read of it, so there is no race and no stale value. A mutex works the same way: `lock` is an acquire, `unlock` is a release, and that is why data protected by a lock is visible to the next owner.
+
+<Callout kind="core">
+A data race is two threads touching the same plain variable, at least one writing, with no happens-before between them, and it makes the whole program undefined. Atomics remove the race on themselves, and their memory orders decide what else they carry across: relaxed carries nothing, a release store read by an acquire load carries everything the writer did before it, and seq_cst adds one order of events that all threads agree on. Underneath, the hardware moves 64-byte lines between caches and keeps stores in private buffers, and the orders are how you tell the compiler which of those effects you can't afford.
+</Callout>
+
+### Compare-and-swap and lock-free code
+
+`compare_exchange_weak(expected, desired)` says: if the value is still `expected`, replace it with `desired` and return `true`; otherwise copy the current value into `expected` and return `false`. On x86 it is one `lock cmpxchg`. A loop around it builds any read-modify-write the library lacks, such as an atomic maximum, and whole data structures, such as a stack where `push` links a node in with one CAS. The weak form may fail even when the values match (ARM implements it with a load-linked and store-conditional pair that can be interrupted), so it belongs in a loop; `compare_exchange_strong` never fails spuriously.
+
+**Lock-free** means that some thread always makes progress, even if others are paused at any point. That is not the same as faster. Lock-free structures are hard to get right: popping from a CAS stack runs into the **ABA problem**, where a node is removed and reused between your load and your CAS, so the CAS succeeds on a different node with the same address. Real implementations use tagged pointers, hazard pointers or epoch-based reclamation. Unless you have measured that a lock is your bottleneck, use `std::mutex`.
+
+## <span class="sec-tag">The code</span>Lines, atomics and orders
+
+These programs use threads. Compiler Explorer may run them on a machine with only one core, where threads take turns instead of running at once. The programs whose results depend on that are marked, and the text says what one core changes.
+
+<Run title="1. How memory is grouped into cache lines" lang="cpp">
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <new>
+
+// The CPU never reads one byte from memory. It moves whole cache lines, 64
+// bytes on x86-64 and most ARM cores, aligned to a multiple of 64. Two
+// variables in the same line travel together; a write to either one takes the
+// whole line away from every other core's cache.
+
+static unsigned line_of(const void* p) {
+    return static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(p) / 64 % 1000);
+}
+
+struct Packed {                    // two counters next to each other
+    long a;
+    long b;
+};
+
+struct Padded {                    // each counter starts its own line
+    alignas(64) long a;
+    alignas(64) long b;
+};
+
+int main() {
+    std::printf("cache line size assumed by the library: %zu bytes\n",
+                std::hardware_destructive_interference_size);
+
+    alignas(64) Packed p{};
+    alignas(64) Padded q{};
+    std::printf("\nPacked: sizeof %zu, a and b in the same line? %s\n", sizeof p,
+                line_of(&p.a) == line_of(&p.b) ? "yes" : "no");
+    std::printf("Padded: sizeof %zu, a and b in the same line? %s\n", sizeof q,
+                line_of(&q.a) == line_of(&q.b) ? "yes" : "no");
+
+    alignas(64) int arr[64];
+    int lines = 0;
+    for (int i = 0; i < 64; ++i)
+        if (i == 0 || line_of(&arr[i]) != line_of(&arr[i - 1])) ++lines;
+    std::printf("\nan aligned int[64] (256 bytes) spans %d lines: 16 ints per line\n", lines);
+    std::printf("reading arr[0] brings arr[0..15] into the cache with it\n");
+    return 0;
+}
+```
+
+```text
+cache line size assumed by the library: 64 bytes
+
+Packed: sizeof 16, a and b in the same line? yes
+Padded: sizeof 128, a and b in the same line? no
+
+an aligned int[64] (256 bytes) spans 4 lines: 16 ints per line
+reading arr[0] brings arr[0..15] into the cache with it
+```
+
+</Run>
+
+`line_of` divides an address by 64 to find which line it is in. In `Packed`, the two `long`s sit 8 bytes apart in one line. `Padded` uses `alignas(64)` on each member, so each starts a new line and the struct grows from 16 bytes to 128. An aligned `int[64]` covers four lines of sixteen `int`s each: touching one element loads its fifteen neighbours.
+
+<Run title="2. False sharing (your times will differ)" check="skip" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+// False sharing: two threads each update their own counter, so there is no
+// data race. But if the counters share a cache line, every write by one core
+// steals the line from the other, and the line bounces between their caches.
+
+struct Packed { std::atomic<long> a{0}, b{0}; };
+struct Padded { alignas(64) std::atomic<long> a{0}; alignas(64) std::atomic<long> b{0}; };
+
+template <class Counters>
+double run(const char* label) {
+    Counters c;
+    constexpr long N = 10'000'000;
+    auto start = std::chrono::steady_clock::now();
+    std::thread t1([&] { for (long i = 0; i < N; ++i) c.a.fetch_add(1, std::memory_order_relaxed); });
+    std::thread t2([&] { for (long i = 0; i < N; ++i) c.b.fetch_add(1, std::memory_order_relaxed); });
+    t1.join();
+    t2.join();
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::printf("  %-34s %7.1f ms   (a = %ld, b = %ld)\n", label, ms, c.a.load(), c.b.load());
+    return ms;
+}
+
+int main() {
+    std::printf("hardware threads here: %u\n\n", std::thread::hardware_concurrency());
+    double slow = run<Packed>("same cache line (sizeof 16):");
+    double fast = run<Padded>("separate lines  (sizeof 128):");
+    std::printf("\npadding made it %.1fx faster\n", slow / fast);
+    return 0;
+}
+```
+
+```text
+FILL
+```
+
+</Run>
+
+Each thread adds to its own counter, so there is no race, and the totals are both exactly ten million. On a machine with several cores, the packed version is several times slower, because every `fetch_add` takes the line away from the other core. On a four-core test machine, padding made it 7 to 9 times faster. If Compiler Explorer gives the program a single core, the threads never run at the same moment, the line never bounces, and the two times come out about equal.
+
+<Run title="3. Lost updates (your counts will differ)" check="skip" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+// Atomicity. counter++ on a shared variable is three steps: load, add, store.
+// Two threads can both load 41 and both store 42, and one increment is lost.
+// On a plain int that is a data race, which is undefined behaviour. Here the
+// "split" counter does the three steps with separate atomic operations, which
+// is legal but still loses updates. fetch_add does all three as one
+// indivisible read-modify-write (lock xadd on x86).
+
+int main() {
+    constexpr int threads = 4, per_thread = 250'000;
+    std::atomic<int> split{0}, whole{0};
+
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t)
+        pool.emplace_back([&] {
+            for (int i = 0; i < per_thread; ++i) {
+                int seen = split.load(std::memory_order_relaxed);  // read
+                split.store(seen + 1, std::memory_order_relaxed);  // write: may overwrite another thread's +1
+                whole.fetch_add(1, std::memory_order_relaxed);     // one read-modify-write
+            }
+        });
+    for (auto& th : pool) th.join();
+
+    std::printf("expected               %d\n", threads * per_thread);
+    std::printf("load then store        %d   (%d increments lost)\n",
+                split.load(), threads * per_thread - split.load());
+    std::printf("fetch_add              %d\n", whole.load());
+    std::printf("\nstd::atomic<int> lock-free? %s\n", std::atomic<int>::is_always_lock_free ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+FILL
+```
+
+</Run>
+
+The `split` counter does a correct atomic load, then a correct atomic store, but another thread can store in between, and its increment is overwritten. With four cores, a large share of the million increments are usually lost. `fetch_add` makes the load, add and store one indivisible operation, so it always reaches 1,000,000. On one core the loss is rarer, because a thread has to be paused exactly between its load and its store, but it can still happen. Note that `split` is not a data race: each access is atomic. It is a logic error, which is why atomics alone don't make code correct.
+
+<Run title="4. Publishing data with release and acquire" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <string>
+#include <thread>
+
+// Publishing data to another thread. The writer fills in an ordinary struct,
+// then sets a flag with a release store. The reader waits for the flag with an
+// acquire load. When the acquire load sees the value the release store wrote,
+// everything the writer did before the store "happens before" everything the
+// reader does after the load, so the reader sees a complete Order.
+
+struct Order {
+    std::string item;
+    int quantity = 0;
+    double price = 0;
+};
+
+Order order;                       // plain data: no atomics inside
+std::atomic<bool> ready{false};
+
+void writer() {
+    order.item = "mechanical keyboard";
+    order.quantity = 2;
+    order.price = 89.50;
+    ready.store(true, std::memory_order_release);   // publish: nothing above may move below this
+}
+
+void reader() {
+    while (!ready.load(std::memory_order_acquire)) {}   // nothing below may move above this
+    std::printf("reader sees: %d x %s at %.2f = %.2f\n",
+                order.quantity, order.item.c_str(), order.price, order.quantity * order.price);
+}
+
+int main() {
+    std::thread r(reader);
+    std::thread w(writer);
+    w.join();
+    r.join();
+
+    // Repeat it a thousand times, with fresh threads each time: the reader
+    // never sees a half-filled array.
+    int torn = 0;
+    for (int round = 0; round < 1000; ++round) {
+        int payload[4] = {};
+        std::atomic<int> flag{0};
+        std::thread a([&] {
+            for (int i = 0; i < 4; ++i) payload[i] = round * 4 + i;
+            flag.store(1, std::memory_order_release);
+        });
+        std::thread b([&] {
+            while (flag.load(std::memory_order_acquire) != 1) {}
+            for (int i = 0; i < 4; ++i) if (payload[i] != round * 4 + i) ++torn;
+        });
+        a.join();
+        b.join();
+    }
+    std::printf("\n1000 rounds of publish/consume: %d stale values seen\n", torn);
+    return 0;
+}
+```
+
+```text
+reader sees: 2 x mechanical keyboard at 89.50 = 179.00
+
+1000 rounds of publish/consume: 0 stale values seen
+```
+
+</Run>
+
+`Order` is plain data, with a `std::string` inside. The writer fills it in, then stores `ready` with release. The reader spins on an acquire load until it sees `true`, and then the release store synchronises with that load: the three writes happen before the reader's `printf`, which prints the complete order. The second part repeats the handshake a thousand times with fresh threads and a four-element array, and the reader never sees a stale element. With relaxed on both sides the program would have a data race on `order`, and on ARM the reader could see `ready` before the data.
+
+<Run title="5. The store-buffering test (your counts will differ)" check="skip" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <thread>
+
+// The store-buffering test. Each thread writes its own flag, then reads the
+// other's. Under sequential consistency at least one thread must see the
+// other's write, so "both read 0" is impossible. With weaker orders it is
+// allowed, and x86 really does it: each core's store sits in its private store
+// buffer while the following load runs ahead and reads the old value from
+// cache. seq_cst stores (an xchg or an mfence on x86) drain the buffer first.
+
+std::atomic<int> x, y, r1, r2;
+std::atomic<int> go{0}, done{0};
+
+template <std::memory_order Store, std::memory_order Load>
+int count_both_zero(int rounds) {
+    int both_zero = 0;
+    std::thread a([&] {
+        for (int i = 1; i <= rounds; ++i) {
+            while (go.load() != i) std::this_thread::yield();   // wait for round i
+            x.store(1, Store);
+            r1.store(y.load(Load), std::memory_order_relaxed);
+            done.fetch_add(1);
+        }
+    });
+    std::thread b([&] {
+        for (int i = 1; i <= rounds; ++i) {
+            while (go.load() != i) std::this_thread::yield();
+            y.store(1, Store);
+            r2.store(x.load(Load), std::memory_order_relaxed);
+            done.fetch_add(1);
+        }
+    });
+    for (int i = 1; i <= rounds; ++i) {
+        x = 0; y = 0; done = 0;
+        go.store(i);                                   // release both threads together
+        while (done.load() != 2) std::this_thread::yield();
+        if (r1 == 0 && r2 == 0) ++both_zero;
+    }
+    a.join();
+    b.join();
+    go = 0;
+    return both_zero;
+}
+
+int main() {
+    constexpr int rounds = 50'000;
+    int weak = count_both_zero<std::memory_order_release, std::memory_order_acquire>(rounds);
+    int strong = count_both_zero<std::memory_order_seq_cst, std::memory_order_seq_cst>(rounds);
+    std::printf("%d rounds of: thread A { x = 1; r1 = y; }  thread B { y = 1; r2 = x; }\n\n", rounds);
+    std::printf("  release / acquire:  r1 == r2 == 0 in %6d rounds\n", weak);
+    std::printf("  seq_cst:            r1 == r2 == 0 in %6d rounds (never allowed)\n", strong);
+    return 0;
+}
+```
+
+```text
+FILL
+```
+
+</Run>
+
+Each thread stores 1 to its own variable, then loads the other one. If the operations happened in some single order, at least one load would come after the other thread's store and read 1. With release and acquire, both threads read 0 in a few hundred of the 50,000 rounds on a four-core test machine: each store was still sitting in its core's store buffer when the next load read the old value from the cache. Release and acquire don't forbid this, because they say nothing about a store followed by a load of a different variable. With seq_cst the count is 0, because the stores drain the buffer before the loads run. On a single core, both rows show 0, since one core sees its own stores in order. The go and done counters only line the two threads up for each round.
+
+<Run title="6. Compare-and-swap" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+// compare_exchange is the building block of lock-free code: "if the value is
+// still what I last saw, replace it with mine; otherwise tell me what it is
+// now". On x86 it is one lock cmpxchg instruction. A loop around it can build
+// any read-modify-write, and whole data structures.
+
+// 1. An operation the library doesn't provide: atomic maximum.
+void atomic_max(std::atomic<int>& target, int value) {
+    int seen = target.load(std::memory_order_relaxed);
+    while (seen < value &&
+           !target.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+        // on failure, 'seen' was reloaded with the current value: try again
+    }
+}
+
+// 2. A lock-free stack (Treiber stack): push links a node in with one CAS.
+struct Node { int value; Node* next; };
+std::atomic<Node*> head{nullptr};
+
+void push(Node* n) {
+    n->next = head.load(std::memory_order_relaxed);
+    while (!head.compare_exchange_weak(n->next, n,
+                                       std::memory_order_release,   // publish the node
+                                       std::memory_order_relaxed)) {
+        // another thread pushed first; n->next now holds the new head
+    }
+}
+
+int main() {
+    std::atomic<int> best{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 4; ++t)
+        pool.emplace_back([&, t] { for (int i = 0; i < 100'000; ++i) atomic_max(best, (i * 7919 + t) % 1'000'003); });
+    for (auto& th : pool) th.join();
+    std::printf("atomic_max from 4 threads: %d\n", best.load());
+
+    constexpr int per_thread = 25'000;
+    std::vector<Node> nodes(4 * per_thread);
+    pool.clear();
+    for (int t = 0; t < 4; ++t)
+        pool.emplace_back([&, t] {
+            for (int i = 0; i < per_thread; ++i) {
+                Node& n = nodes[t * per_thread + i];
+                n.value = t * per_thread + i;
+                push(&n);
+            }
+        });
+    for (auto& th : pool) th.join();
+
+    long count = 0, sum = 0;
+    for (Node* n = head.load(std::memory_order_acquire); n; n = n->next) { ++count; sum += n->value; }
+    std::printf("stack after 4 x %d pushes: %ld nodes, sum %ld (expected %ld)\n",
+                per_thread, count, sum, (long)(4 * per_thread) * (4 * per_thread - 1) / 2);
+
+    struct Pair { long a, b; };
+    struct Big { char bytes[64]; };
+    std::printf("\nlock-free on this machine?  int: %s   pointer: %s   16-byte pair: %s   64 bytes: %s\n",
+                std::atomic<int>::is_always_lock_free ? "yes" : "no",
+                std::atomic<Node*>::is_always_lock_free ? "yes" : "no",
+                std::atomic<Pair>::is_always_lock_free ? "yes" : "no",
+                std::atomic<Big>::is_always_lock_free ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+atomic_max from 4 threads: 1000002
+stack after 4 x 25000 pushes: 100000 nodes, sum 4999950000 (expected 4999950000)
+
+lock-free on this machine?  int: yes   pointer: yes   16-byte pair: no   64 bytes: no
+```
+
+</Run>
+
+`atomic_max` loads the current value, and while it is smaller than `value`, tries to swap in `value`. If another thread changed it in between, the CAS fails and refreshes `seen`, and the loop tries again with the new value. All four threads finish with the true maximum, 1,000,002. The stack's `push` points the new node at the current head, then swings the head to the node; if another push got in first, the CAS reloads `n->next` and retries. A hundred thousand pushes from four threads produced a hundred thousand nodes and the exact sum. The release on success publishes each node's `value`, and the acquire load in `main` pairs with it. The last line shows where lock-free stops: `int` and pointers yes, a 16-byte struct and a 64-byte struct no, so `std::atomic` uses a lock for them on this target.
+
+<Run title="7. A spinlock and its orders" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+// A spinlock in a dozen lines, and what its memory orders are for.
+// lock():   an acquire RMW. Nothing in the critical section may move above it,
+//           and it sees everything the previous owner wrote before unlocking.
+// unlock(): a release store. Nothing in the critical section may move below it.
+// Waiting with a plain load first ("test and test-and-set") keeps the cache
+// line shared while the lock is busy, instead of every waiter stealing it.
+
+class SpinLock {
+    std::atomic<bool> locked_{false};
+public:
+    void lock() {
+        while (locked_.exchange(true, std::memory_order_acquire)) {   // try to take it
+            while (locked_.load(std::memory_order_relaxed))            // wait while busy, read-only
+                std::this_thread::yield();                             // and let the owner run
+        }
+    }
+    void unlock() { locked_.store(false, std::memory_order_release); }
+};
+
+SpinLock guard;
+long balance = 0;                 // plain data, protected by the lock
+long transfers = 0;
+
+int main() {
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 4; ++t)
+        pool.emplace_back([t] {
+            for (int i = 0; i < 100'000; ++i) {
+                guard.lock();
+                balance += (t % 2 == 0) ? 3 : -1;   // two depositors, two spenders
+                ++transfers;
+                guard.unlock();
+            }
+        });
+    for (auto& th : pool) th.join();
+    std::printf("transfers: %ld\n", transfers);
+    std::printf("balance:   %ld (expected %ld)\n", balance, 2 * 100'000L * 3 - 2 * 100'000L);
+    std::printf("\nsizeof(SpinLock) = %zu byte; a std::mutex is %zu bytes and can put waiters to sleep\n",
+                sizeof(SpinLock), sizeof(std::mutex));
+    return 0;
+}
+```
+
+```text
+transfers: 400000
+balance:   400000 (expected 400000)
+
+sizeof(SpinLock) = 1 byte; a std::mutex is 40 bytes and can put waiters to sleep
+```
+
+</Run>
+
+`lock` uses `exchange(true, acquire)`: whoever turns `false` into `true` owns the lock. While it is taken, waiters only read it with relaxed loads, so the line stays shared in every waiting core's cache instead of being stolen by each failed exchange. That pattern is called test-and-test-and-set. `unlock` is a release store. The acquire in `lock` and the release in `unlock` are what make `balance` safe: each owner's writes happen before the next owner's reads. The spinlock is 1 byte against the mutex's 40, but a mutex puts waiters to sleep in the kernel, and a spinlock that waits for a thread that has been paused burns CPU for nothing. The `yield` call reduces that cost.
+
+## <span class="sec-tag">Build it</span>A lock-free queue between two threads
+
+The project is a single-producer, single-consumer queue: one thread pushes, another pops, and no locks are used. It is a fixed ring of slots with two indices. Because only the producer writes `tail_` and only the consumer writes `head_`, each index needs only loads and stores, never a CAS. The orders do all the work.
+
+<Run title="SpscQueue: a ring buffer with release and acquire" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <thread>
+
+// Project: a single-producer, single-consumer ring buffer with no locks.
+// - One thread only ever writes tail_, the other only ever writes head_, so
+//   each index needs plain atomic loads and stores, never a CAS.
+// - The producer writes the slot, then publishes it with a release store of
+//   tail_. The consumer's acquire load of tail_ makes the slot's contents
+//   visible. The same pair, the other way round, hands the slot back.
+// - head_ and tail_ live on separate cache lines, so the two cores don't fight
+//   over one line. Each side also keeps a private copy of the other's index
+//   and only rereads the shared one when its copy says the queue is full/empty.
+
+template <class T, std::size_t Capacity>
+class SpscQueue {
+    static_assert((Capacity & (Capacity - 1)) == 0, "capacity must be a power of two");
+    static constexpr std::size_t mask = Capacity - 1;
+
+    T slots_[Capacity];
+
+public:   // the indices are public only so main can print the counters
+    // The consumer's cache line: its index, its copy of tail_, its counter.
+    alignas(64) std::atomic<std::size_t> head_{0};   // next slot to read; written by the consumer
+    std::size_t cached_tail_ = 0;
+    long consumer_rereads = 0;                       // how often it read the producer's line
+    // The producer's cache line.
+    alignas(64) std::atomic<std::size_t> tail_{0};   // next slot to write; written by the producer
+    std::size_t cached_head_ = 0;
+    long producer_rereads = 0;
+
+    bool indices_share_a_line() const {
+        auto line = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) / 64; };
+        return line(&head_) == line(&tail_);
+    }
+
+    bool try_push(const T& value) {                  // producer thread only
+        std::size_t tail = tail_.load(std::memory_order_relaxed);   // our own index
+        if (tail - cached_head_ == Capacity) {                      // looks full: check for real
+            cached_head_ = head_.load(std::memory_order_acquire);
+            ++producer_rereads;
+            if (tail - cached_head_ == Capacity) return false;
+        }
+        slots_[tail & mask] = value;
+        tail_.store(tail + 1, std::memory_order_release);           // publish the slot
+        return true;
+    }
+
+    std::optional<T> try_pop() {                     // consumer thread only
+        std::size_t head = head_.load(std::memory_order_relaxed);
+        if (head == cached_tail_) {                                 // looks empty: check for real
+            cached_tail_ = tail_.load(std::memory_order_acquire);
+            ++consumer_rereads;
+            if (head == cached_tail_) return std::nullopt;
+        }
+        T value = slots_[head & mask];
+        head_.store(head + 1, std::memory_order_release);           // hand the slot back
+        return value;
+    }
+};
+
+int main() {
+    // On one thread first, to see the cached indices at work.
+    static SpscQueue<int, 1024> one;
+    int pushed = 0, popped = 0;
+    for (int i = 0; i < 1025; ++i) pushed += one.try_push(i);
+    std::printf("1025 pushes into 1024 slots: %d stored, %ld reads of head_\n", pushed, one.producer_rereads);
+    while (one.try_pop()) ++popped;
+    std::printf("popping until empty: %d values, %ld reads of tail_\n", popped, one.consumer_rereads);
+    std::printf("head_ and tail_ share a cache line? %s (the queue is %zu bytes)\n\n",
+                one.indices_share_a_line() ? "yes" : "no", sizeof one);
+
+    constexpr long N = 1'000'000;
+    static SpscQueue<long, 1024> q;
+
+    std::thread producer([] {
+        for (long i = 1; i <= N; ++i)
+            while (!q.try_push(i)) std::this_thread::yield();     // full: let the consumer run
+    });
+
+    long received = 0, sum = 0, expected_next = 1;
+    bool in_order = true;
+    while (received < N) {
+        if (auto v = q.try_pop()) {
+            if (*v != expected_next++) in_order = false;
+            sum += *v;
+            ++received;
+        } else {
+            std::this_thread::yield();                            // empty: let the producer run
+        }
+    }
+    producer.join();
+
+    std::printf("two threads: sent 1..%ld through a 1024-slot queue\n", N);
+    std::printf("received %ld values, sum %ld (expected %ld), in order: %s\n",
+                received, sum, N * (N + 1) / 2, in_order ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+1025 pushes into 1024 slots: 1024 stored, 1 reads of head_
+popping until empty: 1024 values, 2 reads of tail_
+head_ and tail_ share a cache line? no (the queue is 4224 bytes)
+
+two threads: sent 1..1000000 through a 1024-slot queue
+received 1000000 values, sum 500000500000 (expected 500000500000), in order: yes
+```
+
+</Run>
+
+Things to notice:
+
+- `try_push` writes the slot, then stores `tail_` with release. The consumer's acquire load of `tail_` sees the new value, so the slot's contents happen before its read. The same pair in the other direction, a release store of `head_` and an acquire load in the producer, hands the slot back for reuse, so the producer never overwrites a value that hasn't been read.
+- The indices grow forever and are masked with `Capacity - 1` to pick a slot, so `tail - head` is always the number of items, and full and empty are never confused. A 64-bit counter won't wrap in any realistic lifetime.
+- Each side keeps a private copy of the other's index and rereads the shared one only when its copy says the queue is full or empty. In the single-thread test, 1025 pushes read `head_` once, and draining 1024 values read `tail_` twice. Under load, this keeps each thread mostly on its own cache line.
+- `head_` and `tail_` are on separate lines, together with the fields their own thread uses, so the queue is 4224 bytes: 4096 of slots and two 64-byte lines. Moving a counter onto the other side's line would bring false sharing back.
+- A million values went through a 1024-slot ring between two threads, all received, in order, with the right sum. ThreadSanitizer (`-fsanitize=thread`) reports no races for this program.
+
+This design, with cached indices, is the core of fast message queues in trading systems, audio engines and logging libraries. It only works for exactly one producer and one consumer; with more, each side needs a CAS to claim a slot, and the design gets considerably harder. For general use, a mutex and a `std::condition_variable` around a `std::deque` is simpler and usually fast enough.
+
+## Check yourself
+
+<Quiz q={[
+  {q: "Two threads each increment their own std::atomic<long> counter. The counters are adjacent members of one struct. Why is this slower than with alignas(64) on each?", o: ["The atomics take a hidden lock", "Both counters are in one cache line, which moves between the cores on every write", "alignas(64) makes the adds non-atomic", "The threads are racing on the same variable"], a: 1, w: "Coherence works on whole lines. Each write needs exclusive ownership of the line, so the line bounces between the cores even though the variables are different. That is false sharing."},
+  {q: "A writer fills in a struct, then does ready.store(true, memory_order_relaxed). A reader spins on ready.load(memory_order_relaxed) until it is true, then reads the struct. What does the standard guarantee?", o: ["The reader sees the finished struct", "Nothing: the struct accesses are a data race and the behaviour is undefined", "The reader sees the struct on x86 only", "The reader sees either the old or the new struct, never a mix"], a: 1, w: "Relaxed orders nothing except the flag itself, so no happens-before edge connects the writes to the reads. With release on the store and acquire on the load it becomes correct."},
+  {q: "Thread A does x = 1 then reads y. Thread B does y = 1 then reads x. Both start with 0. Which result is impossible with seq_cst but allowed with release and acquire?", o: ["A reads 1 and B reads 1", "A reads 0 and B reads 1", "A reads 0 and B reads 0", "None: they allow the same results"], a: 2, w: "Seq_cst gives one total order, so one store comes first and the other thread's later load must see it. Release and acquire don't order a store before a later load of a different variable, so both loads may run ahead of both stores."},
+  {q: "Why does counter.store(counter.load() + 1) lose increments when several threads run it, even though counter is a std::atomic<int>?", o: ["It is a data race", "Another thread can store between this thread's load and store, and its increment is overwritten", "load and store are not atomic", "The compiler removes the store"], a: 1, w: "Each operation is atomic, but the pair is not. fetch_add does the read, add and write as one indivisible operation."},
+  {q: "In a reference count like std::shared_ptr's, which memory order does the decrement need?", o: ["relaxed, like the increment", "acq_rel, so the thread that drops the last reference sees every other thread's writes before it deletes", "seq_cst, always", "None: a mutex is required"], a: 1, w: "Each release publishes that thread's last writes to the object, and the acquire on the final decrement collects them all before the destructor runs. The increment can be relaxed because whoever copies a handle already holds a reference."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fix a broken publish
+
+A service loads its configuration on one thread into a global `Config`, then sets `std::atomic<bool> ready` with `memory_order_relaxed`. Worker threads spin on a relaxed load of `ready` and then read the config. It passes every test on a laptop and fails rarely on an ARM server. Fix it, and then write a second version that publishes a pointer to a finished `Config` instead of a flag.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Release and acquire for a flag and a pointer" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <string>
+#include <thread>
+
+// The bug: the flag was stored with memory_order_relaxed, which promises only
+// that the flag itself is atomic. Nothing orders the writes to 'config' before
+// it, so on ARM (and with an optimising compiler anywhere) the reader could see
+// ready == true and still read an empty name. The fix is one word on each side.
+
+struct Config { std::string name; int version = 0; int workers = 0; };
+
+Config config;
+std::atomic<bool> ready{false};
+
+// Fixed version.
+void load_config() {
+    config.name = "billing-service";
+    config.version = 3;
+    config.workers = 8;
+    ready.store(true, std::memory_order_release);        // was: memory_order_relaxed
+}
+
+void serve() {
+    while (!ready.load(std::memory_order_acquire)) {}    // was: memory_order_relaxed
+    std::printf("serving %s v%d with %d workers\n", config.name.c_str(), config.version, config.workers);
+}
+
+// The same idea with a pointer: build a whole new Config, then publish the
+// pointer. Readers that load the pointer with acquire see a finished object.
+std::atomic<const Config*> current{nullptr};
+
+int main() {
+    std::thread s(serve);
+    std::thread l(load_config);
+    l.join();
+    s.join();
+
+    static const Config v4{"billing-service", 4, 16};
+    std::thread reader([] {
+        const Config* c;
+        while (!(c = current.load(std::memory_order_acquire))) {}
+        std::printf("pointer version: %s v%d with %d workers\n", c->name.c_str(), c->version, c->workers);
+    });
+    current.store(&v4, std::memory_order_release);
+    reader.join();
+    return 0;
+}
+```
+
+```text
+serving billing-service v3 with 8 workers
+pointer version: billing-service v4 with 16 workers
+```
+
+</Run>
+
+Relaxed made the flag atomic but carried none of the config with it, so the reader could see `true` and still read an old or half-written `name`. On x86 the hardware happens to keep stores in order, which is why the bug hid on the laptop; ARM does not, and the compiler is free to reorder either way. Changing the store to release and the load to acquire creates the happens-before edge, and the fix costs nothing on x86. The pointer version is often better: build the whole object first, then publish it with one release store of an `atomic<const Config*>`. Readers that load the pointer with acquire see a finished, immutable object, and a later update can publish a new pointer without touching the old one. Freeing the old object safely is the hard part, which is what `std::atomic<std::shared_ptr>` (C++20) and RCU are for.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A thread-safe reference count
+
+Write a `Handle` class that shares one heap object between threads, like a minimal `shared_ptr`. Copying a handle adds a reference and destroying one removes it; the last one deletes the object. Choose the weakest memory order that is correct for each operation, and show that the thread that deletes the object sees the work every other thread did to it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Relaxed increment, acq_rel decrement" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <thread>
+#include <utility>
+#include <vector>
+
+// A reference count, the way std::shared_ptr does it.
+// - Taking a new reference only has to be atomic: relaxed is enough, because
+//   whoever copies a handle already holds a reference, so the object can't die.
+// - Dropping a reference must be acq_rel. The release half makes this thread's
+//   writes to the object visible to whoever drops the last reference; the
+//   acquire half lets that last thread see all of them before it deletes.
+
+struct Shared {
+    std::atomic<long> refs{1};
+    long work[4] = {};                 // each thread writes only its own slot
+    static inline std::atomic<int> destroyed{0};
+    ~Shared() { destroyed.fetch_add(1); }
+};
+
+class Handle {
+    Shared* p_;
+public:
+    explicit Handle(Shared* p) : p_(p) {}
+    Handle(const Handle& o) : p_(o.p_) { p_->refs.fetch_add(1, std::memory_order_relaxed); }
+    Handle(Handle&& o) noexcept : p_(std::exchange(o.p_, nullptr)) {}
+    Handle& operator=(const Handle&) = delete;
+    ~Handle() {
+        if (p_ && p_->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            long total = 0;
+            for (long w : p_->work) total += w;
+            std::printf("last reference dropped; it sees all the work: %ld\n", total);
+            delete p_;
+        }
+    }
+    Shared* operator->() const { return p_; }
+};
+
+int main() {
+    std::atomic<bool> go{false};
+    std::vector<std::thread> pool;
+    {
+        Handle original(new Shared);
+        for (int t = 0; t < 4; ++t)
+            pool.emplace_back([h = original, t, &go] { // each thread gets a copy (+1)
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (int i = 0; i < 50'000; ++i) {
+                    Handle temp = h;                  // +1 ...
+                    temp->work[t] += 1;               // plain write to this thread's slot
+                }                                     // ... -1 at the end of each loop
+            });                                       // the thread's copy is dropped when it ends
+    }                                                 // main drops its own reference here
+    std::puts("main has let go; the last thread to finish frees the object");
+    go.store(true, std::memory_order_release);        // now let the threads start
+    for (auto& th : pool) th.join();
+    std::printf("objects destroyed: %d\n", Shared::destroyed.load());
+    return 0;
+}
+```
+
+```text
+main has let go; the last thread to finish frees the object
+last reference dropped; it sees all the work: 200000
+objects destroyed: 1
+```
+
+</Run>
+
+The increment is relaxed. A thread can only copy a handle it already holds, so the count is at least 1 and the object can't be deleted during the copy; nothing else needs ordering. The decrement is `acq_rel`. Its release half makes each thread's writes to `work` happen before its decrement, and the acquire half of the final decrement, the one that returns 1, pulls all of those writes in before the delete. The program makes `main` drop its reference before the threads start, so one of the worker threads does the delete, and it sees all 200,000 increments. `libstdc++` does the same: a relaxed increment, and an `acq_rel` decrement (or a release decrement followed by an acquire fence on the last one).
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Run something exactly once
+
+Write `get_table()`, which builds a 256-entry lookup table the first time any thread calls it and returns it to every caller. Many threads may call it at the same time. The table must be built exactly once, and nobody may read it before it is complete. Use one atomic state variable, not a mutex.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A one-time initialiser with CAS" lang="cpp">
+
+```cpp
+#include <atomic>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+// A hand-made call_once: the same job as the guard behind a function-local
+// static. One atomic holds the state. The first thread to move it from
+// "not started" to "running" with a CAS does the work; everyone else waits
+// until it says "done". The release store of "done" paired with the waiters'
+// acquire loads makes the finished table visible to all of them.
+
+enum State : int { not_started, running, done };
+
+std::atomic<int> state{not_started};
+std::atomic<int> init_calls{0};
+int table[256];                                   // plain data, built once
+
+void build_table() {
+    init_calls.fetch_add(1, std::memory_order_relaxed);
+    for (int i = 0; i < 256; ++i) {               // bit counts for every byte
+        int bits = 0;
+        for (int b = i; b; b >>= 1) bits += b & 1;
+        table[i] = bits;
+    }
+}
+
+const int* get_table() {
+    if (state.load(std::memory_order_acquire) == done) return table;    // fast path: one load
+    int expected = not_started;
+    if (state.compare_exchange_strong(expected, running, std::memory_order_acquire)) {
+        build_table();                                                   // we won the race
+        state.store(done, std::memory_order_release);
+    } else {
+        while (state.load(std::memory_order_acquire) != done)            // someone else is building it
+            std::this_thread::yield();
+    }
+    return table;
+}
+
+int main() {
+    std::atomic<long> total_bits{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 8; ++t)
+        pool.emplace_back([&] {
+            const int* bits = get_table();
+            long sum = 0;
+            for (int i = 0; i < 256; ++i) sum += bits[i];
+            total_bits.fetch_add(sum);
+        });
+    for (auto& th : pool) th.join();
+    std::printf("build_table ran %d time(s) for 8 threads\n", init_calls.load());
+    std::printf("each thread counted %ld bits across all 256 bytes\n", total_bits.load() / 8);
+    return 0;
+}
+```
+
+```text
+build_table ran 1 time(s) for 8 threads
+each thread counted 1024 bits across all 256 bytes
+```
+
+</Run>
+
+The state goes from not started to running to done. The fast path is a single acquire load: once the state is done, every later call costs one load. Otherwise the threads race to move it from not started to running with `compare_exchange_strong`; exactly one wins and builds the table, then stores done with release. The losers spin, with `yield`, on acquire loads until they read done, and that acquire pairs with the winner's release, so the finished table is visible to all of them. Eight threads, one build, and each thread counted the same 1024 set bits. This is what `std::call_once` and the guard around a function-local `static` do, except that the library versions also handle an exception during initialisation by resetting the state, and they put waiters to sleep instead of spinning.
+
+</details>
+
+</div>

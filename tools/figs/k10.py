@@ -1,5 +1,5 @@
 from svg import Fig
-f = Fig(920, 540)
+f = Fig(920, 552)
 f.text(20, 26, 'Templates and the library underneath: copies, buffers and lookup', size=14, weight=700, mono=False)
 
 # --- top left: instantiation
@@ -45,14 +45,14 @@ def strobj(y, label, buf, buf_op):
     f.rect(160, y, 250, 34, fill='c', stroke='c', op=buf_op, r=4)
     f.text(285, y + 22, buf, size=11, anchor='middle', fill='ink' if buf_op > .1 else 'mute')
     f.text(410, y - 8, '32 bytes', size=11, fill='mute', anchor='end', mono=False)
-strobj(322, '"hello"', 'h e l l o \\0   (16-byte area)', .25)
-f.path('M 55 357 L 55 370 L 172 370 L 172 359', stroke='c', arrow=True)
-strobj(406, '"a much longer string of text"', 'unused', .05)
-f.path('M 55 441 L 55 470 L 158 470', stroke='bad', arrow=True)
-f.rect(160, 456, 250, 28, fill='bad', stroke='bad', op=.12, r=4)
-f.text(285, 474, 'heap: a much longer string…', size=11, anchor='middle')
-f.text(20, 510, 'Up to 15 chars: no allocation, ptr points into the object itself.', size=11, fill='mute', mono=False)
-f.text(20, 526, 'Longer: one heap block. Moving the string steals the block.', size=11, fill='mute', mono=False)
+strobj(332, '"hello"', 'h e l l o \\0   (16-byte area)', .25)
+f.path('M 55 367 L 55 380 L 172 380 L 172 369', stroke='c', arrow=True)
+strobj(418, '"a much longer string of text"', 'capacity (28)', .05)
+f.path('M 55 453 L 55 482 L 158 482', stroke='bad', arrow=True)
+f.rect(160, 468, 250, 28, fill='bad', stroke='bad', op=.12, r=4)
+f.text(285, 486, 'heap: a much longer string…', size=11, anchor='middle')
+f.text(20, 522, 'Up to 15 chars: no allocation, ptr points into the object itself.', size=11, fill='mute', mono=False)
+f.text(20, 538, 'Longer: one heap block. Moving the string steals the block.', size=11, fill='mute', mono=False)
 
 # --- bottom right: two-phase lookup
 f.text(X0, 296, 'Two-phase lookup for a name like describe(x)', size=13, weight=700, mono=False)
@@ -62,10 +62,10 @@ f.text(X0 + 14, 350, '    describe(x);     // depends on T', size=11)
 boxes = [('k', '1  at the definition', 'Ordinary lookup: sees only the describe overloads', 'declared above the template.'),
          ('ok', '2  at the instantiation', "ADL adds describe overloads from T's own namespace,", 'like shop::describe(Item). Nothing else is added.')]
 for i, (col, t, a, b) in enumerate(boxes):
-    y = 376 + i * 76
+    y = 376 + i * 74
     f.rect(X0, y, 420, 66, fill=col, stroke=col, op=.10, r=8)
     f.text(X0 + 14, y + 20, t, size=12, weight=700)
     f.text(X0 + 14, y + 38, a, size=11, fill='mute', mono=False)
     f.text(X0 + 14, y + 54, b, size=11, fill='mute', mono=False)
-f.text(X0, 526, 'So describe(int), declared after show, is never seen by show(5).', size=11, fill='mute', mono=False)
+f.text(X0, 538, 'So describe(int), declared after show, is never seen by show(5).', size=11, fill='mute', mono=False)
 f.save('k10-templates')
