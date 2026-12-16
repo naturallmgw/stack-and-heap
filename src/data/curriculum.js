@@ -33,7 +33,7 @@ export const T=[
 ['p2','Classes and objects','i','Members and access, constructors and destructors, initialiser lists, this, const member functions, static members, friends','A bank account class that enforces its own rules','classes-and-objects'],
 ['p3','RAII and smart pointers','i','Destructors as cleanup; the rules of zero, three and five; unique_ptr, shared_ptr, weak_ptr; make_unique','An RAII wrapper for a C file handle','raii-and-smart-pointers'],
 ['p4','Operator overloading and value types','i','Arithmetic and comparison operators, the <=> spaceship operator, stream operators, conversions and explicit','A Fraction class that behaves like a built-in number','operator-overloading'],
-['p5','Inheritance and polymorphism','i','virtual functions, override and final, abstract classes, virtual destructors, object slicing, multiple inheritance','A game entity system with a base class and three kinds of entity'],
+['p5','Inheritance and polymorphism','i','virtual functions, override and final, abstract classes, virtual destructors, object slicing, multiple inheritance','A game entity system with a base class and three kinds of entity','inheritance-and-polymorphism'],
 ['p6','Templates, part 1','i','Function and class templates, type deduction, specialisation, non-type template parameters','A generic fixed-size ring buffer'],
 ['p7','Containers and algorithms','i','vector, array, deque, list, map, unordered_map, set; iterators and invalidation; algorithms; lambdas; std::function','A word-frequency report using only standard containers'],
 ['p8','Errors and exceptions','a','throw and catch, stack unwinding, noexcept, exception-safety guarantees, std::optional, std::expected (C++23)','A config-file loader that reports errors three different ways'],
