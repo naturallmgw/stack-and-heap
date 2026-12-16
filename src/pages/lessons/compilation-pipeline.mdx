@@ -1,0 +1,931 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The compilation pipeline"
+track: k
+num: 1
+module: k1
+meta: Core · Internals · about 70 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Typing gcc area.c -o area runs four separate programs one after another, and running ./area starts two more before main is reached. This lesson follows one small program through every stage: the preprocessor's pasted text, the compiler's assembly, the assembler's bytes with holes in them, the linker's finished executable, and the kernel and dynamic loader that bring it to life. Every program on the page then turns round and inspects itself, so you can see each stage's fingerprints on real machine code."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Four programs to build, two more to run
+
+<Fig name="k1-pipeline" wide caption="The <code>gcc</code> command is a <b>driver</b>. It runs the preprocessor and compiler (both inside <code>cc1</code>), then the assembler <code>as</code>, then the linker <code>ld</code>. Each stage writes a file the next one reads; the flags <code>-E</code>, <code>-S</code> and <code>-c</code> stop the chain early so you can look. At run time the kernel and the dynamic loader finish the job." />
+
+Three ideas carry this lesson:
+
+1. **Each stage is a separate tool with a narrow job.** The preprocessor edits text and knows nothing about C. The compiler sees one file at a time and knows nothing about other files. The assembler turns text into bytes. The linker joins files by name. Most confusing errors become simple once you know which stage produced them.
+2. **Names stay unresolved for as long as possible.** The compiler writes `call printf` without knowing where `printf` is. The assembler leaves a four-byte hole and a note saying "put printf's address here". The linker fills some holes; the dynamic loader fills the rest when the program starts.
+3. **The compiler may change anything you can't observe.** It folded a whole loop into three constants in the example below and swapped `printf` for `puts` in another. This freedom, the **as-if rule**, is why optimised code looks so different from the source, and it comes back in Core 6, 7 and 12.
+
+The example used throughout is this file, `area.c`:
+
+```c
+#include <stdio.h>
+
+#define PI 3.14159265
+#define SQUARE(x) ((x) * (x))
+
+static int calls = 0;          /* file-local: only this file sees it */
+double total = 0.0;            /* global: other files could see it */
+
+static double circle_area(double r) {
+    ++calls;
+    return PI * SQUARE(r);
+}
+
+int main(void) {
+    for (int r = 1; r <= 3; ++r) total += circle_area(r);
+    printf("total area %.2f after %d calls\n", total, calls);
+    return 0;
+}
+```
+
+The outputs below come from GCC 13 on x86-64 Linux at `-O2`, with two distribution defaults (stack protection and control-flow protection) turned off so the listings match a plain GCC like the one on Compiler Explorer. Your numbers may differ a little; the shapes won't.
+
+## <span class="sec-tag">The theory</span>What each stage does
+
+### Stage 1: preprocessing (gcc -E)
+
+The preprocessor handles every line that starts with `#`. `#include <stdio.h>` is replaced by the whole text of `stdio.h`, and of every header *it* includes. Macros are replaced by their definitions. `#if` blocks are kept or deleted. The result is one long C file with no `#` directives left, called a **translation unit**:
+
+```text
+$ gcc -E area.c -o area.i
+$ wc -l area.c area.i
+   18 area.c
+  831 area.i
+```
+
+The last lines of `area.i` are your program, with the macros gone:
+
+```text
+static int calls = 0;
+double total = 0.0;
+
+static double circle_area(double r) {
+    ++calls;
+    return 3.14159265 * ((r) * (r));
+}
+```
+
+The other 813 lines come from `stdio.h` and the headers it includes: declarations, `typedef`s, blank lines, and about a hundred line markers (`# 12 "area.c"`) that tell the compiler which file and line each piece came from, so error messages point at your file and not at `area.i`. The preprocessor never checks whether any of this is valid C. A missing `#include` file is the only error it reports itself.
+
+### Stage 2: compiling (gcc -S)
+
+The compiler proper parses the translation unit, checks types, reports most errors, optimises, and writes assembly. At `-O2` it noticed that the loop always runs three times with known values, so it computed the three areas itself:
+
+```text
+$ gcc -S -O2 area.c -o area.s
+main:
+	subq	$8, %rsp
+	movl	calls(%rip), %eax
+	movsd	.LC0(%rip), %xmm0        # .LC0 = 3.14159265  (area for r = 1)
+	leaq	.LC3(%rip), %rdi         # .LC3 = the format string
+	addsd	total(%rip), %xmm0
+	addsd	.LC1(%rip), %xmm0        # .LC1 = 12.5663706  (r = 2)
+	addsd	.LC2(%rip), %xmm0        # .LC2 = 28.2743339  (r = 3)
+	leal	3(%rax), %esi            # calls + 3
+	movl	$1, %eax
+	movl	%esi, calls(%rip)
+	movsd	%xmm0, total(%rip)
+	call	printf@PLT
+	xorl	%eax, %eax
+	addq	$8, %rsp
+	ret
+```
+
+(The comments are added here; the constants appear in the file as pairs of 32-bit integers.) There is no loop and no `circle_area` function left: it was inlined, then its arithmetic was done at compile time. `calls` still gets 3 added and `total` still gets the sum, because those are visible results. That's the as-if rule at work. Note also `call printf@PLT`: the compiler names `printf` but has no idea where it is.
+
+### Stage 3: assembling (gcc -c)
+
+The assembler turns each instruction into bytes and writes an **object file**: machine code and data in named **sections** (`.text` for code, `.data` for initialised globals, `.bss` for zeroed ones, `.rodata` for constants), a **symbol table** of names, and **relocations**, the holes to fill:
+
+```text
+$ gcc -c -O2 area.c -o area.o
+$ nm area.o
+0000000000000008 b calls
+0000000000000000 T main
+                 U printf
+0000000000000000 B total
+$ readelf -r area.o          (shortened)
+  Offset    Type             Sym. Name + Addend
+  00000006  R_X86_64_PC32    .bss + 4
+  0000001d  R_X86_64_PC32    total - 4
+  00000048  R_X86_64_PLT32   printf - 4
+```
+
+In `nm`'s output, `T` means "defined in `.text`", `B` and `b` mean `.bss` (capital for global, lower case for file-local, which is what `static` did to `calls`), and `U` means **undefined**: this file uses `printf` but doesn't contain it. Every address is still relative to the start of its section, which is why `main` sits at 0. The relocation at offset `0x48` says: "the four bytes here are the target of the call; when you know where `printf` is, write its distance in". In `objdump -d` the call reads `call 4c <main+0x4c>`: an all-zero placeholder.
+
+### Stage 4: linking (plain gcc)
+
+The linker reads all the object files, plus startup code (`crt1.o`, `crti.o`, `crtn.o`) and the libraries to search (`libc` by default). It lays the sections out one after another, gives every symbol a final address, then walks the relocations and patches each hole:
+
+```text
+$ gcc area.o -o area
+$ nm area | grep -E ' (main|total|calls|_start|printf)'
+00000000000010b0 T _start
+0000000000004020 b calls
+0000000000001050 T main
+                 U printf@GLIBC_2.2.5
+0000000000004018 B total
+$ objdump -d area | grep -A2 'printf@plt>:'
+0000000000001030 <printf@plt>:
+    1030:	jmp    *0x2f9a(%rip)        # 3fd0 <printf@GLIBC_2.2.5>
+```
+
+`main`, `total` and `calls` now have real addresses. `printf` is still `U`, because it lives in the shared library `libc.so.6`, which isn't copied into the program. Instead, the linker built a small stub, `printf@plt`, that jumps through a pointer in the **Global Offset Table** at `0x3fd0`. The call in `main` was patched to go to the stub. The pointer will be filled in at run time. Core 2 takes the PLT and GOT apart in detail.
+
+The linker also added things you didn't write: `_start`, the real entry point, and the code that runs constructors and destructors. And it recorded which libraries the program needs and which program should load them:
+
+```text
+$ readelf -d area | grep NEEDED
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+$ readelf -l area | grep -A2 INTERP
+  INTERP         0x0000000000000318 0x0000000000000318 0x0000000000000318
+                 0x000000000000001c 0x000000000000001c  R      0x1
+      [Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]
+```
+
+### Stage 5: loading (./area)
+
+Running `./area` calls the kernel's `execve`. The kernel reads the ELF header, maps the file's **segments** into memory with the right permissions (code readable and executable, data readable and writable), sets up a stack holding `argc`, `argv`, the environment and an **auxiliary vector** of facts for the program, and notices the `INTERP` entry. So it starts `ld-linux-x86-64.so.2`, the dynamic loader, first. The loader maps `libc.so.6`, fills in the GOT entries the program needs, runs the libraries' initialisers, and jumps to `_start`. `_start` calls `__libc_start_main` in libc, which runs your constructors, calls `main`, and passes its return value to `exit`.
+
+<Callout kind="core">
+Two things in this pipeline surprise almost everyone. First, the <b>compiler never sees more than one file</b>: everything it knows about other files comes from declarations in headers, so a wrong prototype compiles and links happily (Core 2 shows this going wrong). Second, <b>main is not the start of your program</b>. Code from <code>crt1.o</code>, the dynamic loader and libc has already run, and more runs after <code>main</code> returns. Link-time optimisation (Core 12) blurs the first rule by letting the compiler see all files at link time; static linking removes the loader from the second.
+</Callout>
+
+## <span class="sec-tag">The code</span>Programs that inspect themselves
+
+On Linux, `/proc/self/exe` is the running program's own executable file and `/proc/self/maps` lists its memory. That makes the pipeline visible from inside one C file. These programs run on Compiler Explorer's Linux machines; they need Linux and an ELF executable, so they won't work on Windows or macOS as written.
+
+<Run title="1. What the preprocessor knows">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+#define STR(x)  #x                 // turn macro arguments into a string literal
+#define XSTR(x) STR(x)             // expand x first, then stringify
+#define SQUARE(x) x * x            // a deliberately bad macro
+#define GOOD_SQUARE(x) ((x) * (x))
+#define LIMIT 10
+
+int main(void) {
+    const char *file = strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__;
+    printf("this line is %s:%d, inside %s()\n", file, __LINE__, __func__);
+
+    // The preprocessor only pastes text. It knows nothing about C.
+    printf("SQUARE(1 + 2) is written as %s and gives %d\n", XSTR(SQUARE(1 + 2)), SQUARE(1 + 2));
+    printf("GOOD_SQUARE(1 + 2) is written as %s and gives %d\n", XSTR(GOOD_SQUARE(1 + 2)), GOOD_SQUARE(1 + 2));
+    printf("STR(LIMIT) = \"%s\", XSTR(LIMIT) = \"%s\"\n", STR(LIMIT), XSTR(LIMIT));
+
+    // Facts the compiler driver defined before reading your file:
+    printf("C standard: %ld\n", __STDC_VERSION__);
+#if defined(__GNUC__) && !defined(__clang__)
+    printf("compiler: GCC %d\n", __GNUC__);
+#elif defined(__clang__)
+    printf("compiler: Clang %d\n", __clang_major__);
+#endif
+#ifdef __OPTIMIZE__
+    puts("optimising: yes (some -O level is on)");
+#else
+    puts("optimising: no (-O0)");
+#endif
+#if defined(__x86_64__)
+    puts("target: x86-64");
+#elif defined(__aarch64__)
+    puts("target: ARM64");
+#endif
+    printf("int is %d bits, pointers are %d bits\n", (int)sizeof(int) * 8, (int)sizeof(void *) * 8);
+    return 0;
+}
+```
+
+```text
+this line is example.c:12, inside main()
+SQUARE(1 + 2) is written as 1 + 2 * 1 + 2 and gives 5
+GOOD_SQUARE(1 + 2) is written as ((1 + 2) * (1 + 2)) and gives 9
+STR(LIMIT) = "LIMIT", XSTR(LIMIT) = "10"
+C standard: 201710
+compiler: GCC 13
+optimising: yes (some -O level is on)
+target: x86-64
+int is 32 bits, pointers are 64 bits
+```
+
+</Run>
+
+The preprocessor rewrote `SQUARE(1 + 2)` into `1 + 2 * 1 + 2` before the compiler saw anything, so normal precedence gave 5. `STR(LIMIT)` gives `"LIMIT"` because `#` stringifies its argument *before* expanding it; going through `XSTR` expands `LIMIT` to `10` first. `__FILE__`, `__LINE__`, `__STDC_VERSION__`, `__GNUC__`, `__OPTIMIZE__` and `__x86_64__` were all defined by the compiler driver. `gcc -dM -E - </dev/null` lists the few hundred it defines.
+
+<Run title="2. You wrote printf; the program calls puts" flags="-U_FORTIFY_SOURCE">
+
+```c
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Does the program's dynamic symbol table name this function?
+// If it does, the linker left a call to it for the dynamic loader to resolve.
+static int imports(const unsigned char *img, const char *name) {
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    for (int i = 0; i < h->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_DYNSYM) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(img + sh[i].sh_offset);
+        const char *str = (const char *)img + sh[sh[i].sh_link].sh_offset;
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *s; k++)
+            if (strcmp(str + s[k].st_name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    printf("Hello from printf!\n");          // no % in it, and it ends in \n
+
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return 1;
+    static unsigned char img[1 << 20];      // 1 MiB is plenty for this small program
+    size_t n = fread(img, 1, sizeof img, f);
+    fclose(f);
+    if (n < sizeof(Elf64_Ehdr)) return 1;
+
+    fputs(imports(img, "printf") ? "the program imports printf\n" : "the program does not import printf\n", stdout);
+    fputs(imports(img, "puts") ? "the program imports puts\n" : "the program does not import puts\n", stdout);
+    return 0;
+}
+```
+
+```text
+Hello from printf!
+the program does not import printf
+the program imports puts
+```
+
+</Run>
+
+The source calls `printf`, yet the finished program imports only `puts`. Because the string has no `%` and ends in `\n`, the compiler knows `puts("Hello from printf!")` behaves identically and is cheaper, so it substituted it. This program checks for itself in the **dynamic symbol table** (`.dynsym`), the list of names the loader must find in shared libraries.
+
+The `-U_FORTIFY_SOURCE` flag matters: Ubuntu and some other distributions turn on a hardening option by default that renames `printf` calls to a checked version, `__printf_chk`, and then neither name would appear. A compiler's defaults are part of the pipeline too.
+
+<Run title="3. Machine code is just bytes">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+__attribute__((noinline)) int add(int a, int b) { return a + b; }
+__attribute__((noinline)) int negate(int x) { return -x; }
+__attribute__((noinline)) int biggest(int a, int b) { return a > b ? a : b; }
+
+// A function's name is its address. Read the bytes stored there.
+static void dump(const char *name, const void *fn) {
+    const unsigned char *p = fn;
+    if (memcmp(p, "\xf3\x0f\x1e\xfa", 4) == 0) p += 4;   // skip endbr64, which some compilers add first
+    printf("%-8s", name);
+    for (int i = 0; i < 16; i++) {
+        printf(" %02x", p[i]);
+        if (p[i] == 0xc3) break;                          // c3 is ret
+    }
+    putchar('\n');
+}
+
+int main(void) {
+    dump("add", (const void *)add);
+    dump("negate", (const void *)negate);
+    dump("biggest", (const void *)biggest);
+    printf("add(2, 3) = %d, negate(7) = %d, biggest(4, 9) = %d\n", add(2, 3), negate(7), biggest(4, 9));
+    return 0;
+}
+```
+
+```text
+add      8d 04 37 c3
+negate   89 f8 f7 d8 c3
+biggest  39 fe 89 f8 0f 4d c6 c3
+add(2, 3) = 5, negate(7) = -7, biggest(4, 9) = 9
+```
+
+</Run>
+
+A function's name, used as a value, is its address, and the bytes stored there are the machine code the assembler produced. `8d 04 37` is `lea eax, [rdi+rsi]`: the first two arguments arrive in registers `rdi` and `rsi`, and `lea` adds them into `eax`, where return values go. `c3` is `ret`. `negate` is `mov eax, edi; neg eax`, and `biggest` is a compare and a conditional move with no branch at all. Reading a function's bytes like this is implementation-defined (C doesn't promise function and data pointers are compatible), but it's how debuggers and JIT compilers work. Core 7 teaches you to read assembly properly.
+
+<Run title="4. Read your own ELF header">
+
+```c
+#include <elf.h>
+#include <stdio.h>
+
+int main(void) {
+    FILE *f = fopen("/proc/self/exe", "rb");      // Linux: the running program's own file
+    if (!f) { perror("open"); return 1; }
+    Elf64_Ehdr h;                                  // the 64-byte header every ELF file starts with
+    if (fread(&h, sizeof h, 1, f) != 1) { puts("short read"); return 1; }
+    fclose(f);
+
+    printf("first four bytes: %02x %02x %02x %02x = \\x7f '%c' '%c' '%c'\n",
+           h.e_ident[0], h.e_ident[1], h.e_ident[2], h.e_ident[3], h.e_ident[1], h.e_ident[2], h.e_ident[3]);
+    printf("class:      %s\n", h.e_ident[EI_CLASS] == ELFCLASS64 ? "64-bit" : "32-bit");
+    printf("byte order: %s\n", h.e_ident[EI_DATA] == ELFDATA2LSB ? "little-endian" : "big-endian");
+    printf("machine:    %s\n", h.e_machine == EM_X86_64 ? "x86-64" : h.e_machine == EM_AARCH64 ? "ARM64" : "other");
+    printf("kind:       %s\n", h.e_type == ET_EXEC ? "EXEC (loads at a fixed address)"
+                             : h.e_type == ET_DYN ? "DYN (position-independent, loads anywhere)" : "other");
+    printf("header size %d bytes; program headers are %d bytes each, section headers %d\n",
+           h.e_ehsize, h.e_phentsize, h.e_shentsize);
+    printf("entry point is %s\n", h.e_entry ? "set" : "missing");
+    return 0;
+}
+```
+
+```text
+first four bytes: 7f 45 4c 46 = \x7f 'E' 'L' 'F'
+class:      64-bit
+byte order: little-endian
+machine:    x86-64
+kind:       DYN (position-independent, loads anywhere)
+header size 64 bytes; program headers are 56 bytes each, section headers 64
+entry point is set
+```
+
+</Run>
+
+Every ELF file starts with this 64-byte header. The `\x7fELF` magic number lets the kernel, `file`, and every tool recognise it. Your result for **kind** depends on how the compiler was configured. Most Linux distributions now build **position-independent executables** (DYN), which the kernel can load at a random address each run, as a defence against attacks that need to know where code is. Compiler Explorer's GCC builds the older kind (EXEC), loaded at the fixed address `0x400000`, so running this there prints EXEC. Both are complete programs; the difference is whether the linker filled in absolute addresses.
+
+<Run title="5. Sections and symbols, seen from inside">
+
+```c
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int counter = 41;                          // global, initialised   -> .data
+int scratch[256];                          // global, zero          -> .bss
+const char banner[] = "hello, sections";   // read-only data        -> .rodata
+
+__attribute__((noinline)) static int bump(int by) { return counter += by; }   // LOCAL symbol
+
+static unsigned char *image;               // the whole executable file, read into memory
+
+static unsigned char *load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+    unsigned char *p = malloc(n);
+    if (p && fread(p, 1, n, f) != (size_t)n) { free(p); p = NULL; }
+    fclose(f);
+    return p;
+}
+
+static const Elf64_Sym *find(const char *name, const Elf64_Shdr *sh, int n) {
+    for (int i = 0; i < n; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(image + sh[i].sh_offset);
+        const char *str = (const char *)image + sh[sh[i].sh_link].sh_offset;
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *s; k++)
+            if (strcmp(str + s[k].st_name, name) == 0) return &s[k];
+    }
+    return NULL;
+}
+
+int main(void) {
+    image = load("/proc/self/exe");
+    if (!image) { puts("can't read myself"); return 1; }
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)image;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(image + h->e_shoff);
+    const char *names = (const char *)image + sh[h->e_shstrndx].sh_offset;
+
+    const char *want[] = {".text", ".rodata", ".data", ".bss"};
+    for (int w = 0; w < 4; w++)
+        for (int i = 0; i < h->e_shnum; i++) {
+            if (strcmp(names + sh[i].sh_name, want[w]) != 0) continue;
+            printf("%-8s %s, %s%s%s\n", want[w],
+                   sh[i].sh_flags & SHF_WRITE ? "writable" : "read-only",
+                   sh[i].sh_flags & SHF_EXECINSTR ? "executable" : "not executable",
+                   sh[i].sh_flags & SHF_ALLOC ? ", loaded into memory" : "",
+                   sh[i].sh_type == SHT_NOBITS ? ", no bytes in the file" : "");
+        }
+
+    bump(1);
+    const Elf64_Sym *m = find("main", sh, h->e_shnum);
+    uintptr_t base = (uintptr_t)&main - m->st_value;     // where the loader put the program
+    const char *sym[] = {"main", "bump", "counter", "scratch", "banner"};
+    const void *addr[] = {(void *)&main, (void *)&bump, &counter, scratch, banner};
+    puts("");
+    for (int i = 0; i < 5; i++) {
+        const Elf64_Sym *s = find(sym[i], sh, h->e_shnum);
+        if (!s) { printf("%-8s not in the symbol table\n", sym[i]); continue; }
+        printf("%-8s %-6s %-6s in %-8s address matches: %s\n", sym[i],
+               ELF64_ST_TYPE(s->st_info) == STT_FUNC ? "FUNC" : "OBJECT",
+               ELF64_ST_BIND(s->st_info) == STB_GLOBAL ? "GLOBAL" : "LOCAL",
+               names + sh[s->st_shndx].sh_name,
+               base + s->st_value == (uintptr_t)addr[i] ? "yes" : "no");
+    }
+    printf("\nload base is a multiple of 4096: %s\n", base % 4096 == 0 ? "yes" : "no");
+    free(image);
+    return 0;
+}
+```
+
+```text
+.text    read-only, executable, loaded into memory
+.rodata  read-only, not executable, loaded into memory
+.data    writable, not executable, loaded into memory
+.bss     writable, not executable, loaded into memory, no bytes in the file
+
+main     FUNC   GLOBAL in .text    address matches: yes
+bump     FUNC   LOCAL  in .text    address matches: yes
+counter  OBJECT GLOBAL in .data    address matches: yes
+scratch  OBJECT GLOBAL in .bss     address matches: yes
+banner   OBJECT GLOBAL in .rodata  address matches: yes
+
+load base is a multiple of 4096: yes
+```
+
+</Run>
+
+This is what the linker's symbol table looks like from inside. The section names match what the theory predicted: initialised `counter` in `.data`, zeroed `scratch` in `.bss`, `const` `banner` in `.rodata`, and code in `.text`. `bump` is `LOCAL` because it's `static`. `.bss` has *no bytes in the file*: the file only records its size, and the loader hands over zeroed memory. That's why a program with a large zeroed array is no bigger on disk.
+
+The "address matches" column is the important one. The symbol table gives each name an address as the linker assigned it; the running program finds the same layout, shifted by one **load base**. For a position-independent executable that base is chosen by the kernel at run time; for a fixed-address one it is 0. Either way, it is a multiple of the 4096-byte page size, because memory is mapped a page at a time.
+
+<Run title="6. What the kernel and loader set up">
+
+```c
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+extern void _start(void);        // the real first instruction of the program, from crt1.o
+
+int main(int argc, char **argv) {
+    // The kernel leaves notes for the program on the stack: the auxiliary vector.
+    printf("argc = %d, argv[0] is set: %s\n", argc, argv[0] && argv[0][0] ? "yes" : "no");
+    printf("page size from the kernel: %lu bytes\n", getauxval(AT_PAGESZ));
+    printf("entry point is _start: %s\n", getauxval(AT_ENTRY) == (uintptr_t)&_start ? "yes" : "no");
+    printf("entry point is main: %s\n", getauxval(AT_ENTRY) == (uintptr_t)&main ? "yes" : "no");
+    printf("a dynamic loader ran first: %s\n", getauxval(AT_BASE) != 0 ? "yes" : "no");
+
+    // What the loader mapped: read our own memory map and group it.
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) { puts("no /proc/self/maps"); return 1; }
+    char line[512];
+    int prog_x = 0, libc = 0, loader = 0, stack = 0, heap = 0;
+    uintptr_t here = (uintptr_t)&main;
+    while (fgets(line, sizeof line, m)) {
+        uintptr_t lo, hi; char perms[5];
+        if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perms) != 3) continue;
+        if (lo <= here && here < hi) prog_x = perms[2] == 'x';
+        if (strstr(line, "libc.so")) libc = 1;
+        if (strstr(line, "ld-linux")) loader = 1;
+        if (strstr(line, "[stack]")) stack = 1;
+        if (strstr(line, "[heap]")) heap = 1;
+    }
+    fclose(m);
+    printf("main's page is executable: %s\n", prog_x ? "yes" : "no");
+    printf("libc.so is mapped: %s\n", libc ? "yes" : "no");
+    printf("ld-linux (the dynamic loader) is mapped: %s\n", loader ? "yes" : "no");
+    printf("a stack is mapped: %s\n", stack ? "yes" : "no");
+    printf("a heap exists yet: %s\n", heap ? "yes" : "no");
+    return 0;
+}
+```
+
+```text
+argc = 1, argv[0] is set: yes
+page size from the kernel: 4096 bytes
+entry point is _start: yes
+entry point is main: no
+a dynamic loader ran first: yes
+main's page is executable: yes
+libc.so is mapped: yes
+ld-linux (the dynamic loader) is mapped: yes
+a stack is mapped: yes
+a heap exists yet: yes
+```
+
+</Run>
+
+The kernel leaves the auxiliary vector on the stack for the program, and `getauxval` reads it. `AT_ENTRY` is where execution began: `_start`, not `main`. `AT_BASE` is nonzero because the dynamic loader was mapped and ran first. The memory map shows the result of loading: the program's own code page is executable, `libc.so` and `ld-linux` are mapped beside it, and the stack exists. (The heap is created only when `malloc` first needs it; here the `printf` buffers have already triggered it.)
+
+<Run title="7. Life before and after main">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char *file_of(const void *addr) {     // which loaded file contains this address?
+    Dl_info info;
+    if (!dladdr(addr, &info) || !info.dli_fname) return "unknown";
+    const char *slash = strrchr(info.dli_fname, '/');
+    return slash ? slash + 1 : info.dli_fname;
+}
+
+__attribute__((constructor)) static void before(void) { puts("1. a constructor runs before main"); }
+__attribute__((destructor)) static void after(void) { puts("5. a destructor runs after main returns"); }
+static void bye(void) { puts("4. the atexit handler runs when main returns"); }
+
+int main(void) {
+    atexit(bye);
+    void *caller = __builtin_return_address(0);     // where main will return to
+    printf("2. main was called by code in %s\n", file_of(caller));
+    printf("3. main itself is in %s\n", strstr(file_of((void *)(size_t)&main), "libc") ? "libc" : "the program, not libc");
+    return 0;
+}
+```
+
+```text
+1. a constructor runs before main
+2. main was called by code in libc.so.6
+3. main itself is in the program, not libc
+4. the atexit handler runs when main returns
+5. a destructor runs after main returns
+```
+
+</Run>
+
+The numbering shows the order: a constructor (a GCC and Clang extension; C++ global objects work the same way) runs before `main`, and `atexit` handlers and destructors run after it returns. `__builtin_return_address(0)` is the address `main` will return to, and `dladdr` says which loaded file contains it: `libc.so.6`, inside `__libc_start_main`. Returning from `main` is the same as calling `exit` with its value, which is why the cleanup still runs.
+
+## <span class="sec-tag">Build it</span>Trace one program through every stage
+
+The project for this module is a single program that reports on its own construction, one stage at a time. It contains a macro for stage 1, a loop the compiler should fold for stage 2, a small function whose bytes you can read for stage 3, global, `static` and **weak** symbols for stage 4, and checks on the interpreter, entry point and caller for stage 5. A weak symbol is one the linker is allowed to leave undefined; its address is then null, so `if (optional_plugin)` tells you whether anything provided it.
+
+The ELF reader at the top is about thirty lines: open `/proc/self/exe`, read it into memory, and treat the right offsets as arrays of `Elf64_Shdr` (section headers), `Elf64_Sym` (symbols) and `Elf64_Phdr` (program headers). The structures come from `<elf.h>`.
+
+<Run title="8. Project: a program that traces its own build">
+
+```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+
+/* ---------- the program being traced ---------- */
+#define RATE 3                                   // stage 1 replaces this
+int total = 100;                                 // .data, GLOBAL
+static int calls;                                // .bss,  LOCAL
+extern int optional_plugin(void) __attribute__((weak));   // may or may not be linked in
+extern void _start(void);
+
+__attribute__((noinline)) int add(int a, int b) { return a + b; }
+__attribute__((noinline)) int sum_to_4(void) { int s = 0; for (int i = 1; i <= 4; i++) s += i; return s; }
+__attribute__((noinline)) static int charge(int x) { calls++; return add(total, x * RATE); }
+
+/* ---------- a tiny ELF reader for the program's own file ---------- */
+typedef struct { unsigned char *img; const Elf64_Ehdr *h; const Elf64_Shdr *sh; const char *shstr; } Elf;
+
+static int elf_open(Elf *e) {
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+    e->img = malloc(n);
+    int ok = e->img && fread(e->img, 1, n, f) == (size_t)n;
+    fclose(f);
+    if (!ok) return 0;
+    e->h = (const Elf64_Ehdr *)e->img;
+    e->sh = (const Elf64_Shdr *)(e->img + e->h->e_shoff);
+    e->shstr = (const char *)e->img + e->sh[e->h->e_shstrndx].sh_offset;
+    return memcmp(e->img, ELFMAG, SELFMAG) == 0;
+}
+
+static const Elf64_Sym *elf_sym(const Elf *e, unsigned type, const char *name) {
+    for (int i = 0; i < e->h->e_shnum; i++) {
+        if (e->sh[i].sh_type != type) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(e->img + e->sh[i].sh_offset);
+        const char *str = (const char *)e->img + e->sh[e->sh[i].sh_link].sh_offset;
+        for (size_t k = 0; k < e->sh[i].sh_size / sizeof *s; k++)
+            if (strcmp(str + s[k].st_name, name) == 0) return &s[k];
+    }
+    return NULL;
+}
+
+static const char *elf_interp(const Elf *e) {
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(e->img + e->h->e_phoff);
+    for (int i = 0; i < e->h->e_phnum; i++)
+        if (ph[i].p_type == PT_INTERP) return (const char *)e->img + ph[i].p_offset;
+    return "(none: statically linked)";
+}
+
+static const char *lib_of(const void *addr) {
+    Dl_info info;
+    if (!dladdr(addr, &info) || !info.dli_fname) return "?";
+    const char *slash = strrchr(info.dli_fname, '/');
+    return slash ? slash + 1 : info.dli_fname;
+}
+
+static const unsigned char *code_of(const void *fn) {
+    const unsigned char *p = fn;
+    return memcmp(p, "\xf3\x0f\x1e\xfa", 4) == 0 ? p + 4 : p;   // skip endbr64 if present
+}
+
+static void dump(const unsigned char *p) {
+    for (int i = 0; i < 12; i++) { printf(" %02x", p[i]); if (p[i] == 0xc3) break; }
+    putchar('\n');
+}
+
+static void show_sym(const Elf *e, const char *name, const void *runtime, uintptr_t base) {
+    const Elf64_Sym *s = elf_sym(e, SHT_SYMTAB, name);
+    if (!s) { printf("  %-16s not in the symbol table\n", name); return; }
+    printf("  %-16s %-6s %-6s in %-8s address checks out: %s\n", name,
+           ELF64_ST_TYPE(s->st_info) == STT_FUNC ? "FUNC" : "OBJECT",
+           ELF64_ST_BIND(s->st_info) == STB_GLOBAL ? "GLOBAL" : "LOCAL",
+           e->shstr + e->sh[s->st_shndx].sh_name,
+           base + s->st_value == (uintptr_t)runtime ? "yes" : "no");
+}
+
+int main(void) {
+    Elf e;
+    if (!elf_open(&e)) { puts("can't read my own executable"); return 1; }
+    int result = charge(5);
+
+    puts("Stage 1: preprocessing");
+    printf("  RATE became %s; this is line %d; C standard %ld\n", RATE == 3 ? "3" : "?", __LINE__, __STDC_VERSION__);
+
+    puts("Stage 2: compiling");
+    const unsigned char *fold = code_of((const void *)(uintptr_t)&sum_to_4);
+    printf("  sum_to_4() has a loop in the source; its code is");
+    dump(fold);
+    printf("  that is \"mov eax, 10; ret\": the loop ran at compile time: %s\n",
+           memcmp(fold, "\xb8\x0a\x00\x00\x00\xc3", 6) == 0 ? "yes" : "no");
+
+    puts("Stage 3: assembling");
+    printf("  add() is the bytes");
+    dump(code_of((const void *)(uintptr_t)&add));
+    puts("  8d 04 37 is lea eax, [rdi+rsi] (a + b), and c3 is ret");
+
+    puts("Stage 4: linking");
+    const Elf64_Sym *m = elf_sym(&e, SHT_SYMTAB, "main");
+    uintptr_t base = (uintptr_t)&main - m->st_value;
+    show_sym(&e, "main", (void *)(uintptr_t)&main, base);
+    show_sym(&e, "charge", (void *)(uintptr_t)&charge, base);
+    show_sym(&e, "total", &total, base);
+    show_sym(&e, "calls", &calls, base);
+    printf("  optional_plugin (weak) was linked in: %s\n", optional_plugin ? "yes" : "no");
+    printf("  puts comes from: %s\n", lib_of((void *)(uintptr_t)&puts));
+
+    puts("Stage 5: loading");
+    printf("  interpreter named in the file: %s\n", elf_interp(&e));
+    printf("  the kernel started us at _start: %s\n", getauxval(AT_ENTRY) == (uintptr_t)&_start ? "yes" : "no");
+    printf("  main was called from: %s\n", lib_of(__builtin_return_address(0)));
+
+    printf("\ncharge(5) = %d, calls = %d\n", result, calls);
+    free(e.img);
+    return 0;
+}
+```
+
+```text
+Stage 1: preprocessing
+  RATE became 3; this is line 89; C standard 201710
+Stage 2: compiling
+  sum_to_4() has a loop in the source; its code is b8 0a 00 00 00 c3
+  that is "mov eax, 10; ret": the loop ran at compile time: yes
+Stage 3: assembling
+  add() is the bytes 8d 04 37 c3
+  8d 04 37 is lea eax, [rdi+rsi] (a + b), and c3 is ret
+Stage 4: linking
+  main             FUNC   GLOBAL in .text    address checks out: yes
+  charge           FUNC   LOCAL  in .text    address checks out: yes
+  total            OBJECT GLOBAL in .data    address checks out: yes
+  calls            OBJECT LOCAL  in .bss     address checks out: yes
+  optional_plugin (weak) was linked in: no
+  puts comes from: libc.so.6
+Stage 5: loading
+  interpreter named in the file: /lib64/ld-linux-x86-64.so.2
+  the kernel started us at _start: yes
+  main was called from: libc.so.6
+
+charge(5) = 115, calls = 1
+```
+
+</Run>
+
+Things to notice:
+
+- **Stage 2** shows the as-if rule on real bytes. `sum_to_4` has a loop in the source, and its machine code is `b8 0a 00 00 00 c3`: load 10, return. Compile the same program with `-O0` (add it to the flags on Compiler Explorer) and the loop is back, and the line says "no".
+- **Stage 3** bytes for `add` match the earlier program exactly. The same instruction for the same source with the same compiler is a deterministic encoding.
+- **Stage 4**: `charge` and `calls` are `LOCAL` because they're `static`; `main` and `total` are `GLOBAL`. The weak `optional_plugin` stayed null because no file defined it, and the program still linked.
+- **Stage 5**: the file names the interpreter, the kernel entered at `_start`, and `main` was called from libc. None of that is in `main`'s source.
+- If you build it yourself, try `gcc -static` and run it again: the interpreter line becomes "none" and `puts` is found inside the program itself, because static linking copies libc in.
+
+To trace the stages from outside on your own machine, the commands are:
+
+```text
+gcc -E   pipeline.c -o pipeline.i     # preprocess only
+gcc -S -O2 pipeline.c -o pipeline.s   # stop after compiling
+gcc -c -O2 pipeline.c -o pipeline.o   # stop after assembling
+nm pipeline.o; readelf -r pipeline.o  # symbols and relocations
+gcc pipeline.o -o pipeline            # link
+readelf -h -l -d pipeline             # header, segments, needed libraries
+gcc -v pipeline.c                     # show every program the driver runs
+```
+
+## Check yourself
+
+<Quiz q={[
+{q:"A build fails with: fatal error: utils.h: No such file or directory. Which stage reported it?", o:["The preprocessor","The compiler proper","The linker","The dynamic loader"], a:0, w:"Finding and pasting #include files is the preprocessor's job, and it's the only error the preprocessor reports for a missing header."},
+{q:"Another build fails with: undefined reference to `parse_config'. Which stage?", o:["The preprocessor","The compiler proper","The linker","The dynamic loader"], a:2, w:"The compiler accepted the call because a declaration said parse_config exists. Only the linker, matching names across all object files and libraries, discovers that no file defines it."},
+{q:"In nm area.o, printf is shown as U. What does that mean?", o:["It's unused and will be removed","It's used in this file but defined somewhere else","It's a static function","It's in .bss"], a:1, w:"U means undefined here: the object file refers to the name and carries a relocation for it, and the linker or loader must find the definition."},
+{q:"area.c has a loop calling circle_area three times, but area.s at -O2 contains no loop and no circle_area. Why is that allowed?", o:["It's a compiler bug","-O2 drops unused code even if it changes output","The as-if rule: the program's observable behaviour is unchanged","static functions are never compiled"], a:2, w:"The compiler may produce any code with the same observable results. Inlining the function and doing the arithmetic at compile time gives the same output and the same final values of calls and total."},
+{q:"Which code runs first when you start a dynamically linked program?", o:["main","_start in the program","The dynamic loader named in the INTERP header","A constructor in your program"], a:2, w:"The kernel sees the INTERP entry and starts ld-linux first. It loads the libraries and only then jumps to _start, which leads to libc, constructors and finally main."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fail at the earliest stage
+
+A program that reads a binary file format starts `main` with run-time checks: `if (CHAR_BIT != 8 || sizeof(int) != 4 || sizeof(struct header) != 16 || !little_endian()) { puts("unsupported platform"); return 1; }`. Move each check to the earliest stage that can make it: the preprocessor where possible, the compiler where the check needs types. Explain why the struct size can't be checked with `#if`.
+
+<details>
+<summary>Show a solution</summary>
+
+The preprocessor works on numbers and names only. It can compare `CHAR_BIT`, `INT_MAX` and GCC's `__BYTE_ORDER__`, because they are macros. It can't evaluate `sizeof` at all: types don't exist yet at stage 1, so `#if sizeof(int) == 4` is an error. For anything about types and layouts, use `_Static_assert` (C11; `static_assert` in C23 and C++), which the compiler checks.
+
+<Run title="Platform checks at compile time">
+
+```c
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/* Stage 1: the preprocessor can test numbers and names, but not types. */
+#if CHAR_BIT != 8
+#error "this program assumes 8-bit bytes"
+#endif
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "this program reads little-endian file formats directly"
+#endif
+#if INT_MAX < 2147483647
+#error "int must hold at least 32 bits"
+#endif
+
+/* Stage 2: the compiler knows sizes and layouts, so it can check those. */
+struct header { uint32_t magic; uint16_t version; uint16_t flags; uint64_t length; };
+_Static_assert(sizeof(int) == 4, "int must be exactly 4 bytes");
+_Static_assert(sizeof(void *) == 8, "this program needs a 64-bit target");
+_Static_assert(sizeof(struct header) == 16, "struct header must match the 16-byte file format");
+
+int main(void) {
+    puts("every platform check passed before the program ever ran");
+    printf("header is %zu bytes, int is %zu, pointers are %zu\n", sizeof(struct header), sizeof(int), sizeof(void *));
+    return 0;
+}
+```
+
+```text
+every platform check passed before the program ever ran
+header is 16 bytes, int is 4, pointers are 8
+```
+
+</Run>
+
+On a platform that fails a check, the build now stops with your message instead of shipping a program that would print "unsupported platform" for a user. Run-time checks still belong where the answer really is only known at run time, such as the contents of the file.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Ask the linker how big things are
+
+Every `OBJECT` symbol in the symbol table records its size. Write a program with a zeroed `int table[100]`, a `const char greeting[] = "hello"`, an initialised `struct point { double x, y; }` and an initialised `long long counters[3]`, then read your own symbol table and print each symbol's size and section, checking it against `sizeof`.
+
+<details>
+<summary>Show a solution</summary>
+
+The loop goes over the wanted names first, so the output order doesn't depend on the order the linker happened to write the symbols in.
+
+<Run title="Symbol sizes from the linker">
+
+```c
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int table[100];                              // 400 bytes in .bss
+const char greeting[] = "hello";             // 6 bytes in .rodata, counting the '\0'
+struct point { double x, y; } origin = {1.5, -2.0};   // 16 bytes in .data
+long long counters[3] = {1, 2, 3};           // 24 bytes in .data
+
+static unsigned char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+    unsigned char *p = malloc(n);
+    if (p && fread(p, 1, n, f) != (size_t)n) { free(p); p = NULL; }
+    fclose(f);
+    return p;
+}
+
+int main(void) {
+    unsigned char *img = slurp("/proc/self/exe");
+    if (!img) return 1;
+    const Elf64_Ehdr *h = (const Elf64_Ehdr *)img;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(img + h->e_shoff);
+    const char *secname = (const char *)img + sh[h->e_shstrndx].sh_offset;
+
+    const char *names[] = {"table", "greeting", "origin", "counters"};
+    size_t sizes[] = {sizeof table, sizeof greeting, sizeof origin, sizeof counters};
+    for (int w = 0; w < 4; w++)
+      for (int i = 0; i < h->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB) continue;
+        const Elf64_Sym *s = (const Elf64_Sym *)(img + sh[i].sh_offset);
+        const char *str = (const char *)img + sh[sh[i].sh_link].sh_offset;
+        for (size_t k = 0; k < sh[i].sh_size / sizeof *s; k++)
+                if (strcmp(str + s[k].st_name, names[w]) == 0)
+                    printf("%-9s %4lu bytes in %-8s sizeof agrees: %s\n", names[w],
+                           (unsigned long)s[k].st_size, secname + sh[s[k].st_shndx].sh_name,
+                           s[k].st_size == sizes[w] ? "yes" : "no");
+      }
+    free(img);
+    return 0;
+}
+```
+
+```text
+table      400 bytes in .bss     sizeof agrees: yes
+greeting     6 bytes in .rodata  sizeof agrees: yes
+origin      16 bytes in .data    sizeof agrees: yes
+counters    24 bytes in .data    sizeof agrees: yes
+```
+
+</Run>
+
+`greeting` is 6 bytes, not 5, because the string's `'\0'` is part of the array. `table` sits in `.bss`, so its 400 bytes take no space in the file, while `origin` and `counters` are in `.data` and do. `nm -S` prints the same sizes from outside, and `nm -S --size-sort` is a quick way to find what makes a program large.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Decode three functions by hand
+
+Dump the machine code of `int twice(int x) { return x * 2; }`, `int is_zero(int x) { return x == 0; }` and `int add3(int a, int b, int c) { return a + b + c; }` compiled at `-O2`. Then, using the facts that arguments arrive in `edi`, `esi`, `edx` and the result goes in `eax`, match each byte sequence to these instructions: `lea eax, [rdi+rdi]`; `xor eax, eax`, `test edi, edi`, `sete al`; `add edi, esi`, `lea eax, [rdi+rdx]`; and `ret`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Three functions as bytes">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+__attribute__((noinline)) int twice(int x) { return x * 2; }
+__attribute__((noinline)) int is_zero(int x) { return x == 0; }
+__attribute__((noinline)) int add3(int a, int b, int c) { return a + b + c; }
+
+static void dump(const char *name, const void *fn) {
+    const unsigned char *p = fn;
+    if (memcmp(p, "\xf3\x0f\x1e\xfa", 4) == 0) p += 4;     // skip endbr64 if present
+    printf("%-8s", name);
+    for (int i = 0; i < 16; i++) { printf(" %02x", p[i]); if (p[i] == 0xc3) break; }
+    putchar('\n');
+}
+
+int main(void) {
+    dump("twice", (const void *)twice);
+    dump("is_zero", (const void *)is_zero);
+    dump("add3", (const void *)add3);
+    printf("twice(21) = %d, is_zero(0) = %d, add3(1, 2, 3) = %d\n", twice(21), is_zero(0), add3(1, 2, 3));
+    return 0;
+}
+```
+
+```text
+twice    8d 04 3f c3
+is_zero  31 c0 85 ff 0f 94 c0 c3
+add3     01 f7 8d 04 17 c3
+twice(21) = 42, is_zero(0) = 1, add3(1, 2, 3) = 6
+```
+
+</Run>
+
+- **twice**: `8d 04 3f` is `lea eax, [rdi+rdi]`. The compiler doubles with an address calculation instead of a multiply: `x + x`, no `imul` needed. Then `c3`, `ret`.
+- **is_zero**: `31 c0` clears `eax` (`xor eax, eax`), `85 ff` is `test edi, edi`, which sets the zero flag if `x` is 0, and `0f 94 c0` is `sete al`, which writes 1 into the low byte of `eax` exactly when the flag is set. A comparison became three instructions and no branch.
+- **add3**: `01 f7` is `add edi, esi` (`a += b`), then `8d 04 17` is `lea eax, [rdi+rdx]` (`a + c` into the result register).
+
+Compare with `objdump -d -M intel` on your own build to check. Notice that `lea` appears in two of the three: it's x86's general "add up to two registers and a constant" instruction, and compilers use it for arithmetic all the time.
+
+</details>
+</div>
