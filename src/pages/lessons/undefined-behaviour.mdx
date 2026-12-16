@@ -7,8 +7,8 @@ module: k6
 meta: Core · Internals · about 70 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "Some C and C++ code has no meaning at all. Overflow a signed int, read one element past an array, or reach the same bytes through an int pointer and a float pointer, and the language puts no limits on what happens next. That isn't a theoretical worry: optimising compilers assume it never happens and rewrite your program on that assumption, which can delete your safety checks. This lesson shows the optimiser doing exactly that, then shows how to write the same code without the bug, and how UBSan finds what you missed."
 next:
-  href: "#track-f"
-  label: "Back to the course map"
+  href: lessons/reading-assembly/
+  label: "Next: reading assembly"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';

@@ -1,0 +1,1040 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Reading assembly"
+track: k
+num: 7
+module: k7
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Every C and C++ program ends up as machine instructions, and the compiler will show them to you as assembly. You don't need to write much assembly to benefit, but reading it lets you check what the optimiser did, see why one version of a loop is faster, and understand a crash in a debugger. This lesson teaches enough x86-64 to read compiler output with confidence: registers, the common instructions, addressing modes, compares and jumps, and calls. Every program here includes real assembly functions that run on Compiler Explorer, and the lesson shows GCC's own output for small C functions so you can learn its habits."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Registers, instructions and flags
+
+<Fig name="k7-asm" wide caption="x86-64 has 16 general-purpose 64-bit registers, and the low 32, 16 and 8 bits of each have their own names. The calling convention gives each register a job. An instruction names an operation and its operands, and a memory operand can combine a base, an index times 1, 2, 4 or 8, and a constant. Compares set flags, and conditional jumps, moves and sets read them." />
+
+Three ideas carry this lesson:
+
+1. **Assembly is a small language.** Compiler output for ordinary C uses perhaps 30 instructions: moves, arithmetic, compares, jumps, calls and a few conversions. Learn those and the addressing modes and you can read most of what GCC produces.
+2. **Registers have jobs, set by the calling convention.** Arguments arrive in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`; the result leaves in `rax`. Once you know that, a function's first and last few instructions tell you what it takes and what it returns.
+3. **Optimised code is shorter, not stranger.** At `-O0` the compiler stores every variable on the stack, which buries the logic. At `-O2` it keeps values in registers, and the code is often close to what you'd write by hand. Read `-O2` output.
+
+## <span class="sec-tag">The theory</span>Enough x86-64 to read compiler output
+
+### Two syntaxes for the same machine code
+
+There are two ways of writing x86 assembly. **AT&T syntax** is the default for GCC and GDB on Linux: `movl %edi, %eax`, with the source first, `%` on registers, `$` on constants and a size suffix on the mnemonic. **Intel syntax**, used by Intel's manuals, Windows tools and most tutorials, reverses the operands and drops the decoration: `mov eax, edi`. They assemble to the same bytes. This lesson uses Intel syntax because it reads like assignment, destination on the left. Get it from GCC with `-masm=intel`; Compiler Explorer shows Intel syntax by default. GCC sometimes prints a memory operand as `DWORD PTR -4[rbp]`; that is the same as `DWORD PTR [rbp-4]`.
+
+### Registers
+
+x86-64 has 16 general-purpose registers: `rax`, `rbx`, `rcx`, `rdx`, `rsi`, `rdi`, `rbp`, `rsp` and `r8` to `r15`. Each holds 64 bits, and smaller parts have names of their own: `eax` is the low 32 bits of `rax`, `ax` the low 16 and `al` the low 8. For `r8` to `r15` the names are `r8d`, `r8w` and `r8b`. One rule surprises everyone: writing a 32-bit register clears the upper 32 bits of the full register, so `mov eax, 1` sets all of `rax` to 1, and `xor eax, eax` is the usual way to zero `rax`. Writing a 16- or 8-bit part leaves the rest unchanged.
+
+There are also 16 vector registers, `xmm0` to `xmm15`, 128 bits each (wider forms `ymm` and `zmm` exist with AVX). Scalar `float` and `double` arithmetic uses their low part, with instructions such as `movsd`, `addsd` and `mulss`. Finally, `rip` holds the address of the next instruction, and the flags register records facts about the last arithmetic result.
+
+### The instructions you'll see most
+
+| Instruction | What it does |
+| --- | --- |
+| `mov dst, src` | copy a register, constant or memory value |
+| `movzx` / `movsx` / `movsxd` | copy a smaller value, zero- or sign-extending it |
+| `lea dst, [address]` | compute an address and store it, without touching memory or flags |
+| `add`, `sub`, `imul`, `neg` | arithmetic; `imul` has a two- and three-operand form |
+| `and`, `or`, `xor`, `not` | bitwise logic |
+| `shl`, `shr`, `sar` | shift left, logical right, arithmetic right |
+| `cmp a, b` / `test a, b` | compute `a - b` or `a & b`, keep only the flags |
+| `jmp`, `je`, `jne`, `jl`, `jg`, `jb`, `ja` | jump always, or if a condition holds |
+| `cmovCC`, `setCC` | conditional move, set a byte to 0 or 1 |
+| `push`, `pop` | move `rsp` by 8 and store or load |
+| `call`, `ret` | push the return address and jump; pop it and jump back |
+| `idiv`, `div` | divide `rdx:rax`; slow, so compilers avoid it |
+
+### Addressing modes
+
+A memory operand has the form `[base + index*scale + displacement]`, where base and index are registers, scale is 1, 2, 4 or 8, and the displacement is a constant. That one form covers most of what C needs: `[rdi]` is `*p`, `[rdi + 8]` is a struct field at offset 8, `[rdi + rcx*4]` is `a[i]` for an `int` array, and `[rip + label]` is a global, addressed relative to the current instruction so that the code works wherever it's loaded. The size of the access comes from the other operand or from a prefix: `BYTE PTR`, `WORD PTR`, `DWORD PTR` (4 bytes) or `QWORD PTR` (8 bytes).
+
+`lea` computes the same address and stores it in a register without reading memory. Compilers use it for plain arithmetic: `lea eax, [rdi + rsi]` adds two registers into a third, and `lea rax, [rdi + rdi*4]` multiplies by 5.
+
+### Flags, compares and conditions
+
+Arithmetic instructions set flags as a side effect. Four matter: **ZF** (the result was zero), **SF** (the result was negative), **CF** (an unsigned carry or borrow) and **OF** (a signed overflow). `cmp a, b` subtracts and keeps only the flags, and `test a, b` does the same for `and`; `test rax, rax` is the usual way to ask whether `rax` is zero or negative.
+
+The condition codes read the flags. `e` means equal (ZF set). For signed values use `l`, `le`, `g`, `ge` (less, greater); for unsigned values and pointers use `b`, `be`, `a`, `ae` (below, above). The same suffixes work on `j`, `cmov` and `set`. When you see `jb` after a compare, the compiler is treating the values as unsigned, so this is where signed-versus-unsigned bugs become visible.
+
+### Calls and the stack
+
+`call f` pushes the address of the next instruction and jumps to `f`; `ret` pops it and jumps back. The stack grows down, and `rsp` points at its top. Core 4 covered the System V calling convention in full. The parts you need to read code are:
+
+- integer and pointer arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`, then on the stack; floating-point arguments in `xmm0` to `xmm7`;
+- the result in `rax` (with `rdx` for a second half), or `xmm0` for floating point;
+- `rbx`, `rbp`, `r12` to `r15` are callee-saved: a function that uses them must restore them, which is why you see them pushed at the start and popped at the end. Every other register may be overwritten by a call;
+- `rsp` must be a multiple of 16 at every `call`. The call itself pushes 8 bytes, so a function that calls others usually adjusts `rsp` by an odd multiple of 8 first: `sub rsp, 8` or a single `push`;
+- for a variadic function such as `printf`, `al` holds the number of vector registers used for arguments.
+
+<Callout kind="core">
+
+Reading a function starts at its edges. The first instructions save callee-saved registers and make room on the stack, and the last ones undo that and put the result in rax. Between them, follow the argument registers forward. Each value has to come from somewhere and go somewhere, so trace one register at a time and write down what it holds in C terms. Most of the difficulty is bookkeeping, and the optimiser has usually already removed everything that doesn't matter.
+
+</Callout>
+
+### What GCC makes of small functions
+
+Here is GCC 13 at `-O0` and at `-O2` for the same C, the way Compiler Explorer shows it. Start with a one-liner:
+
+```c
+int square(int x) { return x * x; }
+```
+
+```asm
+; -O0: build a stack frame, store x, load it back, multiply
+square:
+    push    rbp
+    mov     rbp, rsp
+    mov     DWORD PTR [rbp-4], edi
+    mov     eax, DWORD PTR [rbp-4]
+    imul    eax, eax
+    pop     rbp
+    ret
+
+; -O2: x arrives in edi, the result leaves in eax
+square:
+    imul    edi, edi
+    mov     eax, edi
+    ret
+```
+
+At `-O0` every variable lives in memory so that a debugger can find it. At `-O2` the frame is gone. Now a loop:
+
+```c
+long sum(const int *a, long n) {
+    long s = 0;
+    for (long i = 0; i < n; i++) s += a[i];
+    return s;
+}
+```
+
+```asm
+sum:                                  ; -O2
+    test    rsi, rsi                  ; n <= 0?
+    jle     .L6
+    lea     rcx, [rdi+rsi*4]          ; end = a + n
+    xor     eax, eax                  ; s = 0
+.L5:
+    movsx   rdx, DWORD PTR [rdi]      ; load *a, sign-extend to 64 bits
+    add     rdi, 4                    ; a++
+    add     rax, rdx                  ; s += it
+    cmp     rdi, rcx
+    jne     .L5                       ; until a == end
+    ret
+.L6:
+    xor     eax, eax
+    ret
+```
+
+GCC turned the index into a pointer that walks to an end address, which saves the multiply in the address and one register. Program 3 writes both versions by hand. A `switch` with dense, constant cases becomes a table:
+
+```c
+int classify(int c) {
+    switch (c) {
+    case 0: return 10; case 1: return 22; case 2: return 37;
+    case 3: return 41; case 4: return 59; case 5: return 63;
+    default: return -1;
+    }
+}
+```
+
+```asm
+classify:                             ; -O2
+    mov     eax, -1                   ; assume the default
+    cmp     edi, 5
+    ja      .L8                       ; unsigned compare: also catches c < 0
+    mov     edi, edi                  ; zero-extend c into rdi
+    lea     rax, CSWTCH.4[rip]        ; address of a table of the six answers
+    mov     eax, DWORD PTR [rax+rdi*4]
+.L8:
+    ret
+```
+
+The `ja` is a neat trick: as an unsigned number, a negative `c` is huge, so one compare checks both ends of the range. When the cases run code rather than returning constants, GCC builds a table of jump targets instead and ends with `jmp rax`. Last, a call:
+
+```c
+int twice_plus(int x);
+int caller(int x) { return twice_plus(x) + 1; }
+```
+
+```asm
+caller:                               ; -O2
+    sub     rsp, 8                    ; realign the stack to 16 for the call
+    call    twice_plus@PLT            ; x is already in edi
+    add     rsp, 8
+    add     eax, 1
+    ret
+```
+
+`x` arrives in `edi` and is already where `twice_plus` wants it, so there is nothing to move. The `sub rsp, 8` exists only for alignment.
+
+### ARM64, briefly
+
+On ARM64 (Apple silicon, most phones, AWS Graviton) the ideas are the same and the details differ. There are 31 general registers, `x0` to `x30`, with `w0` to `w30` naming their low 32 bits. Arguments go in `x0` to `x7` and the result comes back in `x0`. It's a load-store architecture: arithmetic works only on registers, and memory is reached with `ldr` and `str`. Every instruction is 4 bytes. Calls use `bl`, which puts the return address in `x30` (the link register) instead of on the stack, and `ret` jumps back to it. `square` at `-O2` is `mul w0, w0, w0` then `ret`. Switch Compiler Explorer to an ARM64 GCC to compare any program here.
+
+### Using Compiler Explorer well
+
+Paste a function, pick GCC at `-O2`, and the assembly appears beside the source with matching colours for each line. Some habits help:
+
+- compile a function, not a program: without a `main` calling it with constants, the optimiser can't fold it away;
+- use `volatile` or a function argument to stop the compiler from computing a result at compile time;
+- compare `-O0`, `-O2` and `-O3`, or GCC with Clang, side by side in two panes;
+- hover over an instruction to see its documentation, and right-click a source line to scroll to its code.
+
+## <span class="sec-tag">The code</span>Assembly functions you can run
+
+Each program puts assembly functions in the same file as the C that calls them, with a top-level `__asm__` block. The C declares each one with an ordinary prototype, so calling it is like calling any other function, and the calling convention is the contract between the two. Every program runs on Compiler Explorer with GCC 13 on x86-64.
+
+<Run title="1. A first function in assembly">
+
+```c
+#include <stdio.h>
+
+// A function written in assembly, in the same file as the C that calls it.
+// System V x86-64: the first integer arguments arrive in rdi, rsi, rdx, rcx,
+// r8, r9, and the result goes back in rax (eax for an int).
+int add(int a, int b);
+long add3(long a, long b, long c);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl add\n"
+    "add:\n"
+    "    lea eax, [rdi + rsi]\n"     // eax = edi + esi, without touching the flags
+    "    ret\n"
+    ".globl add3\n"
+    "add3:\n"
+    "    mov rax, rdi\n"             // rax = a
+    "    add rax, rsi\n"             // rax += b
+    "    add rax, rdx\n"             // rax += c
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    printf("add(40, 2)        = %d\n", add(40, 2));
+    printf("add(-5, 3)        = %d\n", add(-5, 3));
+    printf("add3(1, 20, 300)  = %ld\n", add3(1, 20, 300));
+    printf("add3(5000000000, 5000000000, 1) = %ld\n", add3(5000000000L, 5000000000L, 1));
+
+    // The bytes the assembler produced for add: lea is 3 bytes, ret is 1.
+    const unsigned char *code = (const unsigned char *)add;
+    printf("\nadd's machine code: %02x %02x %02x %02x\n", code[0], code[1], code[2], code[3]);
+    return 0;
+}
+```
+
+```text
+add(40, 2)        = 42
+add(-5, 3)        = -2
+add3(1, 20, 300)  = 321
+add3(5000000000, 5000000000, 1) = 10000000001
+
+add's machine code: 8d 04 37 c3
+```
+
+</Run>
+
+`add` uses `lea` to add two registers into a third in one instruction; because the result is an `int`, it writes `eax`. `add3` works on `long`, so it uses the full 64-bit registers, and 5000000000 + 5000000000 + 1 fits. The last line reads the function's own machine code: `8d 04 37` is the `lea` and `c3` is `ret`. Assembly is just a readable spelling of those bytes.
+
+<Run title="2. Compares, branches and branch-free code">
+
+```c
+#include <stdio.h>
+
+// Comparisons set flags; jumps and conditional moves read them.
+//   cmp a, b    computes a - b, keeps only the flags
+//   jl / jg     jump if less / greater (signed); jb / ja for unsigned
+//   cmovl       move only if the last comparison said "less"
+int max_branch(int a, int b);
+int max_cmov(int a, int b);
+int sign(int x);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl max_branch\n"
+    "max_branch:\n"
+    "    mov eax, edi\n"             // assume a is the answer
+    "    cmp edi, esi\n"             // compare a with b
+    "    jge 1f\n"                   // a >= b: done (1f = label 1, forward)
+    "    mov eax, esi\n"             // otherwise the answer is b
+    "1:  ret\n"
+
+    ".globl max_cmov\n"
+    "max_cmov:\n"                    // what GCC emits at -O2: no jump at all
+    "    cmp edi, esi\n"
+    "    mov eax, esi\n"
+    "    cmovge eax, edi\n"          // eax = a if a >= b
+    "    ret\n"
+
+    ".globl sign\n"
+    "sign:\n"                        // -1, 0 or 1 using setcc: no branches
+    "    xor eax, eax\n"             // eax = 0 (the usual way to zero a register)
+    "    test edi, edi\n"            // flags from edi & edi: is it zero, negative?
+    "    setg al\n"                  // al = 1 if x > 0
+    "    shr edi, 31\n"              // edi = 1 if x < 0 (the sign bit)
+    "    sub eax, edi\n"
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    int pairs[][2] = { { 3, 9 }, { 9, 3 }, { -4, -7 }, { 5, 5 } };
+    for (int i = 0; i < 4; i++)
+        printf("max(%2d, %2d): branch %2d, cmov %2d\n", pairs[i][0], pairs[i][1],
+               max_branch(pairs[i][0], pairs[i][1]), max_cmov(pairs[i][0], pairs[i][1]));
+    printf("\nsign(-42) = %d, sign(0) = %d, sign(7) = %d\n", sign(-42), sign(0), sign(7));
+    return 0;
+}
+```
+
+```text
+max( 3,  9): branch  9, cmov  9
+max( 9,  3): branch  9, cmov  9
+max(-4, -7): branch -4, cmov -4
+max( 5,  5): branch  5, cmov  5
+
+sign(-42) = -1, sign(0) = 0, sign(7) = 1
+```
+
+</Run>
+
+`max_branch` compares and jumps, the way you'd write it with `if`. `max_cmov` does the same with no jump: it computes the answer in one register and conditionally copies the other over it. Branch-free code is faster when the branch is unpredictable, and GCC uses `cmov` for simple `?:` expressions. `sign` combines two `set` instructions to compute -1, 0 or 1 without a jump.
+
+<Run title="3. A loop and the addressing modes">
+
+```c
+#include <stdio.h>
+
+// A loop in assembly. rdi = pointer to the array, rsi = count.
+// Each int is 4 bytes, so element i is at [rdi + rsi*4]: the scale is
+// built into the addressing mode, so no separate multiply is needed.
+long sum(const int *a, long n);
+long sum_ptr(const int *a, long n);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl sum\n"
+    "sum:\n"
+    "    xor eax, eax\n"                    // total = 0 (also clears the top half of rax)
+    "    xor ecx, ecx\n"                    // i = 0
+    "    test rsi, rsi\n"
+    "    jle 2f\n"                          // n <= 0: skip the loop
+    "1:  movsxd rdx, DWORD PTR [rdi + rcx*4]\n"   // load a[i], sign-extended to 64 bits
+    "    add rax, rdx\n"                    // total += a[i]
+    "    inc rcx\n"                         // i++
+    "    cmp rcx, rsi\n"
+    "    jl 1b\n"                           // i < n: back to label 1
+    "2:  ret\n"
+
+    ".globl sum_ptr\n"
+    "sum_ptr:\n"                            // the same loop, walking a pointer to an end address
+    "    xor eax, eax\n"
+    "    lea rsi, [rdi + rsi*4]\n"          // end = a + n
+    "    cmp rdi, rsi\n"
+    "    jae 2f\n"
+    "1:  movsxd rdx, DWORD PTR [rdi]\n"
+    "    add rax, rdx\n"
+    "    add rdi, 4\n"                      // p++ moves 4 bytes
+    "    cmp rdi, rsi\n"
+    "    jb 1b\n"                           // unsigned compare for addresses
+    "2:  ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    int a[] = { 3, -1, 4, -1, 5, -9, 2, 6 };
+    printf("sum     = %ld\n", sum(a, 8));
+    printf("sum_ptr = %ld\n", sum_ptr(a, 8));
+    printf("first three = %ld, none = %ld\n", sum(a, 3), sum(a, 0));
+
+    static int big[1000];
+    for (int i = 0; i < 1000; i++) big[i] = 3000000;
+    printf("1000 x 3000000 = %ld (too big for an int, fine in rax)\n", sum_ptr(big, 1000));
+    return 0;
+}
+```
+
+```text
+sum     = 9
+sum_ptr = 9
+first three = 6, none = 0
+1000 x 3000000 = 3000000000 (too big for an int, fine in rax)
+```
+
+</Run>
+
+`sum` indexes the array with `[rdi + rcx*4]`: the scale of 4 is the size of an `int`, so no separate multiply is needed. `sum_ptr` is the version GCC writes, walking a pointer to an end address, and it compares with `jb` because addresses are unsigned. Both widen each element with `movsxd` before adding, so the 64-bit total doesn't overflow where an `int` would.
+
+<Run title="4. Structs are base plus offset">
+
+```c
+#include <stddef.h>
+#include <stdio.h>
+
+// Structs in assembly are just base + offset. The compiler decides the
+// offsets (padding included); the assembly hard-codes them, so we check
+// with _Static_assert that they are what the assembly expects.
+struct point { int x, y; };
+struct item  { char tag; double weight; int id; };
+
+_Static_assert(offsetof(struct point, y) == 4, "y at +4");
+_Static_assert(offsetof(struct item, weight) == 8, "weight at +8 (7 bytes of padding)");
+_Static_assert(offsetof(struct item, id) == 16, "id at +16");
+
+long   dist2(const struct point *p);       // x*x + y*y
+double weight_of(const struct item *it);   // a double comes back in xmm0
+int    id_of(const struct item *items, long i);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl dist2\n"
+    "dist2:\n"
+    "    movsxd rax, DWORD PTR [rdi]\n"        // p->x, at offset 0
+    "    movsxd rdx, DWORD PTR [rdi + 4]\n"    // p->y, at offset 4
+    "    imul rax, rax\n"                      // x*x
+    "    imul rdx, rdx\n"                      // y*y
+    "    add rax, rdx\n"
+    "    ret\n"
+    ".globl weight_of\n"
+    "weight_of:\n"
+    "    movsd xmm0, QWORD PTR [rdi + 8]\n"    // it->weight: floating point uses xmm registers
+    "    ret\n"
+    ".globl id_of\n"
+    "id_of:\n"
+    "    imul rsi, rsi, 24\n"                  // sizeof(struct item) is 24, so &items[i] = items + i*24
+    "    mov eax, DWORD PTR [rdi + rsi + 16]\n"// then ->id at offset 16
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    struct point p = { 3, -4 };
+    printf("dist2(3, -4) = %ld\n", dist2(&p));
+    struct point far = { 100000, 100000 };
+    printf("dist2(100000, 100000) = %ld (bigger than any int)\n\n", dist2(&far));
+
+    struct item items[3] = { { 'a', 1.5, 101 }, { 'b', 2.25, 102 }, { 'c', 0.125, 103 } };
+    printf("sizeof(struct item) = %zu\n", sizeof(struct item));
+    for (long i = 0; i < 3; i++)
+        printf("items[%ld]: weight %.3f, id %d\n", i, weight_of(&items[i]), id_of(items, i));
+    return 0;
+}
+```
+
+```text
+dist2(3, -4) = 25
+dist2(100000, 100000) = 20000000000 (bigger than any int)
+
+sizeof(struct item) = 24
+items[0]: weight 1.500, id 101
+items[1]: weight 2.250, id 102
+items[2]: weight 0.125, id 103
+```
+
+</Run>
+
+A struct field is just an offset from the struct's address. The assembly hard-codes those offsets, so the program checks them with `_Static_assert`: if someone reordered the fields, it would fail to compile instead of reading the wrong bytes. `weight` is at 8, not 1, because a `double` must be 8-aligned, and the struct is 24 bytes so that an array keeps every element aligned. `weight_of` returns a `double`, which goes back in `xmm0`.
+
+<Run title="5. Calling back into C: saved registers and alignment">
+
+```c
+#include <stdio.h>
+
+// An assembly function that calls back into C. Two rules matter now:
+//  1. A call may overwrite rax, rcx, rdx, rsi, rdi, r8-r11 (caller-saved), so
+//     anything we need after the call lives in rbx, r12-r15 (callee-saved),
+//     which we must save on entry and restore before returning.
+//  2. At every call, rsp must be a multiple of 16. On entry it is 8 off
+//     (the call pushed the return address), so we push an odd number of
+//     8-byte registers, here three, to line it up again.
+long sum_of(long (*f)(long), long n);   // f(0) + f(1) + ... + f(n-1)
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl sum_of\n"
+    "sum_of:\n"
+    "    push rbx\n"              // save the three callee-saved registers we use
+    "    push r12\n"
+    "    push r13\n"              // 8 + 3*8 = 32 bytes pushed: rsp is aligned
+    "    mov rbx, rdi\n"          // rbx = f   (survives the calls)
+    "    mov r12, rsi\n"          // r12 = n
+    "    xor r13d, r13d\n"        // r13 = total = 0
+    "    test r12, r12\n"
+    "    jle 2f\n"
+    "    xor edi, edi\n"          // i = 0, passed in rdi
+    "1:  push rdi\n"              // rdi is caller-saved: keep i on the stack...
+    "    sub rsp, 8\n"            // ...and keep rsp a multiple of 16
+    "    call rbx\n"              // rax = f(i)
+    "    add rsp, 8\n"
+    "    pop rdi\n"
+    "    add r13, rax\n"          // total += f(i)
+    "    inc rdi\n"
+    "    cmp rdi, r12\n"
+    "    jl 1b\n"
+    "2:  mov rax, r13\n"
+    "    pop r13\n"               // restore in reverse order
+    "    pop r12\n"
+    "    pop rbx\n"
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+static long square(long x) { return x * x; }
+static long cube(long x)   { return x * x * x; }
+
+// printf is the classic function that crashes on a misaligned stack, because
+// glibc may save SSE registers with movaps, which needs 16-byte alignment.
+// This callback calls it, so a mistake in sum_of would show up here.
+static long noisy(long x) {
+    double d = (double)x / 2.0;
+    if (x == 3) printf("  inside noisy(3): %.1f\n", d);
+    return (long)(d * 4.0);
+}
+
+int main(void) {
+    printf("sum of squares 0..9  = %ld\n", sum_of(square, 10));
+    printf("sum of cubes 0..9    = %ld\n", sum_of(cube, 10));
+    printf("sum over no values   = %ld\n", sum_of(square, 0));
+    printf("sum of noisy 0..4    = %ld\n", sum_of(noisy, 5));
+    return 0;
+}
+```
+
+```text
+sum of squares 0..9  = 285
+sum of cubes 0..9    = 2025
+sum over no values   = 0
+  inside noisy(3): 1.5
+sum of noisy 0..4    = 20
+```
+
+</Run>
+
+`sum_of` calls a C function on every pass round the loop, so it can't keep its state in `rdi` or `rax`: the callee may overwrite them. It moves `f`, `n` and the total into `rbx`, `r12` and `r13`, which the callee must preserve, and saves and restores them because its own caller expects the same. Three pushes plus the return address make 32 bytes, so `rsp` is 16-aligned at the call. Inside the loop, `i` is caller-saved, so it goes on the stack around each call, with an extra 8 bytes to keep the alignment.
+
+<Run title="6. Calling printf from assembly">
+
+```c
+#include <stdio.h>
+
+// Calling printf from assembly. Three new things:
+//  - the format string lives in .rodata, and we load its address relative
+//    to rip, so the code works wherever it is loaded (lea reg, [rip + label]);
+//  - printf is variadic, so al must hold the number of vector registers used
+//    for arguments: 0 for integers only, 1 when a double is passed in xmm0;
+//  - call printf@PLT goes through the procedure linkage table, as in Core 2.
+void report(long count, double average);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".section .rodata\n"
+    "fmt_count: .string \"count   = %ld\\n\"\n"
+    "fmt_avg:   .string \"average = %.2f\\n\"\n"
+    ".text\n"
+    ".globl report\n"
+    "report:\n"
+    "    push rbx\n"                          // rbx is callee-saved; also aligns rsp
+    "    sub rsp, 16\n"                       // room to keep the double; still aligned
+    "    movsd QWORD PTR [rsp], xmm0\n"       // xmm0 is caller-saved: park average
+    "    mov rsi, rdi\n"                      // 2nd printf argument = count
+    "    lea rdi, [rip + fmt_count]\n"        // 1st printf argument = format
+    "    xor eax, eax\n"                      // al = 0 vector registers
+    "    call printf@PLT\n"
+    "    movsd xmm0, QWORD PTR [rsp]\n"       // 2nd argument, a double, goes in xmm0
+    "    lea rdi, [rip + fmt_avg]\n"
+    "    mov eax, 1\n"                        // al = 1 vector register
+    "    call printf@PLT\n"
+    "    add rsp, 16\n"
+    "    pop rbx\n"
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    report(3, 4.5);
+    report(42, 2.75);
+    fflush(stdout);
+    return 0;
+}
+```
+
+```text
+count   = 3
+average = 4.50
+count   = 42
+average = 2.75
+```
+
+</Run>
+
+The format strings live in `.rodata` and are addressed relative to `rip`. `printf` is variadic, so `al` must say how many vector registers carry arguments: 0 for the first call and 1 when a `double` is passed in `xmm0`. The `double` arrives in `xmm0`, which the first `printf` may overwrite, so the function parks it on the stack first. `call printf@PLT` goes through the procedure linkage table, as Core 2 described.
+
+<Run title="7. Why there's no divide instruction in x / 10">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+// Division is slow (20 to 40 cycles), so for x / 10 GCC emits a multiply by a
+// "magic" constant and a shift instead. 0xCCCCCCCD is about 2^35 / 10, so
+// (x * 0xCCCCCCCD) >> 35 equals x / 10 for every 32-bit unsigned x.
+// This is the exact code GCC -O2 produces for: unsigned div10(unsigned x) { return x / 10; }
+unsigned div10(unsigned x);
+unsigned mod10(unsigned x);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl div10\n"
+    "div10:\n"
+    "    mov eax, edi\n"               // zero-extends x into rax
+    "    mov edx, 3435973837\n"        // 0xCCCCCCCD
+    "    imul rax, rdx\n"              // 64-bit product
+    "    shr rax, 35\n"                // divide by 2^35
+    "    ret\n"
+    ".globl mod10\n"
+    "mod10:\n"                         // x % 10 = x - (x / 10) * 10
+    "    push rbx\n"                   // keep x in a callee-saved register; aligns rsp
+    "    mov ebx, edi\n"
+    "    call div10\n"                 // eax = q = x / 10 (rdi still holds x)
+    "    lea eax, [rax + rax*4]\n"     // q*5
+    "    add eax, eax\n"               // q*10
+    "    sub ebx, eax\n"               // x - q*10
+    "    mov eax, ebx\n"
+    "    pop rbx\n"
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    unsigned tests[] = { 0, 9, 10, 99, 12345, 4294967295u };
+    for (int i = 0; i < 6; i++)
+        printf("%10u / 10 = %9u   %% 10 = %u\n", tests[i], div10(tests[i]), mod10(tests[i]));
+
+    // Check against the real division for a big spread of values.
+    unsigned long checked = 0, wrong = 0;
+    for (uint64_t x = 0; x <= 0xFFFFFFFFu; x += 9973) {
+        if (div10((unsigned)x) != (unsigned)x / 10 || mod10((unsigned)x) != (unsigned)x % 10) wrong++;
+        checked++;
+    }
+    printf("\nchecked %lu values across the whole 32-bit range: %lu wrong\n", checked, wrong);
+    return 0;
+}
+```
+
+```text
+         0 / 10 =         0   % 10 = 0
+         9 / 10 =         0   % 10 = 9
+        10 / 10 =         1   % 10 = 0
+        99 / 10 =         9   % 10 = 9
+     12345 / 10 =      1234   % 10 = 5
+4294967295 / 10 = 429496729   % 10 = 5
+
+checked 430660 values across the whole 32-bit range: 0 wrong
+```
+
+</Run>
+
+This is the code GCC emits for `x / 10` on `unsigned`. A hardware divide takes tens of cycles, but a multiply takes about three, so GCC multiplies by 0xCCCCCCCD, which is 2 to the power 35 divided by 10, rounded up, and shifts right by 35. The rounding error never reaches the integer part for any 32-bit input, which the program checks across the whole range. Signed division by a power of two shows a related trick: GCC adds the divisor minus one to negative values before an arithmetic shift, because a plain `sar` rounds toward minus infinity and C rounds toward zero. When you see a large odd constant and a shift in compiler output, look for a division.
+
+## <span class="sec-tag">Build it</span>Five functions in assembly, tested against C
+
+The project asks you to explain the assembly of your own functions. The best way to be sure you can read it is to write some: here are five functions in assembly, each tested against a plain C version on 10,000 random inputs.
+
+<Run title="Five assembly functions and their tests">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+// Project: five small functions written in assembly, each checked against a
+// plain C version on many inputs. All are leaf functions (they call nothing),
+// so they need no stack frame and use only caller-saved registers.
+long my_strlen(const char *s);
+int  my_popcount(unsigned long x);
+long my_clamp(long x, long lo, long hi);
+long my_dot(const int *a, const int *b, long n);
+unsigned long my_fib(int n);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+
+    // 1. strlen: walk until the zero byte.
+    ".globl my_strlen\n"
+    "my_strlen:\n"
+    "    mov rax, rdi\n"                       // p = s
+    "1:  cmp BYTE PTR [rax], 0\n"
+    "    je 2f\n"
+    "    inc rax\n"
+    "    jmp 1b\n"
+    "2:  sub rax, rdi\n"                       // length = p - s
+    "    ret\n"
+
+    // 2. popcount: clear the lowest set bit until none are left (x &= x - 1).
+    ".globl my_popcount\n"
+    "my_popcount:\n"
+    "    xor eax, eax\n"
+    "    test rdi, rdi\n"
+    "    je 2f\n"
+    "1:  lea rdx, [rdi - 1]\n"
+    "    inc eax\n"
+    "    and rdi, rdx\n"                       // sets ZF when x becomes 0
+    "    jne 1b\n"
+    "2:  ret\n"
+
+    // 3. clamp with no branches: two conditional moves.
+    ".globl my_clamp\n"
+    "my_clamp:\n"
+    "    mov rax, rdi\n"
+    "    cmp rax, rsi\n"
+    "    cmovl rax, rsi\n"                     // if x < lo: x = lo
+    "    cmp rax, rdx\n"
+    "    cmovg rax, rdx\n"                     // if x > hi: x = hi
+    "    ret\n"
+
+    // 4. dot product of two int arrays, summed in 64 bits.
+    ".globl my_dot\n"
+    "my_dot:\n"
+    "    xor eax, eax\n"
+    "    xor ecx, ecx\n"
+    "    test rdx, rdx\n"
+    "    jle 2f\n"
+    "1:  movsxd r8, DWORD PTR [rdi + rcx*4]\n"
+    "    movsxd r9, DWORD PTR [rsi + rcx*4]\n"
+    "    imul r8, r9\n"
+    "    add rax, r8\n"
+    "    inc rcx\n"
+    "    cmp rcx, rdx\n"
+    "    jl 1b\n"
+    "2:  ret\n"
+
+    // 5. Fibonacci, iteratively: (a, b) -> (b, a + b), n times.
+    ".globl my_fib\n"
+    "my_fib:\n"
+    "    xor eax, eax\n"                       // a = 0
+    "    mov edx, 1\n"                         // b = 1
+    "    test edi, edi\n"
+    "    jle 2f\n"
+    "1:  lea rcx, [rax + rdx]\n"               // next = a + b
+    "    mov rax, rdx\n"                       // a = b
+    "    mov rdx, rcx\n"                       // b = next
+    "    dec edi\n"
+    "    jne 1b\n"
+    "2:  ret\n"
+    ".att_syntax prefix\n");
+
+static int c_popcount(unsigned long x) { int n = 0; while (x) { n += x & 1; x >>= 1; } return n; }
+static long c_clamp(long x, long lo, long hi) { return x < lo ? lo : x > hi ? hi : x; }
+static long c_dot(const int *a, const int *b, long n) { long s = 0; for (long i = 0; i < n; i++) s += (long)a[i] * b[i]; return s; }
+static unsigned long c_fib(int n) { unsigned long a = 0, b = 1; while (n-- > 0) { unsigned long t = a + b; a = b; b = t; } return a; }
+
+static unsigned long seed = 12345;
+static unsigned long rnd(void) { seed = seed * 6364136223846793005UL + 1442695040888963407UL; return seed; }
+
+int main(void) {
+    int bad[5] = { 0 }, runs = 10000;
+    char buf[64];
+    for (int t = 0; t < runs; t++) {
+        int len = (int)(rnd() % 63);
+        for (int i = 0; i < len; i++) buf[i] = (char)('a' + rnd() % 26);
+        buf[len] = 0;
+        bad[0] += my_strlen(buf) != (long)strlen(buf);
+
+        unsigned long x = rnd();
+        bad[1] += my_popcount(x) != c_popcount(x);
+
+        long v = (long)(rnd() % 2001) - 1000;
+        bad[2] += my_clamp(v, -100, 250) != c_clamp(v, -100, 250);
+
+        int a[16], b[16];
+        long n = (long)(rnd() % 17);
+        for (int i = 0; i < 16; i++) { a[i] = (int)rnd(); b[i] = (int)(rnd() % 1000) - 500; }
+        bad[3] += my_dot(a, b, n) != c_dot(a, b, n);
+
+        int k = (int)(rnd() % 94);
+        bad[4] += my_fib(k) != c_fib(k);
+    }
+    const char *names[5] = { "strlen", "popcount", "clamp", "dot", "fib" };
+    for (int i = 0; i < 5; i++)
+        printf("%-9s %5d random tests, %d mismatches\n", names[i], runs, bad[i]);
+
+    printf("\nmy_strlen(\"stack and heap\") = %ld\n", my_strlen("stack and heap"));
+    printf("my_popcount(0xFF00FF)       = %d\n", my_popcount(0xFF00FF));
+    printf("my_clamp(300, -100, 250)    = %ld\n", my_clamp(300, -100, 250));
+    int p[] = { 1, 2, 3 }, q[] = { 4, -5, 6 };
+    printf("my_dot({1,2,3}, {4,-5,6})   = %ld\n", my_dot(p, q, 3));
+    printf("my_fib(90)                  = %lu\n", my_fib(90));
+    return 0;
+}
+```
+
+```text
+strlen    10000 random tests, 0 mismatches
+popcount  10000 random tests, 0 mismatches
+clamp     10000 random tests, 0 mismatches
+dot       10000 random tests, 0 mismatches
+fib       10000 random tests, 0 mismatches
+
+my_strlen("stack and heap") = 14
+my_popcount(0xFF00FF)       = 16
+my_clamp(300, -100, 250)    = 250
+my_dot({1,2,3}, {4,-5,6})   = 12
+my_fib(90)                  = 2880067194370816120
+```
+
+</Run>
+
+Things to notice:
+
+- All five are leaf functions: they call nothing, so they need no stack frame, save no registers and use only caller-saved ones. GCC's output for small functions looks the same.
+- `my_popcount` uses `x &= x - 1`, which clears the lowest set bit, so the loop runs once per set bit. The `and` sets ZF when the result is 0, so no separate compare is needed. Real code uses the `popcnt` instruction, which GCC emits for `__builtin_popcountl` with `-mpopcnt`.
+- `my_clamp` has no jumps at all: two compares, two conditional moves.
+- `my_fib` keeps two values in registers and uses `lea` for the addition, so it can write the sum into a third register without destroying either input.
+- Testing assembly against C on random inputs is how you'd check a hand-optimised routine in real code. The C version is the specification.
+
+To explain the assembly of your own functions, put five of them into Compiler Explorer at `-O2`, and for each one write a comment beside every instruction saying what it holds in C terms. Then try `-O0` and `-O3` and say what changed.
+
+## Check yourself
+
+<Quiz q={[
+  {q: "A function starts with mov eax, edi and ends with ret. Under System V, what does it return?", o: ["Its second argument", "Its first argument, truncated to 32 bits", "Whatever was in eax before the call", "Nothing: ret doesn't return a value"], a: 1, w: "The first integer argument arrives in rdi, and the return value goes in rax. Copying edi to eax returns the low 32 bits of the first argument, which is what return x; compiles to for an int parameter."},
+  {q: "What does lea rax, [rdi + rdi*4] compute?", o: ["Loads the 8 bytes at address rdi * 5", "rax = rdi * 5, without reading memory", "rax = rdi + 4", "The address of the fifth element of an array of longs"], a: 1, w: "lea computes the address expression and stores it without accessing memory. rdi + rdi*4 is 5 times rdi, so compilers use it as a fast multiply by 5."},
+  {q: "After cmp rdi, rsi, which jump is taken when rdi is less than rsi as unsigned values?", o: ["jl", "jb", "jg", "js"], a: 1, w: "b means below, the unsigned comparison. l means less, the signed one. Seeing jb or ja after a compare tells you the compiler treated the values as unsigned, such as pointers, sizes or unsigned ints."},
+  {q: "An assembly function calls a C function and needs a value afterwards. Where should it keep that value across the call?", o: ["In rdi", "In rax", "In rbx, after saving the old rbx", "In rcx"], a: 2, w: "rdi, rax and rcx are caller-saved: the callee may overwrite them. rbx is callee-saved, so the callee must preserve it, but the function using it must also save and restore its own caller's value."},
+  {q: "GCC compiles unsigned x / 10 at -O2 into a multiply by 0xCCCCCCCD and a shift right by 35. Why?", o: ["Because division by 10 is undefined for unsigned", "Because a multiply and a shift are much faster than a divide and give the same result for every 32-bit input", "Because x86-64 has no divide instruction", "Because the shift rounds toward zero"], a: 1, w: "x86-64 does have div, but it takes tens of cycles. Multiplying by a constant close to 2 to the power 35 divided by 10 and shifting gives the exact quotient for all 32-bit values, in a few cycles."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Arithmetic with lea
+
+Write `mul_add(a, b, c)`, which returns `a*b + c`, in two instructions plus `ret`. Then write `times9(x)` and `times40(x)` without `imul`, using `lea` and shifts. Test all three against C.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="lea as a calculator">
+
+```c
+#include <stdio.h>
+
+// lea does address arithmetic (base + index*scale + disp) without touching
+// memory or the flags, which makes it a cheap way to add and multiply by
+// 2, 3, 4, 5, 8 or 9. Compilers use it all the time.
+long mul_add(long a, long b, long c);   // a*b + c
+long times9(long x);                    // x*9 = x + x*8
+long times40(long x);                   // x*40 = (x*5) * 8
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl mul_add\n"
+    "mul_add:\n"
+    "    imul rdi, rsi\n"              // rdi = a*b
+    "    lea rax, [rdi + rdx]\n"       // rax = a*b + c
+    "    ret\n"
+    ".globl times9\n"
+    "times9:\n"
+    "    lea rax, [rdi + rdi*8]\n"
+    "    ret\n"
+    ".globl times40\n"
+    "times40:\n"
+    "    lea rax, [rdi + rdi*4]\n"     // x*5
+    "    shl rax, 3\n"                 // *8
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    long xs[] = { 0, 1, -3, 7, 123456789 };
+    int bad = 0;
+    for (int i = 0; i < 5; i++) {
+        long x = xs[i];
+        printf("x = %10ld  mul_add(x, 6, 4) = %11ld  times9 = %11ld  times40 = %12ld\n",
+               x, mul_add(x, 6, 4), times9(x), times40(x));
+        bad += mul_add(x, 6, 4) != x * 6 + 4 || times9(x) != x * 9 || times40(x) != x * 40;
+    }
+    printf("\nmismatches against the C versions: %d\n", bad);
+    return 0;
+}
+```
+
+```text
+x =          0  mul_add(x, 6, 4) =           4  times9 =           0  times40 =            0
+x =          1  mul_add(x, 6, 4) =          10  times9 =           9  times40 =           40
+x =         -3  mul_add(x, 6, 4) =         -14  times9 =         -27  times40 =         -120
+x =          7  mul_add(x, 6, 4) =          46  times9 =          63  times40 =          280
+x =  123456789  mul_add(x, 6, 4) =   740740738  times9 =  1111111101  times40 =   4938271560
+
+mismatches against the C versions: 0
+```
+
+</Run>
+
+`imul rdi, rsi` multiplies in place, then one `lea` adds `c` and puts the result in `rax`. For `times9`, `rdi + rdi*8` is exactly 9 times. 40 is 5 times 8, so one `lea` multiplies by 5 and a shift by 3 multiplies by 8. GCC emits exactly these sequences for `x * 9` and `x * 40`, because `lea` and `shl` take one cycle each while `imul` takes three.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Count a character
+
+Write `count_char(s, c)`, which counts how many times the byte `c` appears in the string `s`. Load one byte at a time with `movzx`, and use `sete` so the count needs no branch inside the loop. Test it on a few strings, including the empty one.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="count_char with sete">
+
+```c
+#include <stdio.h>
+
+// count_char counts how often c appears in a string. sete turns the result
+// of the compare into a 0 or 1 byte, so the count needs no branch inside the
+// loop; the only branch is the one that ends it.
+long count_char(const char *s, int c);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl count_char\n"
+    "count_char:\n"
+    "    xor eax, eax\n"                   // count = 0
+    "1:  movzx edx, BYTE PTR [rdi]\n"      // load one byte, zero-extended
+    "    test dl, dl\n"
+    "    je 2f\n"                          // the terminating zero: done
+    "    xor ecx, ecx\n"                   // clear rcx so sete only sets its low byte
+    "    cmp dl, sil\n"                    // compare with the low byte of c
+    "    sete cl\n"                        // cl = (byte == c)
+    "    add rax, rcx\n"
+    "    inc rdi\n"
+    "    jmp 1b\n"
+    "2:  ret\n"
+    ".att_syntax prefix\n");
+
+static long c_count(const char *s, int c) { long n = 0; for (; *s; s++) n += *s == (char)c; return n; }
+
+int main(void) {
+    const char *texts[] = { "stack and heap", "mississippi", "", "aaaa", "no match here" };
+    const char wanted[] = { 'a', 's', 'x', 'a', 'z' };
+    int bad = 0;
+    for (int i = 0; i < 5; i++) {
+        long got = count_char(texts[i], wanted[i]);
+        printf("'%c' in %-16s %ld\n", wanted[i], texts[i][0] ? texts[i] : "(empty)", got);
+        bad += got != c_count(texts[i], wanted[i]);
+    }
+    printf("\nmismatches against the C version: %d\n", bad);
+    return 0;
+}
+```
+
+```text
+'a' in stack and heap   3
+'s' in mississippi      4
+'x' in (empty)          0
+'a' in aaaa             4
+'z' in no match here    0
+
+mismatches against the C version: 0
+```
+
+</Run>
+
+`movzx edx, BYTE PTR [rdi]` loads one byte and clears the rest of the register, so the comparisons work on exactly that byte. `sete cl` writes only the low byte of `rcx`, which is why `ecx` is zeroed first: otherwise old bits above it would be added to the count. `sil` is the low byte of `rsi`, where `c` arrived. The only branches are the loop's own: one to stop at the zero byte and one to go round again.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Maximum and swap
+
+Write `max_array(a, n)`, the largest of `n` longs (assume `n` is at least 1), using `cmovg` instead of a branch in the loop. Then write `swap(x, y)`, which exchanges two longs through pointers. Test `max_array` on an array of negative numbers too.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="max_array and swap">
+
+```c
+#include <stdio.h>
+
+// max_array keeps the best value so far in rax and replaces it with cmovg,
+// so the loop has no data-dependent branch. swap shows plain loads and
+// stores through two pointers.
+long max_array(const long *a, long n);   // n must be at least 1
+void swap(long *x, long *y);
+
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+    ".globl max_array\n"
+    "max_array:\n"
+    "    mov rax, QWORD PTR [rdi]\n"           // best = a[0]
+    "    mov ecx, 1\n"                         // i = 1
+    "    cmp rcx, rsi\n"
+    "    jge 2f\n"
+    "1:  mov rdx, QWORD PTR [rdi + rcx*8]\n"   // a[i]: 8 bytes per long
+    "    cmp rdx, rax\n"
+    "    cmovg rax, rdx\n"                     // if a[i] > best: best = a[i]
+    "    inc rcx\n"
+    "    cmp rcx, rsi\n"
+    "    jl 1b\n"
+    "2:  ret\n"
+    ".globl swap\n"
+    "swap:\n"
+    "    mov rax, QWORD PTR [rdi]\n"           // t1 = *x
+    "    mov rdx, QWORD PTR [rsi]\n"           // t2 = *y
+    "    mov QWORD PTR [rdi], rdx\n"           // *x = t2
+    "    mov QWORD PTR [rsi], rax\n"           // *y = t1
+    "    ret\n"
+    ".att_syntax prefix\n");
+
+int main(void) {
+    long a[] = { -5, 12, 7, 12, -40, 99, 3 };
+    printf("max of all 7      = %ld\n", max_array(a, 7));
+    printf("max of first 3    = %ld\n", max_array(a, 3));
+    printf("max of just a[0]  = %ld\n", max_array(a, 1));
+    long neg[] = { -9, -2, -7 };
+    printf("max of negatives  = %ld\n", max_array(neg, 3));
+
+    long x = 1, y = 2;
+    swap(&x, &y);
+    printf("\nafter swap: x = %ld, y = %ld\n", x, y);
+    swap(&a[0], &a[5]);
+    printf("after swapping a[0] and a[5]: a[0] = %ld, a[5] = %ld\n", a[0], a[5]);
+    return 0;
+}
+```
+
+```text
+max of all 7      = 99
+max of first 3    = 12
+max of just a[0]  = -5
+max of negatives  = -2
+
+after swap: x = 2, y = 1
+after swapping a[0] and a[5]: a[0] = 99, a[5] = -5
+```
+
+</Run>
+
+`max_array` starts with `a[0]` as the best value, then for each later element compares and conditionally replaces it. The scale in `[rdi + rcx*8]` is 8 because a `long` is 8 bytes. Starting from `a[0]`, not from 0, is what makes the all-negative case right. `swap` must load both values before storing either; x86 can't move memory to memory in one `mov`, so two registers hold the values in between.
+
+</details>
+
+</div>
