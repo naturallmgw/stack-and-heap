@@ -1,0 +1,1207 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Design, testing and tooling"
+track: p
+num: 14
+module: p14
+meta: C++ · Advanced · about 100 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Knowing the language is half the job. The other half is writing code that other people can use, change and trust: types that behave like values, headers that hide their details, interfaces that are hard to call wrongly, tests that catch mistakes before users do, and a build that anyone can run. This lesson covers value semantics, pimpl, type erasure, common patterns, API and ABI stability, unit testing with Catch2 and GoogleTest, CMake, vcpkg and Conan, and ends by turning a small library into a package with tests and continuous integration."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From code to a library
+
+<Fig name="p14-library" wide caption="Top left: the usual layout of a C++ library, with the public header kept apart from the implementation and the tests. Top right: continuous integration builds and tests every change on several systems. Bottom: the pimpl idiom keeps private details out of the header, so they can change without forcing users to recompile." />
+
+Three ideas carry this lesson:
+
+1. **Design for the person calling your code.** A good interface is easy to use correctly and hard to use wrongly: types that copy like `int`, parameters that can't be swapped by accident, results that can't be silently ignored.
+2. **Hide what may change.** Every detail in a header is a promise. The less the header shows, through pimpl, type erasure or a narrow API, the more you can change later without breaking anyone's build or binary.
+3. **Make checking automatic.** Tests turn "I think it works" into a command that says so, and continuous integration runs that command on every change, on every platform you support. A bug caught by a test costs minutes; one caught by a user costs far more.
+
+## <span class="sec-tag">The theory</span>Good shape for C++ code
+
+### Value semantics
+
+A type has *value semantics* when a copy is a new, independent object and `==` compares contents: `int`, `std::string`, `std::vector`. Values are easy to reason about, because nothing else can change your copy behind your back; they're safe to share between threads by copying; and they go into containers and out of functions without ownership questions. Aim for the *rule of zero*: build classes from members that already manage themselves (`std::string`, `std::vector`, `std::unique_ptr`) and write no destructor, copy or move code at all. Use *reference semantics* (pointers, `shared_ptr`) only when sharing is the point.
+
+### Pimpl
+
+*Pointer to implementation*: the class in the header holds only a `std::unique_ptr<Impl>`, and `struct Impl` is defined in the `.cpp` file. Users' code depends only on the header, so private members can be added, removed or changed without recompiling them, the header doesn't need to include the private members' headers, and the class's size and layout never change. The cost is one heap allocation per object and one pointer hop per call. The destructor must be defined in the `.cpp`, where `Impl` is a complete type.
+
+### Type erasure
+
+How do you store "anything that can be drawn" without forcing every such type to inherit from a base class? *Type erasure* hides the type behind a fixed interface: an internal abstract `Concept` with virtual functions, a template `Model<T>` that implements it for any `T`, and an outer class with value semantics that holds a `unique_ptr<Concept>`. `std::function`, `std::any` and `std::move_only_function` are type erasure; so is the `AnyShape` in program 3. The types you store need no common base and no virtual functions of their own.
+
+### Patterns that survive in modern C++
+
+Many classic design patterns become a few lines with lambdas and `std::function`: a *strategy* is a function parameter, an *observer* is a list of callbacks, a *factory* is a map from names to functions that create objects, and a *visitor* is `std::visit` (C++ 12). Use the pattern's idea, not necessarily its class diagram.
+
+### API design
+
+- Prefer *strong types* to bare `int` and `double`: `Metres` and `Seconds` can't be swapped, where two `double` parameters can.
+- Avoid `bool` parameters, which are unreadable at the call site: `connect(host, 443, true, false)`. Use an `enum class` or an options struct with designated initialisers.
+- Mark one-argument constructors `explicit`, results that mustn't be ignored `[[nodiscard]]`, and member functions that don't modify the object `const`.
+- Return results; don't fill in output parameters. Report failure with `std::optional`, `std::expected` or exceptions (C++ 8), consistently.
+
+### API and ABI stability
+
+The *API* is what source code relies on: names, parameter types, behaviour. The *ABI* is what compiled code relies on: object sizes, member offsets, vtable layouts, function names after mangling, calling conventions. A program built against version 1 of a shared library and run with version 2 crashes if the ABI changed, even if it would have recompiled happily. Adding a data member, a virtual function or a parameter changes the ABI. Pimpl, `inline namespace v2`, and plain `extern "C"` functions are the usual defences. Core 2 shows mangled names in the linker's symbol tables.
+
+### Testing
+
+A *unit test* calls a small piece of code with known input and checks the result. Good tests check boundaries (0, 1, the largest value, the edges of each range), errors as well as successes, and run in milliseconds, so they can run on every build. The two main frameworks are **Catch2** (`TEST_CASE("...") { REQUIRE(x == 3); }`) and **GoogleTest** (`TEST(Suite, Name) { EXPECT_EQ(x, 3); }`); both register tests automatically and report which checks failed. Run them under the sanitizers from C 14 to catch memory errors and races too.
+
+### CMake, vcpkg and Conan
+
+**CMake** generates build files for any platform from a `CMakeLists.txt` that describes *targets*: libraries and executables, with their sources, include directories, compile options and dependencies. Modern CMake attaches everything to targets with `target_*` commands and `PUBLIC` or `PRIVATE` visibility, so a library's users inherit its include paths automatically. **vcpkg** (from Microsoft) and **Conan** (from JFrog) are package managers: you list dependencies in `vcpkg.json` or `conanfile.txt`, they download and build them, and CMake finds them with `find_package`. For one or two small dependencies, CMake's own `FetchContent` downloads them straight from Git, as the project does.
+
+<Callout kind="core">
+A C++ name in an object file is <em>mangled</em> so that the linker can tell overloads apart: GCC turns <code>draw(int, double)</code> into <code>_Z4drawid</code>, encoding the name's length, the name, and one letter per parameter type. Change a parameter and the symbol changes, so an old binary fails to link instead of calling the wrong function; but change a struct's layout and the symbols stay the same while every offset is wrong, which is why layout changes are the dangerous kind. Declaring a function with C linkage turns mangling off, which is why plugin systems and other languages' bindings talk to C++ through C functions. GCC and Clang on Linux share one ABI (the Itanium C++ ABI), while MSVC has its own, so a C++ library compiled by one can't generally be used from the other. Even the standard library can break ABI: GCC 5 changed <code>std::string</code>'s layout to allow the small-string optimisation, and libraries built before and after needed a compatibility switch.
+</Callout>
+
+## <span class="sec-tag">The code</span>Design and tests in practice
+
+<Run title="1. Value semantics and the rule of zero" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+// A value type: copies are independent, == compares contents.
+// Rule of zero: no destructor, copy or move code, because the members handle it.
+struct Route {
+    std::string name;
+    std::vector<std::string> stops;
+    bool operator==(const Route &) const = default;
+};
+
+// Reference semantics: copies share one underlying object
+struct SharedRoute {
+    std::shared_ptr<Route> route;
+};
+
+void print(const Route &r) {                        // read-only: pass by const reference
+    std::cout << r.name << ':';
+    for (const auto &s : r.stops) std::cout << ' ' << s;
+    std::cout << '\n';
+}
+
+Route with_stop(Route r, const std::string &stop, std::size_t at) {   // take a copy, change it, return it
+    r.stops.insert(r.stops.begin() + static_cast<std::ptrdiff_t>(at), stop);
+    return r;
+}
+
+int main() {
+    Route a{"Dhaka to Sylhet", {"Dhaka", "Bhairab", "Sylhet"}};
+    Route b = with_stop(a, "Srimangal", 2);
+    print(a);
+    print(b);
+    std::cout << std::boolalpha << "a == b: " << (a == b) << ", a == copy of a: " << (a == Route(a)) << '\n';
+
+    SharedRoute s{std::make_shared<Route>(a)};
+    SharedRoute t = s;                              // copies the pointer, not the route
+    t.route->stops.push_back("Sunamganj");
+    std::cout << "change through t, seen through s: " << s.route->stops.back() << '\n';
+
+    std::vector<Route> timetable{a, b};             // values go into containers as copies
+    timetable[0].name = "Morning express";
+    std::cout << a.name << " is unchanged; the copy is now " << timetable[0].name << '\n';
+}
+```
+
+```text
+Dhaka to Sylhet: Dhaka Bhairab Sylhet
+Dhaka to Sylhet: Dhaka Bhairab Srimangal Sylhet
+a == b: false, a == copy of a: true
+change through t, seen through s: Sunamganj
+Dhaka to Sylhet is unchanged; the copy is now Morning express
+```
+
+</Run>
+
+`with_stop` takes its parameter by value, changes the copy and returns it, so the caller's `a` is untouched and there's no question of who owns what. The defaulted `operator==` compares the name and every stop. The `SharedRoute` half shows the other model: copying it copies a pointer, so a change through `t` appears through `s`. That's sometimes exactly right (a shared cache), but it's never a surprise with value types.
+
+<Run title="2. Pimpl: a compile firewall" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+// ---------- report.hpp: all that users see ----------
+class Report {
+public:
+    explicit Report(std::string title);
+    ~Report();                                     // defined in the .cpp, where Impl is complete
+    Report(Report &&) noexcept;
+    Report &operator=(Report &&) noexcept;
+
+    void add(const std::string &category, double amount);
+    [[nodiscard]] double total() const;
+    void print() const;
+
+private:
+    struct Impl;                                   // declared here, defined in the .cpp
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------- report.cpp: change freely, users don't recompile ----------
+struct Report::Impl {
+    std::string title;
+    std::map<std::string, double> by_category;
+    std::vector<double> entries;
+};
+
+Report::Report(std::string title) : impl_(std::make_unique<Impl>()) { impl_->title = std::move(title); }
+Report::~Report() = default;
+Report::Report(Report &&) noexcept = default;
+Report &Report::operator=(Report &&) noexcept = default;
+
+void Report::add(const std::string &category, double amount) {
+    impl_->by_category[category] += amount;
+    impl_->entries.push_back(amount);
+}
+
+double Report::total() const {
+    double t = 0;
+    for (double x : impl_->entries) t += x;
+    return t;
+}
+
+void Report::print() const {
+    std::cout << impl_->title << '\n';
+    for (const auto &[category, amount] : impl_->by_category) std::cout << "  " << category << ": " << amount << '\n';
+    std::cout << "  total " << total() << " Tk over " << impl_->entries.size() << " entries\n";
+}
+
+// ---------- main.cpp ----------
+int main() {
+    Report r("December expenses");
+    r.add("food", 4200);
+    r.add("transport", 1350);
+    r.add("food", 780);
+    r.add("books", 950);
+    r.print();
+
+    Report kept = std::move(r);                    // moving moves one pointer
+    std::cout << "moved total: " << kept.total() << '\n';
+    std::cout << "sizeof(Report) = " << sizeof(Report) << ", however large Impl grows\n";
+}
+```
+
+```text
+December expenses
+  books: 950
+  food: 4980
+  transport: 1350
+  total 7280 Tk over 4 entries
+moved total: 7280
+sizeof(Report) = 8, however large Impl grows
+```
+
+</Run>
+
+In a real project the three sections are three files. `main.cpp` includes only `report.hpp`, which mentions neither `<map>` nor `<vector>`, so it compiles faster, and adding a `std::string currency;` to `Impl` recompiles only `report.cpp`. Why must `~Report()` be defined in the `.cpp`? `unique_ptr<Impl>`'s destructor deletes an `Impl`, which needs `Impl`'s full definition; with `= default` in the header, every file including it would fail with "invalid application of sizeof to incomplete type". Copying is disabled here because `unique_ptr` can't be copied; exercise 1 adds a deep copy.
+
+<Run title="3. Type erasure: any shape, no base class" lang="cpp">
+
+```cpp
+#include <concepts>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+template <typename T>
+concept ShapeLike = requires(const T &s) {
+    { s.area() } -> std::convertible_to<double>;
+    { s.name() } -> std::convertible_to<std::string>;
+};
+
+class AnyShape {
+public:
+    template <ShapeLike T>
+        requires(!std::same_as<std::remove_cvref_t<T>, AnyShape>)
+    AnyShape(T shape) : self_(std::make_unique<Model<T>>(std::move(shape))) {}
+
+    AnyShape(const AnyShape &o) : self_(o.self_->clone()) {}          // deep copy: value semantics
+    AnyShape &operator=(const AnyShape &o) { self_ = o.self_->clone(); return *this; }
+    AnyShape(AnyShape &&) noexcept = default;
+    AnyShape &operator=(AnyShape &&) noexcept = default;
+
+    double area() const { return self_->area(); }
+    std::string name() const { return self_->name(); }
+
+private:
+    struct Concept {                                                   // the hidden interface
+        virtual ~Concept() = default;
+        virtual double area() const = 0;
+        virtual std::string name() const = 0;
+        virtual std::unique_ptr<Concept> clone() const = 0;
+    };
+    template <typename T>
+    struct Model final : Concept {                                     // one per stored type
+        T shape;
+        explicit Model(T s) : shape(std::move(s)) {}
+        double area() const override { return shape.area(); }
+        std::string name() const override { return shape.name(); }
+        std::unique_ptr<Concept> clone() const override { return std::make_unique<Model>(*this); }
+    };
+    std::unique_ptr<Concept> self_;
+};
+
+// Ordinary structs: no base class, no virtual functions
+struct Circle {
+    double r;
+    double area() const { return 3.14159265 * r * r; }
+    std::string name() const { return "circle"; }
+};
+struct Plot {                                                          // imagine this is from another library
+    double width, length;
+    double area() const { return width * length; }
+    std::string name() const { return "plot of land"; }
+};
+
+int main() {
+    std::vector<AnyShape> shapes{Circle{1.0}, Plot{20, 30}, Circle{2.5}};
+    std::vector<AnyShape> copy = shapes;                               // copies every shape
+    copy[0] = Plot{1, 1};
+    double total = 0;
+    for (const auto &s : shapes) { std::cout << s.name() << ' ' << s.area() << '\n'; total += s.area(); }
+    std::cout << "total " << total << "; the copy's first shape is a " << copy[0].name() << '\n';
+
+    // std::function is type erasure for "anything callable like this"
+    struct Scale { double k; double operator()(double x) const { return k * x; } };
+    std::vector<std::function<double(double)>> steps{Scale{2}, [](double x) { return x + 1; }, Scale{0.5}};
+    double x = 10;
+    for (const auto &f : steps) x = f(x);
+    std::cout << "10 through three steps: " << x << '\n';
+}
+```
+
+```text
+circle 3.14159
+plot of land 600
+circle 19.635
+total 622.777; the copy's first shape is a plot of land
+10 through three steps: 10.5
+```
+
+</Run>
+
+`AnyShape` behaves like a value (copy it and you get independent shapes) while holding any type that has `area()` and `name()`. `Circle` and `Plot` know nothing about it; that's the big advantage over a base class, because you can store types you didn't write and can't change. The virtual functions still exist, inside `Concept`, so a call costs about the same as a virtual call. The `requires` clause stops the template constructor from capturing copies of `AnyShape` itself, which also has `area()` and `name()`.
+
+<Run title="4. Patterns with lambdas: strategy, observer, factory" lang="cpp">
+
+```cpp
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Strategy: the varying part is a function parameter
+double delivery_fee(double km, const std::function<double(double)> &pricing) { return pricing(km); }
+
+// Observer: interested parties register callbacks and can unsubscribe
+class PriceBoard {
+public:
+    using Callback = std::function<void(const std::string &, double)>;
+    int subscribe(Callback cb) { subs_[next_] = std::move(cb); return next_++; }
+    void unsubscribe(int id) { subs_.erase(id); }
+    void update(const std::string &item, double price) {
+        for (const auto &[id, cb] : subs_) cb(item, price);
+    }
+private:
+    std::map<int, Callback> subs_;
+    int next_ = 1;
+};
+
+// Factory: create objects by name, without the caller knowing the concrete types
+struct Notifier {
+    virtual ~Notifier() = default;
+    virtual std::string send(const std::string &msg) const = 0;
+};
+struct Sms : Notifier { std::string send(const std::string &m) const override { return "SMS: " + m.substr(0, 20); } };
+struct Email : Notifier { std::string send(const std::string &m) const override { return "Email: " + m; } };
+
+using Factory = std::map<std::string, std::function<std::unique_ptr<Notifier>()>>;
+
+int main() {
+    auto flat = [](double) { return 60.0; };
+    auto per_km = [](double km) { return 30 + 12 * km; };
+    std::cout << "flat " << delivery_fee(8, flat) << ", per km " << delivery_fee(8, per_km) << '\n';
+
+    PriceBoard board;
+    std::vector<std::string> log;
+    int a = board.subscribe([](const std::string &item, double p) { std::cout << "screen: " << item << " now " << p << '\n'; });
+    board.subscribe([&log](const std::string &item, double p) { log.push_back(item + "=" + std::to_string(static_cast<int>(p))); });
+    board.update("rice", 68);
+    board.unsubscribe(a);
+    board.update("onion", 95);
+    std::cout << "log:";
+    for (const auto &l : log) std::cout << ' ' << l;
+    std::cout << '\n';
+
+    Factory make{{"sms", [] { return std::make_unique<Sms>(); }},
+                 {"email", [] { return std::make_unique<Email>(); }}};
+    for (std::string kind : {"email", "sms", "pigeon"}) {
+        auto it = make.find(kind);
+        if (it == make.end()) { std::cout << "no notifier called " << kind << '\n'; continue; }
+        std::cout << it->second()->send("Your parcel has arrived at the depot") << '\n';
+    }
+}
+```
+
+```text
+flat 60, per km 126
+screen: rice now 68
+log: rice=68 onion=95
+Email: Your parcel has arrived at the depot
+SMS: Your parcel has arri
+no notifier called pigeon
+```
+
+</Run>
+
+Each pattern is a few lines here because a lambda can carry behaviour and state together. The observer keeps callbacks in a `map` keyed by an id, so unsubscribing is an erase and the order of notification is predictable; after `unsubscribe(a)` the screen stops printing but the log keeps recording. The SMS notifier cuts messages to 20 characters, the way a real one might have a length limit. The factory's map can be filled at start-up from configuration or plugins, and `main` never names `Sms` or `Email` directly except in that table.
+
+<Run title="5. Interfaces that are hard to misuse" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+
+// Strong types: same representation, different meaning, can't be swapped
+template <typename Tag>
+struct Quantity {
+    double value;
+    explicit Quantity(double v) : value(v) {}
+};
+using Metres = Quantity<struct MetresTag>;
+using Seconds = Quantity<struct SecondsTag>;
+
+double speed(Metres distance, Seconds time) { return distance.value / time.value; }
+
+// An enum class instead of a bool or a magic number
+enum class Rounding { down, nearest, up };
+
+[[nodiscard]] long to_taka(long paisa, Rounding r) {
+    switch (r) {
+    case Rounding::down: return paisa / 100;
+    case Rounding::up: return (paisa + 99) / 100;
+    case Rounding::nearest: return (paisa + 50) / 100;
+    }
+    return 0;
+}
+
+// An options struct instead of four positional parameters
+struct ConnectOptions {
+    std::string host;
+    int port = 443;
+    bool tls = true;
+    int retries = 3;
+};
+
+std::string connect(const ConnectOptions &o) {
+    return o.host + ":" + std::to_string(o.port) + (o.tls ? " with TLS" : " plain") +
+           ", " + std::to_string(o.retries) + " retries";
+}
+
+int main() {
+    std::cout << speed(Metres{100}, Seconds{9.58}) << " m/s\n";
+    // speed(Seconds{9.58}, Metres{100});   // compile error: arguments in the wrong order
+    // speed(100, 9.58);                    // compile error: explicit constructors
+    std::cout << to_taka(12345, Rounding::down) << ' ' << to_taka(12345, Rounding::nearest) << ' '
+              << to_taka(12345, Rounding::up) << '\n';
+    // to_taka(12345, Rounding::up);        // warning: ignoring a [[nodiscard]] result
+    std::cout << connect({.host = "bank.example"}) << '\n';
+    std::cout << connect({.host = "printer.local", .port = 9100, .tls = false, .retries = 0}) << '\n';
+}
+```
+
+```text
+10.4384 m/s
+123 123 124
+bank.example:443 with TLS, 3 retries
+printer.local:9100 plain, 0 retries
+```
+
+</Run>
+
+Each commented-out line is a mistake the compiler now catches. Compare `speed(100, 9.58)` with a plain `double speed(double, double)`: nothing stops someone writing `speed(9.58, 100)`, and the program would happily report 0.0958 m/s. `Rounding::up` at the call site says what `true` never could, and the options struct with designated initialisers names every setting it changes and leaves the rest at sensible defaults. None of these costs anything at run time: `Quantity` is a `double` with a different name.
+
+<Run title="6. ABI: what compiled code depends on" lang="cpp">
+
+```cpp
+#include <cstddef>
+#include <cstdlib>
+#include <cxxabi.h>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <typeinfo>
+
+namespace v1 { struct Settings { int width; int height; }; }
+namespace v2 { struct Settings { int width; bool dark_mode; int height; }; }   // one member added
+
+namespace gfx {
+inline namespace abi_v2 {                          // users write gfx::Canvas; the symbol says abi_v2
+struct Canvas { int w, h; };
+}
+}
+
+std::string demangle(const char *mangled) {
+    int status = 0;
+    std::unique_ptr<char, void (*)(void *)> p(abi::__cxa_demangle(mangled, nullptr, nullptr, &status), std::free);
+    return status == 0 ? std::string(p.get()) : std::string(mangled);
+}
+
+template <typename T>
+void show() {
+    const char *m = typeid(T).name();
+    std::cout << "  " << m << "  ->  " << demangle(m) << '\n';
+}
+
+int main() {
+    std::cout << "v1 Settings: size " << sizeof(v1::Settings) << ", height at offset " << offsetof(v1::Settings, height) << '\n';
+    std::cout << "v2 Settings: size " << sizeof(v2::Settings) << ", height at offset " << offsetof(v2::Settings, height) << '\n';
+    std::cout << "A program compiled against v1 reads height at offset 4: with v2 it gets dark_mode.\n\n";
+
+    std::cout << "Mangled names encode the parameter types:\n";
+    show<void(int, double)>();
+    show<void(const std::string &)>();
+    show<double(gfx::Canvas &, int)>();
+    std::cout << "\nThe inline namespace is part of the name:\n";
+    show<gfx::Canvas>();
+}
+```
+
+```text
+v1 Settings: size 8, height at offset 4
+v2 Settings: size 12, height at offset 8
+A program compiled against v1 reads height at offset 4: with v2 it gets dark_mode.
+
+Mangled names encode the parameter types:
+  FvidE  ->  void (int, double)
+  FvRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEE  ->  void (std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)
+  FdRN3gfx6abi_v26CanvasEiE  ->  double (gfx::abi_v2::Canvas&, int)
+
+The inline namespace is part of the name:
+  N3gfx6abi_v26CanvasE  ->  gfx::abi_v2::Canvas
+```
+
+</Run>
+
+Adding one `bool` moved `height` from offset 4 to offset 8 and grew the struct. Source code that uses `s.height` just recompiles, but an already-compiled program that was built against `v1` still reads offset 4, so it would quietly read `dark_mode` and padding instead. Type names in `typeid` use the same mangling as function symbols: `F` starts a function type, `v` is `void`, `i` is `int`, `d` is `double`, and `RK` means "reference to const". Because `abi_v2` appears in the mangled name of `gfx::Canvas`, a library can ship a new layout in a new inline namespace, and old binaries fail to link rather than misbehave, while source code keeps writing `gfx::Canvas`.
+
+<Run title="7. Unit tests: a tiny framework, and the bug it finds" lang="cpp">
+
+```cpp
+#include <cmath>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// ---------- a miniature test framework: Catch2 and GoogleTest work like this inside ----------
+struct TestCase { std::string name; std::function<void()> body; };
+std::vector<TestCase> &registry() { static std::vector<TestCase> tests; return tests; }
+struct Registrar {
+    Registrar(const char *name, void (*f)()) { registry().push_back({name, f}); }
+};
+int failed_checks = 0;
+
+#define JOIN2(a, b) a##b
+#define JOIN(a, b) JOIN2(a, b)
+#define TEST_CASE(name)                                                    \
+    static void JOIN(test_, __LINE__)();                                   \
+    static Registrar JOIN(registrar_, __LINE__)(name, JOIN(test_, __LINE__)); \
+    static void JOIN(test_, __LINE__)()
+#define CHECK(expr)                                                        \
+    do {                                                                   \
+        if (!(expr)) {                                                     \
+            ++failed_checks;                                               \
+            std::cout << "    line " << __LINE__ << ": CHECK(" #expr ") failed\n"; \
+        }                                                                  \
+    } while (0)
+#define CHECK_THROWS(expr)                                                 \
+    do {                                                                   \
+        bool threw = false;                                                \
+        try { (void)(expr); } catch (...) { threw = true; }                \
+        if (!threw) { ++failed_checks; std::cout << "    line " << __LINE__ << ": " #expr " didn't throw\n"; } \
+    } while (0)
+
+int run_all_tests() {
+    int failed = 0;
+    for (const auto &t : registry()) {
+        failed_checks = 0;
+        try { t.body(); } catch (const std::exception &e) { ++failed_checks; std::cout << "    threw: " << e.what() << '\n'; }
+        std::cout << (failed_checks ? "FAIL  " : "pass  ") << t.name << '\n';
+        failed += failed_checks != 0;
+    }
+    std::cout << registry().size() - static_cast<std::size_t>(failed) << " of " << registry().size() << " tests passed\n";
+    return failed;
+}
+
+// ---------- the code under test: SSC letter grades ----------
+std::string grade(int marks) {
+    if (marks < 0 || marks > 100) throw std::out_of_range("marks must be 0 to 100");
+    if (marks >= 80) return "A+";
+    if (marks >= 70) return "A";
+    if (marks >= 60) return "A-";
+    if (marks >= 50) return "B";
+    if (marks > 40) return "C";        // the bug: 40 itself should be a C
+    if (marks >= 33) return "D";
+    return "F";
+}
+
+// ---------- the tests ----------
+TEST_CASE("typical marks get the right grade") {
+    CHECK(grade(95) == "A+");
+    CHECK(grade(72) == "A");
+    CHECK(grade(55) == "B");
+    CHECK(grade(10) == "F");
+}
+
+TEST_CASE("every boundary between grades") {
+    CHECK(grade(80) == "A+"); CHECK(grade(79) == "A");
+    CHECK(grade(70) == "A");  CHECK(grade(69) == "A-");
+    CHECK(grade(60) == "A-"); CHECK(grade(59) == "B");
+    CHECK(grade(50) == "B");  CHECK(grade(49) == "C");
+    CHECK(grade(40) == "C");  CHECK(grade(39) == "D");
+    CHECK(grade(33) == "D");  CHECK(grade(32) == "F");
+}
+
+TEST_CASE("the ends of the range") {
+    CHECK(grade(0) == "F");
+    CHECK(grade(100) == "A+");
+    CHECK_THROWS(grade(-1));
+    CHECK_THROWS(grade(101));
+}
+
+int main() { return run_all_tests() == 0 ? 0 : 1; }
+```
+
+```text
+pass  typical marks get the right grade
+    line 73: CHECK(grade(40) == "C") failed
+FAIL  every boundary between grades
+pass  the ends of the range
+2 of 3 tests passed
+```
+
+</Run>
+
+The typical-marks test passes, because 95, 72, 55 and 10 are nowhere near the bug. The boundary test fails at exactly one check and names the line, and the exit code is 1, which is what makes a CI job go red. Change `marks > 40` to `marks >= 40` in the editor and run it again: three of three. The macros show what the frameworks do: `TEST_CASE` declares a function and a static object whose constructor registers it before `main` runs, and `#expr` turns the checked expression into text for the failure message. Catch2's `REQUIRE` and GoogleTest's `ASSERT_EQ` add one thing: they stop the test at the first failure.
+
+## <span class="sec-tag">Build it</span>Package a library with tests and CI
+
+The project is a small text-statistics library, written as a real library would be: a namespace, a narrow API with `[[nodiscard]]`, a version number, and a test suite that checks the edge cases. The program below holds the header, the implementation and the tests in one file so it can run here, with a Catch2-style `TEST_CASE` and `REQUIRE`; the files after it show how the same code is split up, built with CMake, tested with the real Catch2, and checked by GitHub Actions on every push.
+
+<Run title="8. Project: textstats, its tests, and a demo" lang="cpp" stdin="The monsoon came early this year. Rivers rose, roads flooded, and the ferries stopped! Did the harvest survive? Mostly, yes... but the farmers won't forget it.">
+
+```cpp
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+// ======== include/textstats/textstats.hpp ========
+namespace textstats {
+
+inline constexpr int version_major = 1;
+inline constexpr int version_minor = 0;
+
+struct Summary {
+    int words = 0;
+    int sentences = 0;
+    int letters = 0;
+    std::string longest_word;
+    [[nodiscard]] double average_word_length() const { return words ? double(letters) / words : 0.0; }
+    [[nodiscard]] double reading_minutes(int words_per_minute = 200) const { return double(words) / words_per_minute; }
+};
+
+[[nodiscard]] Summary summarise(std::string_view text);
+[[nodiscard]] std::vector<std::pair<std::string, int>> top_words(std::string_view text, std::size_t n);
+
+}  // namespace textstats
+
+// ======== src/textstats.cpp ========
+namespace textstats {
+namespace {                                        // internal helpers: invisible outside this file
+bool is_word_char(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '\''; }
+bool ends_sentence(char c) { return c == '.' || c == '!' || c == '?'; }
+
+template <typename F>
+void for_each_word(std::string_view text, F f) {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && !is_word_char(text[i])) ++i;
+        std::size_t start = i;
+        while (i < text.size() && is_word_char(text[i])) ++i;
+        if (i > start) f(text.substr(start, i - start));
+    }
+}
+}  // namespace
+
+Summary summarise(std::string_view text) {
+    Summary s;
+    for_each_word(text, [&](std::string_view w) {
+        ++s.words;
+        for (char c : w) s.letters += std::isalpha(static_cast<unsigned char>(c)) ? 1 : 0;
+        if (w.size() > s.longest_word.size()) s.longest_word = std::string(w);
+    });
+    bool words_since_end = false;                  // "Wait... what?" is two sentences, not four
+    for (char c : text) {
+        if (is_word_char(c)) words_since_end = true;
+        else if (ends_sentence(c) && words_since_end) { ++s.sentences; words_since_end = false; }
+    }
+    if (words_since_end) ++s.sentences;            // a last sentence with no full stop
+    return s;
+}
+
+std::vector<std::pair<std::string, int>> top_words(std::string_view text, std::size_t n) {
+    std::map<std::string, int> count;
+    for_each_word(text, [&](std::string_view w) {
+        std::string lower;
+        for (char c : w) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        ++count[lower];
+    });
+    std::vector<std::pair<std::string, int>> ranked(count.begin(), count.end());
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    if (ranked.size() > n) ranked.resize(n);
+    return ranked;
+}
+
+}  // namespace textstats
+
+// ======== tests/test_textstats.cpp (Catch2-style; a stand-in for Catch2 so it runs here) ========
+#include <functional>
+struct Test { const char *name; void (*body)(); };
+std::vector<Test> &tests() { static std::vector<Test> t; return t; }
+struct Add { Add(const char *n, void (*f)()) { tests().push_back({n, f}); } };
+struct RequireFailed { int line; std::string expr; };
+#define JOIN2(a, b) a##b
+#define JOIN(a, b) JOIN2(a, b)
+#define TEST_CASE(name) static void JOIN(t_, __LINE__)(); static Add JOIN(a_, __LINE__)(name, JOIN(t_, __LINE__)); static void JOIN(t_, __LINE__)()
+#define REQUIRE(expr) do { if (!(expr)) throw RequireFailed{__LINE__, #expr}; } while (0)
+
+using namespace textstats;
+
+TEST_CASE("empty text has no words or sentences") {
+    auto s = summarise("");
+    REQUIRE(s.words == 0);
+    REQUIRE(s.sentences == 0);
+    REQUIRE(s.average_word_length() == 0.0);
+}
+
+TEST_CASE("counts words and sentences") {
+    auto s = summarise("One two. Three!");
+    REQUIRE(s.words == 3);
+    REQUIRE(s.sentences == 2);
+}
+
+TEST_CASE("repeated punctuation ends one sentence") {
+    REQUIRE(summarise("Wait... what?!").sentences == 2);
+    REQUIRE(summarise("no full stop at the end").sentences == 1);
+}
+
+TEST_CASE("apostrophes stay inside words; letters ignore them") {
+    auto s = summarise("Don't stop, won't stop.");
+    REQUIRE(s.words == 4);
+    REQUIRE(s.letters == 16);
+    REQUIRE(s.longest_word == "Don't");
+}
+
+TEST_CASE("top words ignore case and break ties alphabetically") {
+    auto top = top_words("b a B c A b", 2);
+    REQUIRE(top.size() == 2);
+    REQUIRE(top[0].first == "b" && top[0].second == 3);
+    REQUIRE(top[1].first == "a" && top[1].second == 2);
+}
+
+TEST_CASE("reading time at 200 words a minute") {
+    std::string text;
+    for (int i = 0; i < 300; ++i) text += "word ";
+    REQUIRE(std::abs(summarise(text).reading_minutes() - 1.5) < 1e-9);
+}
+
+int run_tests() {
+    int failed = 0;
+    for (const auto &t : tests()) {
+        try { t.body(); std::cout << "  pass  " << t.name << '\n'; }
+        catch (const RequireFailed &f) { ++failed; std::cout << "  FAIL  " << t.name << " (line " << f.line << ": " << f.expr << ")\n"; }
+    }
+    std::cout << tests().size() - static_cast<std::size_t>(failed) << " of " << tests().size() << " tests passed\n\n";
+    return failed;
+}
+
+// ======== examples/demo.cpp ========
+int main() {
+    std::cout << "textstats " << version_major << '.' << version_minor << " self-test\n";
+    if (run_tests() != 0) return 1;                // CI would stop here
+
+    std::string text{std::istreambuf_iterator<char>(std::cin), {}};
+    Summary s = summarise(text);
+    std::cout << s.words << " words, " << s.sentences << " sentences, " << s.letters << " letters\n";
+    std::cout << "average word length " << std::round(s.average_word_length() * 100) / 100
+              << ", longest word \"" << s.longest_word << "\"\n";
+    std::cout << "reading time about " << std::round(s.reading_minutes() * 60) << " seconds\n";
+    std::cout << "top words:";
+    for (const auto &[w, n] : top_words(text, 3)) std::cout << ' ' << w << " (" << n << ')';
+    std::cout << '\n';
+}
+```
+
+```text
+textstats 1.0 self-test
+  pass  empty text has no words or sentences
+  pass  counts words and sentences
+  pass  repeated punctuation ends one sentence
+  pass  apostrophes stay inside words; letters ignore them
+  pass  top words ignore case and break ties alphabetically
+  pass  reading time at 200 words a minute
+6 of 6 tests passed
+
+26 words, 5 sentences, 123 letters
+average word length 4.73, longest word "monsoon"
+reading time about 8 seconds
+top words: the (4) and (1) but (1)
+```
+
+</Run>
+
+In a real repository the sections become separate files, laid out as in the figure. The tests use the real Catch2: the only changes are the first two lines, which replace the stand-in framework.
+
+```cpp
+// tests/test_textstats.cpp
+#include <catch2/catch_test_macros.hpp>
+#include <textstats/textstats.hpp>
+
+using namespace textstats;
+
+TEST_CASE("counts words and sentences") {
+    auto s = summarise("One two. Three!");
+    REQUIRE(s.words == 3);
+    REQUIRE(s.sentences == 2);
+}
+// ...the other five test cases, unchanged
+```
+
+The `CMakeLists.txt` describes two targets, the library and its tests, and fetches Catch2 from GitHub only when tests are being built:
+
+```cmake
+cmake_minimum_required(VERSION 3.24)
+project(textstats VERSION 1.0.0 LANGUAGES CXX)
+
+add_library(textstats src/textstats.cpp)
+add_library(textstats::textstats ALIAS textstats)
+target_include_directories(textstats PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+target_compile_features(textstats PUBLIC cxx_std_20)
+if(MSVC)
+    target_compile_options(textstats PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(textstats PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+include(CTest)                               # adds a BUILD_TESTING option, on by default
+if(BUILD_TESTING)
+    include(FetchContent)
+    FetchContent_Declare(Catch2
+        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+        GIT_TAG v3.7.1)
+    FetchContent_MakeAvailable(Catch2)
+
+    add_executable(textstats_tests tests/test_textstats.cpp)
+    target_link_libraries(textstats_tests PRIVATE textstats::textstats Catch2::Catch2WithMain)
+    list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
+    include(Catch)
+    catch_discover_tests(textstats_tests)    # each TEST_CASE becomes a ctest test
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS textstats EXPORT textstatsTargets)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT textstatsTargets FILE textstatsConfig.cmake NAMESPACE textstats::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/textstats)
+```
+
+Building and testing it on your own computer takes three commands:
+
+```text
+cmake -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Finally, `.github/workflows/ci.yml` tells GitHub Actions to run those same three commands on Linux, macOS and Windows for every push and pull request. (This website is deployed by a workflow file just like it.)
+
+```yaml
+name: ci
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+```
+
+Things to notice:
+
+- **The header is small and stable.** It has two functions, one struct and a version number; the helpers live in an anonymous namespace in the `.cpp`, so they're not part of the API and can change freely.
+- **The tests pin down the decisions.** "Wait... what?!" counting as two sentences, apostrophes staying inside words, and ties sorting alphabetically were all choices; the tests record them, so a later change that alters them fails loudly instead of slipping out.
+- **Users get the library with one line.** Another CMake project can use `FetchContent` on your repository, or install it and write `find_package(textstats)` and `target_link_libraries(app PRIVATE textstats::textstats)`, and receives the include path and the C++20 requirement automatically through the `PUBLIC` settings.
+- **To publish through a package manager,** add a `vcpkg.json` manifest (or a Conan recipe) naming the package and its dependencies, and users can then install it with `vcpkg install textstats` like any other library.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What does the rule of zero recommend?", o:["Never use more than zero raw pointers","Build classes from members that manage themselves, and write no destructor, copy or move operations","Initialise every member to zero","Avoid all virtual functions"], a:1, w:"If every member already copies, moves and cleans up correctly, the compiler-generated operations are correct too."},
+{q:"In the pimpl idiom, why must the class's destructor be defined in the .cpp file rather than defaulted in the header?", o:["Destructors can't be defaulted","unique_ptr's deleter needs the complete Impl type, which only the .cpp file sees","It makes the class faster","Headers can't contain destructors"], a:1, w:"Defining ~Report() = default; in the .cpp, after struct Report::Impl, gives the deleter what it needs."},
+{q:"Which change to a shared library's public class breaks the ABI, so already-compiled programs misbehave without recompiling?", o:["Renaming a local variable in a function body","Fixing a bug inside a non-inline function","Adding a data member to the class","Adding a comment to the header"], a:2, w:"A new member changes the size and offsets that compiled code has baked in. Pimpl avoids this by keeping members in Impl."},
+{q:"A test checks grade(95), grade(72) and grade(10), and all pass. Why might a bug still hide?", o:["Three checks are too many","The interesting cases are the boundaries between grades, like 40 and 39, which these values don't touch","Tests can't find bugs","The test should use random numbers instead"], a:1, w:"Off-by-one mistakes live at boundaries; good tests check both sides of each one."},
+{q:"In CMake, what does target_include_directories(lib PUBLIC include) achieve compared with PRIVATE?", o:["Nothing different","PUBLIC also passes the include path to every target that links to lib","PUBLIC makes the headers downloadable","PRIVATE hides the library from the linker"], a:1, w:"PRIVATE settings apply only to building lib itself; PUBLIC ones also flow to its users, INTERFACE only to its users."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A copyable pimpl class
+
+Write a `Contact` class with the pimpl idiom whose `Impl` holds a name, a phone number and a list of tags. Unlike program 2's `Report`, make it copyable with deep-copy semantics: a copy must have its own `Impl`, so changing the copy's tags doesn't change the original. Keep moves cheap.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A pimpl class that copies like a value" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+// contact.hpp
+class Contact {
+public:
+    Contact(std::string name, std::string phone);
+    ~Contact();
+    Contact(const Contact &other);                 // deep copy
+    Contact &operator=(const Contact &other);
+    Contact(Contact &&) noexcept;
+    Contact &operator=(Contact &&) noexcept;
+
+    void tag(const std::string &t);
+    void print() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// contact.cpp
+struct Contact::Impl {
+    std::string name, phone;
+    std::vector<std::string> tags;
+};
+
+Contact::Contact(std::string name, std::string phone)
+    : impl_(std::make_unique<Impl>(Impl{std::move(name), std::move(phone), {}})) {}
+Contact::~Contact() = default;
+Contact::Contact(const Contact &other) : impl_(std::make_unique<Impl>(*other.impl_)) {}
+Contact &Contact::operator=(const Contact &other) {
+    if (this != &other) *impl_ = *other.impl_;     // reuse our Impl: copy its contents
+    return *this;
+}
+Contact::Contact(Contact &&) noexcept = default;
+Contact &Contact::operator=(Contact &&) noexcept = default;
+
+void Contact::tag(const std::string &t) { impl_->tags.push_back(t); }
+void Contact::print() const {
+    std::cout << impl_->name << " (" << impl_->phone << ")";
+    for (const auto &t : impl_->tags) std::cout << " #" << t;
+    std::cout << '\n';
+}
+
+int main() {
+    Contact a("Farhana", "01700-000000");
+    a.tag("family");
+    Contact b = a;                                 // its own Impl
+    b.tag("emergency");
+    a.print();
+    b.print();
+
+    Contact c("Imran", "01800-000000");
+    c = b;                                         // copy assignment
+    c.tag("work");
+    b.print();
+    c.print();
+
+    Contact d = std::move(c);                      // moves one pointer
+    d.print();
+}
+```
+
+```text
+Farhana (01700-000000) #family
+Farhana (01700-000000) #family #emergency
+Farhana (01700-000000) #family #emergency
+Farhana (01700-000000) #family #emergency #work
+Farhana (01700-000000) #family #emergency #work
+```
+
+</Run>
+
+The copy constructor copies the `Impl` object, not the pointer, which is the whole difference between a value and a shared reference. Copy assignment reuses the existing `Impl` and assigns its contents, which saves an allocation; this works because a non-moved-from `Contact` always has one. After a move the source's `impl_` is null, so the only safe things to do with a moved-from `Contact` are to destroy it or assign to it, as with most standard types.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Build your own std::function
+
+Write `Function<R(Args...)>`, a simplified `std::function`, using the type-erasure recipe from program 3: an inner `Concept` with a virtual `call`, a `Model<F>` for any callable `F`, and an outer class that can be copied, called and tested for emptiness. Use it to store a lambda with captured state, a function pointer and a struct with `operator()`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A homemade std::function" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+template <typename Signature> class Function;          // only the specialisation below exists
+
+template <typename R, typename... Args>
+class Function<R(Args...)> {
+public:
+    Function() = default;
+    template <typename F>
+        requires(!std::same_as<std::remove_cvref_t<F>, Function> && std::is_invocable_r_v<R, F &, Args...>)
+    Function(F f) : self_(std::make_unique<Model<F>>(std::move(f))) {}
+
+    Function(const Function &o) : self_(o.self_ ? o.self_->clone() : nullptr) {}
+    Function &operator=(const Function &o) { self_ = o.self_ ? o.self_->clone() : nullptr; return *this; }
+    Function(Function &&) noexcept = default;
+    Function &operator=(Function &&) noexcept = default;
+
+    R operator()(Args... args) const {
+        if (!self_) throw std::runtime_error("empty Function called");
+        return self_->call(std::forward<Args>(args)...);
+    }
+    explicit operator bool() const { return self_ != nullptr; }
+
+private:
+    struct Concept {
+        virtual ~Concept() = default;
+        virtual R call(Args... args) = 0;
+        virtual std::unique_ptr<Concept> clone() const = 0;
+    };
+    template <typename F>
+    struct Model final : Concept {
+        F f;
+        explicit Model(F fn) : f(std::move(fn)) {}
+        R call(Args... args) override { return f(std::forward<Args>(args)...); }
+        std::unique_ptr<Concept> clone() const override { return std::make_unique<Model>(f); }
+    };
+    std::unique_ptr<Concept> self_;
+};
+
+int twice(int x) { return 2 * x; }
+struct AddTax {
+    double rate;
+    int operator()(int taka) const { return static_cast<int>(taka * (1 + rate)); }
+};
+
+int main() {
+    int calls = 0;
+    Function<int(int)> counter = [calls](int x) mutable { return x + ++calls; };   // state lives inside
+    std::cout << counter(10) << ' ' << counter(10) << ' ' << counter(10) << '\n';
+    Function<int(int)> copy = counter;                 // copies the lambda and its state
+    std::cout << "copy: " << copy(10) << ", original: " << counter(10) << '\n';
+
+    Function<int(int)> f = twice;
+    std::cout << "function pointer: " << f(21) << '\n';
+    f = AddTax{0.15};
+    std::cout << "functor: " << f(1000) << '\n';
+
+    Function<std::string(const std::string &)> shout = [](const std::string &s) { return s + "!"; };
+    std::cout << shout("done") << '\n';
+
+    Function<void()> empty;
+    std::cout << std::boolalpha << "empty is set: " << static_cast<bool>(empty) << '\n';
+    try { empty(); } catch (const std::exception &e) { std::cout << e.what() << '\n'; }
+}
+```
+
+```text
+11 12 13
+copy: 14, original: 14
+function pointer: 42
+functor: 1150
+done!
+empty is set: false
+empty Function called
+```
+
+</Run>
+
+The `mutable` lambda keeps its counter inside the `Model`, so each `Function` copy carries its own state: after the copy, both counters go from 3 to 4 separately, which is why both print 14. The partial specialisation `Function<R(Args...)>` is how a template takes a function type as its argument and pulls out the return and parameter types. The real `std::function` adds one important optimisation: small callables, such as function pointers and lambdas with few captures, are stored inside the object itself instead of on the heap.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Tests that find the leap-year bug
+
+Here is a date validator with a bug: `bool valid_date(int y, int m, int d)`, which treats every year divisible by 4 as a leap year. Write tests with the miniature framework from program 7 covering ordinary dates, month lengths, leap years (including 2000, which is one, and 1900, which isn't) and invalid input, run them to see which fail, then fix the function so they all pass.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Leap-year tests, before and after the fix" lang="cpp">
+
+```cpp
+#include <functional>
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct TestCase { std::string name; std::function<void()> body; };
+std::vector<TestCase> &registry() { static std::vector<TestCase> t; return t; }
+struct Registrar { Registrar(const char *n, void (*f)()) { registry().push_back({n, f}); } };
+int failed_checks = 0;
+#define JOIN2(a, b) a##b
+#define JOIN(a, b) JOIN2(a, b)
+#define TEST_CASE(name) static void JOIN(t_, __LINE__)(); static Registrar JOIN(r_, __LINE__)(name, JOIN(t_, __LINE__)); static void JOIN(t_, __LINE__)()
+#define CHECK(expr) do { if (!(expr)) { ++failed_checks; std::cout << "    line " << __LINE__ << ": " #expr "\n"; } } while (0)
+
+// The buggy version: every fourth year is a leap year
+bool valid_date_v1(int y, int m, int d) {
+    if (m < 1 || m > 12 || d < 1) return false;
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int limit = days[m - 1] + (m == 2 && y % 4 == 0 ? 1 : 0);
+    return d <= limit;
+}
+
+// The fixed version: divisible by 4, except centuries, except every 400 years
+bool is_leap(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+bool valid_date_v2(int y, int m, int d) {
+    if (m < 1 || m > 12 || d < 1) return false;
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int limit = days[m - 1] + (m == 2 && is_leap(y) ? 1 : 0);
+    return d <= limit;
+}
+
+bool (*valid_date)(int, int, int) = valid_date_v1;     // the tests call whichever version this points at
+
+TEST_CASE("ordinary dates") {
+    CHECK(valid_date(2026, 12, 16));
+    CHECK(valid_date(1971, 3, 26));
+    CHECK(valid_date(2024, 1, 31));
+}
+TEST_CASE("month lengths") {
+    CHECK(valid_date(2025, 4, 30));
+    CHECK(!valid_date(2025, 4, 31));
+    CHECK(valid_date(2025, 12, 31));
+    CHECK(!valid_date(2025, 2, 29));
+}
+TEST_CASE("leap years, including the century rule") {
+    CHECK(valid_date(2024, 2, 29));
+    CHECK(valid_date(2000, 2, 29));       // divisible by 400: leap
+    CHECK(!valid_date(1900, 2, 29));      // divisible by 100 but not 400: not leap
+    CHECK(!valid_date(2100, 2, 29));
+}
+TEST_CASE("invalid input") {
+    CHECK(!valid_date(2025, 0, 10));
+    CHECK(!valid_date(2025, 13, 10));
+    CHECK(!valid_date(2025, 5, 0));
+    CHECK(!valid_date(2025, 5, -3));
+}
+
+int run(const char *label) {
+    std::cout << label << '\n';
+    int failed = 0;
+    for (const auto &t : registry()) {
+        failed_checks = 0;
+        t.body();
+        std::cout << (failed_checks ? "  FAIL  " : "  pass  ") << t.name << '\n';
+        failed += failed_checks != 0;
+    }
+    return failed;
+}
+
+int main() {
+    int before = run("valid_date_v1:");
+    valid_date = valid_date_v2;
+    int after = run("valid_date_v2:");
+    std::cout << before << " failing test(s) before the fix, " << after << " after\n";
+    return after == 0 ? 0 : 1;
+}
+```
+
+```text
+valid_date_v1:
+  pass  ordinary dates
+  pass  month lengths
+    line 48: !valid_date(1900, 2, 29)
+    line 49: !valid_date(2100, 2, 29)
+  FAIL  leap years, including the century rule
+  pass  invalid input
+valid_date_v2:
+  pass  ordinary dates
+  pass  month lengths
+  pass  leap years, including the century rule
+  pass  invalid input
+1 failing test(s) before the fix, 0 after
+```
+
+</Run>
+
+The buggy version passes three of the four tests, including the leap-year check for 2024 and 2000; only 1900 and 2100 expose it, and both lines are reported. That's the general lesson: the tests that matter are the ones near the rule's exceptions. Keeping both versions and switching a function pointer is just for the demonstration; in practice you fix the function, rerun the same tests, and keep them forever so the bug can't come back unnoticed.
+
+</details>
+</div>
