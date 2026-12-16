@@ -1,0 +1,708 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Undefined behaviour"
+track: k
+num: 6
+module: k6
+meta: Core · Internals · about 70 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Some C and C++ code has no meaning at all. Overflow a signed int, read one element past an array, or reach the same bytes through an int pointer and a float pointer, and the language puts no limits on what happens next. That isn't a theoretical worry: optimising compilers assume it never happens and rewrite your program on that assumption, which can delete your safety checks. This lesson shows the optimiser doing exactly that, then shows how to write the same code without the bug, and how UBSan finds what you missed."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Rules, assumptions and checks
+
+<Fig name="k6-ub" wide caption="The standard sorts behaviour into four kinds. <b>Undefined</b> means it sets no requirements at all, and optimisers treat that as a promise that it never happens. From that promise they draw conclusions that remove code. <b>Sanitizers</b> go the other way: they add a check before each risky operation and report it when it fails." />
+
+Three ideas carry this lesson:
+
+1. **Undefined means the standard has nothing to say.** Not "it crashes" and not "it wraps around". The program might print the answer you expect, print garbage, crash, or behave differently under another compiler, another flag or another surrounding line of code. A program that does it is wrong even when it seems to work.
+2. **The optimiser assumes it never happens.** That assumption is what lets compilers make loops fast and remove redundant checks. Applied to code that does have undefined behaviour, the same reasoning deletes overflow checks, ends loops early and ignores stores. The compiler isn't being malicious; it's being consistent.
+3. **You find it with tools, then fix it by stating what you meant.** UBSan and ASan catch most of it at run time, on the paths your tests run. The fixes are usually small: a wider type, an unsigned type, `memcpy` instead of a pointer cast, a check before the operation instead of after.
+
+## <span class="sec-tag">The theory</span>What "undefined" means, and why compilers care
+
+### Four kinds of behaviour
+
+The C and C++ standards describe what a program does, and they say how firmly:
+
+- **Defined**: every conforming compiler must do the same thing. `-7 / 2` is `-3` (division rounds toward zero since C99), and unsigned arithmetic wraps modulo 2 to the power of the width.
+- **Implementation-defined**: each compiler picks one behaviour and must document it. The size of `long`, whether plain `char` is signed, and what `-7 >> 1` gives are all of this kind. Code that relies on them is correct but not portable.
+- **Unspecified**: the compiler picks from a few allowed behaviours and needn't tell you which, or even pick the same one twice. The order in which function arguments are evaluated is the classic case.
+- **Undefined**: "behavior, upon use of a nonportable or erroneous program construct or of erroneous data, for which this International Standard imposes no requirements". C17 lists about 200 of them in its Annex J.2.
+
+There is one more category, the constraint violation, which the compiler must diagnose: a type error, say. Undefined behaviour is the opposite. The compiler doesn't have to diagnose it and usually can't, because whether it happens depends on values known only at run time.
+
+### Why the language has it at all
+
+C was designed to run fast on very different machines. Some trapped on signed overflow, some wrapped, some saturated. Some had pointers that weren't plain numbers. Leaving these cases undefined let each compiler use the machine's natural instruction with no extra checks. Today the same freedom has a second use: it gives the optimiser facts to work with. If signed overflow can't happen, then `i + 1 > i` is always true, a loop counter can live in a 64-bit register without re-checking for wraparound, and `x * 2 / 2` is just `x`.
+
+### The as-if rule
+
+A compiler may transform a program in any way that keeps its **observable behaviour**: the volatile accesses, the data written to files and the output. That's the as-if rule. It's what lets the optimiser inline, reorder and delete code. The catch is that the observable behaviour of a program with undefined behaviour is not defined, so there's nothing to preserve. Once execution is certain to reach the undefined operation, the whole run is unconstrained, including what happened before it; this is sometimes called "time travel".
+
+### How optimisers use it
+
+The compiler doesn't look for undefined behaviour and then punish it. It reasons forward from facts, and some of those facts come from rules you broke:
+
+- **Signed overflow**: `a + b < a` with `b > 0` "can't" be true, so an overflow check written that way is deleted. Program 2 shows it.
+- **Strict aliasing**: an `int` object may only be accessed through an `int` lvalue (or a character type), so a store through a `float *` "can't" change an `int`. The compiler keeps the old value in a register. Program 3.
+- **Array bounds**: reading `a[4]` of `int a[4]` "can't" happen, so a loop that would only get there must have returned earlier. Program 4 shows a search that always says "found".
+- **Null and dangling pointers**: once `*p` has been read, `p` "can't" be null, so a later `if (p == NULL)` is removed. A function that returns the address of its own local returns a pointer nobody may use, so GCC returns `NULL` instead. Program 6.
+- **Infinite loops**: in C++, a loop with no side effects (no I/O, no volatile or atomic access) may be assumed to end. In C, the same applies when the loop condition isn't a constant expression.
+
+Each step is ordinary optimisation logic. The result surprises people only because the starting fact was false.
+
+### Strict aliasing in more detail
+
+The rule (C17 6.5 paragraph 7) lists which lvalue types may access an object of a given type: its own type, signed or unsigned variants, qualified versions, a struct or union containing it, and any character type. Everything else is undefined. In practice that means:
+
+- Reading the bits of a `float` through an `unsigned *` is undefined. Use `memcpy`: it's defined, and at `-O2` it compiles to a single move.
+- Reading any object's bytes through `unsigned char *` is fine.
+- Type punning through a union is defined in C (C17 6.5.2.3) but undefined in C++. C++20 adds `std::bit_cast`.
+- `-fno-strict-aliasing` makes GCC assume any pointer may alias any other. The Linux kernel builds with it.
+
+### Sanitizers
+
+**UBSan** (`-fsanitize=undefined`) puts a check before each operation that could be undefined: signed arithmetic, shifts, array indexes with a known bound, loads of `bool` and `enum` values, null arguments to functions declared non-null, and more. A failed check prints the file, line and column, then the program carries on, so one run reports every problem it reaches. `-fno-sanitize-recover=undefined` makes it stop at the first. One part of it, `-fsanitize=object-size`, prints a memory dump with real addresses, so the programs here switch it off to keep the output short.
+
+**ASan** (`-fsanitize=address`) covers memory errors: out-of-bounds reads and writes on the heap, stack and globals, use after free, double free and leaks. It slows a program about two times and uses more memory, so it belongs in tests and debug builds. There's also **TSan** for data races and **MSan** (Clang only) for reads of uninitialised memory.
+
+Sanitizers check the program as it runs, so they only find bugs on the paths your tests take. The compiler's own warnings (`-Wall -Wextra`, plus `-Wshift-overflow=2`, `-Wstrict-aliasing=2` and friends) catch a different, smaller set at compile time, on every path.
+
+<Callout kind="core">
+Undefined behaviour is a contract the optimiser relies on, not a run-time event. The compiler assumes signed arithmetic doesn't overflow, indexes stay in bounds, pointers of unrelated types don't alias and dead objects aren't used, and it generates code that is only correct under those assumptions. Break one and the program in memory no longer matches the program you wrote: checks vanish, loops end early, stores are ignored. The output can change with the optimisation level, the compiler version, or a printf added nearby.
+</Callout>
+
+### Safe ways to say what you meant
+
+| You wrote | The problem | Write instead |
+|---|---|---|
+| `if (a + b < a)` | signed overflow already happened | `__builtin_add_overflow(a, b, &sum)` or a check before the add |
+| `(a + b) / 2` | the sum overflows | `(int)(((long long)a + b) / 2)` |
+| `x < 0 ? -x : x` | `-INT_MIN` overflows | return `unsigned`: `0u - (unsigned)x` |
+| `1 << 31` | shifts into the sign bit | `1u << 31` |
+| `(1u << n) - 1` with n up to 32 | shift by the full width | handle 32 separately |
+| `*(unsigned *)&f` | strict aliasing | `memcpy(&u, &f, sizeof u)` |
+| `for (i = 0; i <= n; i++) a[i]` | one past the end | `i < n` |
+
+C23 adds `ckd_add`, `ckd_sub` and `ckd_mul` in `stdckdint.h`, standard versions of the GCC builtins.
+
+## <span class="sec-tag">The code</span>Programs that show the optimiser at work
+
+Every program runs on Compiler Explorer with GCC 13 at `-O2`. Undefined behaviour has no single right output, so what you see is what this compiler did with these flags today. The point of each program is that the result is surprising, not that it's guaranteed.
+
+<Run title="1. Defined, implementation-defined, unspecified">
+
+```c
+#include <limits.h>
+#include <stdio.h>
+
+// Implementation-defined: each compiler must pick one answer and document it.
+// Unspecified: the compiler picks from a few allowed answers and needn't say which.
+// Undefined: the standard puts no limit on what happens. (Nothing here does that.)
+static int calls = 0;
+static int next(const char *name) { printf("  %s ran %s\n", name, calls++ ? "second" : "first"); return 0; }
+static int sum(int a, int b) { return a + b; }
+
+int main(void) {
+    puts("implementation-defined (GCC on x86-64 Linux):");
+    printf("  sizeof(int) = %zu, sizeof(long) = %zu, sizeof(void *) = %zu\n", sizeof(int), sizeof(long), sizeof(void *));
+    printf("  plain char is %s\n", CHAR_MIN < 0 ? "signed" : "unsigned");
+    volatile int m = -7;
+    printf("  -7 >> 1 = %d  (an arithmetic shift: the sign bit is copied in)\n", m >> 1);
+    printf("  (signed char)200 = %d\n", (signed char)(m + 207));
+
+    puts("defined, though people often guess wrong:");
+    printf("  -7 / 2 = %d and -7 %% 2 = %d  (division rounds toward zero)\n", m / 2, m % 2);
+    printf("  UINT_MAX + 1u = %u  (unsigned arithmetic wraps)\n", UINT_MAX + (unsigned)(m + 8));
+
+    puts("unspecified: which argument is evaluated first?");
+    sum(next("left"), next("right"));
+    return 0;
+}
+```
+
+```text
+implementation-defined (GCC on x86-64 Linux):
+  sizeof(int) = 4, sizeof(long) = 8, sizeof(void *) = 8
+  plain char is signed
+  -7 >> 1 = -4  (an arithmetic shift: the sign bit is copied in)
+  (signed char)200 = -56
+defined, though people often guess wrong:
+  -7 / 2 = -3 and -7 % 2 = -1  (division rounds toward zero)
+  UINT_MAX + 1u = 0  (unsigned arithmetic wraps)
+unspecified: which argument is evaluated first?
+  right ran first
+  left ran second
+```
+
+</Run>
+
+None of these is undefined. The sizes and the signedness of `char` are this platform's choices: on 64-bit Windows `long` is 4 bytes, and on ARM Linux plain `char` is unsigned. Right-shifting a negative number and converting 200 to `signed char` are implementation-defined, and GCC documents that it does an arithmetic shift and wraps modulo 256. Division rounding toward zero and unsigned wraparound are guaranteed everywhere. The argument order is unspecified: GCC on x86-64 happens to evaluate right to left here, and Clang goes left to right. Code that cares must call the functions in separate statements.
+
+<Run title="2. Signed overflow: the check the compiler deleted">
+
+```c
+#include <limits.h>
+#include <stdio.h>
+
+// Signed overflow is undefined, so the compiler may assume it never happens.
+// Both checks below are written in terms of the overflow itself, so both vanish.
+__attribute__((noinline)) int bigger_after_adding_one(int x) {
+    return x + 1 > x;                // "can't overflow", so this is always true
+}
+
+__attribute__((noinline)) int add_or_fail(int a, int b) {
+    if (b > 0 && a + b < a)          // "a + b < a with b > 0 is impossible"
+        return -1;                   // so this line is deleted
+    return a + b;
+}
+
+// The same test on unsigned is fine: unsigned arithmetic wraps, by definition.
+__attribute__((noinline)) int bigger_after_adding_one_u(unsigned x) {
+    return x + 1 > x;
+}
+
+// The fix: test before you add, or let the compiler do the test for you.
+__attribute__((noinline)) int add_or_fail_fixed(int a, int b) {
+    int sum;
+    if (__builtin_add_overflow(a, b, &sum)) return -1;
+    return sum;
+}
+
+int main(void) {
+    volatile int big = INT_MAX;          // volatile: the compiler can't see the value
+    printf("INT_MAX + 1 > INT_MAX ?  %d\n", bigger_after_adding_one(big));
+    printf("UINT_MAX + 1 > UINT_MAX ?  %d\n\n", bigger_after_adding_one_u((unsigned)big * 2u + 1u));
+    printf("add_or_fail(INT_MAX, 1)       = %d\n", add_or_fail(big, 1));
+    printf("add_or_fail_fixed(INT_MAX, 1) = %d\n", add_or_fail_fixed(big, 1));
+    printf("add_or_fail_fixed(40, 2)      = %d\n", add_or_fail_fixed(40, 2));
+    return 0;
+}
+```
+
+```text
+INT_MAX + 1 > INT_MAX ?  1
+UINT_MAX + 1 > UINT_MAX ?  0
+
+add_or_fail(INT_MAX, 1)       = -2147483648
+add_or_fail_fixed(INT_MAX, 1) = -1
+add_or_fail_fixed(40, 2)      = 42
+```
+
+</Run>
+
+`bigger_after_adding_one` compiles to `return 1;` even for `INT_MAX`, while the unsigned version correctly says 0. The more dangerous case is `add_or_fail`: the overflow check is written in terms of the overflowed result, so GCC proves it false and deletes it, and the function returns the wrapped value `-2147483648` instead of `-1`. `__builtin_add_overflow` adds in infinite precision and tells you whether the result fits, so it can't be optimised away. Writing the test before the add, as `a > INT_MAX - b`, works too.
+
+<Run title="3. Strict aliasing: the store the compiler ignored">
+
+```c
+#include <stdio.h>
+#include <string.h>
+
+// Strict aliasing: an int object may only be read or written through an int
+// lvalue (or a char one). So the compiler assumes an int * and a float * never
+// point at the same bytes, and keeps the 1 it just stored in a register.
+__attribute__((noinline)) int store_then_load(int *i, float *f) {
+    *i = 1;
+    *f = 0.0f;           // "can't touch *i: it's a float"
+    return *i;           // so this becomes: return 1
+}
+
+// The legal way to reinterpret bytes is memcpy. GCC turns it into a plain move.
+__attribute__((noinline)) int store_then_load_ok(int *i, float value) {
+    *i = 1;
+    memcpy(i, &value, sizeof value);
+    return *i;
+}
+
+int main(void) {
+    int x;
+    int got = store_then_load(&x, (float *)&x);     // both pointers aim at x
+    printf("store_then_load returned %d, but x now holds %d\n", got, x);
+
+    got = store_then_load_ok(&x, 0.0f);
+    printf("store_then_load_ok returned %d, and x holds %d\n", got, x);
+
+    float one = 1.0f;
+    unsigned bits;
+    memcpy(&bits, &one, sizeof bits);
+    printf("\nthe bits of 1.0f, read with memcpy: 0x%08x\n", bits);
+    return 0;
+}
+```
+
+```text
+store_then_load returned 1, but x now holds 0
+store_then_load_ok returned 0, and x holds 0
+
+the bits of 1.0f, read with memcpy: 0x3f800000
+```
+
+</Run>
+
+Both pointers aim at `x`. Inside `store_then_load`, GCC assumes the `float` store can't touch an `int`, so it returns the 1 it stored, while memory holds 0 (the bits of `0.0f`). The `memcpy` version is defined, and GCC knows `memcpy` writes the bytes, so it reloads and gets 0. `memcpy` is also the right way to read a float's bit pattern, as the last line does.
+
+<Run title="4. Reading past an array: a search that always succeeds">
+
+```c
+#include <stdio.h>
+
+int table[4] = { 10, 20, 30, 40 };
+
+// The loop runs to i == 4, one past the end. Reading table[4] is undefined,
+// so GCC reasons: "a correct program must return before i reaches 4, so it
+// must find v." It compiles the whole function to: return 1.
+__attribute__((noinline)) int in_table(int v) {
+    for (int i = 0; i <= 4; i++)
+        if (table[i] == v) return 1;
+    return 0;
+}
+
+__attribute__((noinline)) int in_table_fixed(int v) {
+    for (int i = 0; i < 4; i++)
+        if (table[i] == v) return 1;
+    return 0;
+}
+
+int main(void) {
+    int ask[] = { 30, 42, -1 };
+    for (int k = 0; k < 3; k++)
+        printf("is %3d in the table?  buggy says %d, fixed says %d\n",
+               ask[k], in_table(ask[k]), in_table_fixed(ask[k]));
+    return 0;
+}
+```
+
+```text
+is  30 in the table?  buggy says 1, fixed says 1
+is  42 in the table?  buggy says 1, fixed says 0
+is  -1 in the table?  buggy says 1, fixed says 0
+```
+
+</Run>
+
+`i <= 4` should be `i < 4`. At `i == 4` the loop reads `table[4]`, which doesn't exist. GCC reasons that a valid run never gets there, so it must return from inside the loop, so the function always returns 1, and that's exactly the code it emits: there's no loop left at all. Note that GCC gave no warning. The fixed function reads only valid elements and answers correctly.
+
+<Run title="5. -fwrapv and -fno-strict-aliasing: switching the rules off" flags="-fwrapv -fno-strict-aliasing">
+
+```c
+#include <limits.h>
+#include <stdio.h>
+
+// The same functions as programs 2 and 3, built with two extra flags:
+//   -fwrapv                 signed overflow wraps, like unsigned
+//   -fno-strict-aliasing    any pointer may alias any other
+// Each turns one kind of undefined behaviour into defined behaviour, for
+// this compiler only, and costs some optimisation. The Linux kernel uses both.
+__attribute__((noinline)) int bigger_after_adding_one(int x) { return x + 1 > x; }
+
+__attribute__((noinline)) int add_or_fail(int a, int b) {
+    if (b > 0 && a + b < a) return -1;
+    return a + b;
+}
+
+__attribute__((noinline)) int store_then_load(int *i, float *f) {
+    *i = 1;
+    *f = 0.0f;
+    return *i;
+}
+
+int main(void) {
+    volatile int big = INT_MAX;
+    printf("INT_MAX + 1 > INT_MAX ?  %d\n", bigger_after_adding_one(big));
+    printf("add_or_fail(INT_MAX, 1) = %d\n", add_or_fail(big, 1));
+    int x;
+    int got = store_then_load(&x, (float *)&x);
+    printf("store_then_load returned %d, x holds %d\n", got, x);
+    return 0;
+}
+```
+
+```text
+INT_MAX + 1 > INT_MAX ?  0
+add_or_fail(INT_MAX, 1) = -1
+store_then_load returned 0, x holds 0
+```
+
+</Run>
+
+The same buggy functions, built with two flags that define what the standard leaves undefined. With `-fwrapv`, signed overflow wraps like unsigned, so `INT_MAX + 1 > INT_MAX` is false and the overflow check works. With `-fno-strict-aliasing`, GCC reloads `*i` after the `float` store. These flags make the program correct for GCC and Clang only, and cost some speed in loops, so prefer fixing the code. They're useful when you inherit a large program that relies on the old behaviour.
+
+<Run title="6. The address of a dead local becomes NULL" check="nowarn">
+
+```c
+#include <stdio.h>
+
+// Returning the address of a local is undefined once the caller uses it:
+// the local's lifetime ended with the function. GCC warns, then, since
+// any value is allowed, returns a null pointer so the bug fails loudly.
+__attribute__((noinline)) int *make_counter(void) {
+    int count = 5;
+    return &count;
+}
+
+// The fixes: let the caller own the storage, or make it static, or malloc it.
+__attribute__((noinline)) int *make_counter_static(void) {
+    static int count = 5;
+    return &count;
+}
+
+int main(void) {
+    int *p = make_counter();
+    printf("make_counter() returned %s\n", p ? "a stack address" : "a null pointer");
+    int *q = make_counter_static();
+    printf("make_counter_static() returned a pointer to %d\n", *q);
+    return 0;
+}
+```
+
+```text
+make_counter() returned a null pointer
+make_counter_static() returned a pointer to 5
+```
+
+</Run>
+
+`count` lives in `make_counter`'s stack frame, which is gone when it returns. Using the returned pointer would be undefined, so GCC is free to return anything, and it deliberately returns a null pointer so the bug crashes at once instead of reading stale stack data. It also warns at compile time (`-Wreturn-local-addr`, on by default). A `static` local outlives the call, so the second function is fine, though every caller shares that one counter.
+
+<Run title="7. UBSan reports the bugs from programs 2 and 4" flags="-fsanitize=undefined -fno-sanitize=object-size">
+
+```c
+#include <limits.h>
+#include <stdio.h>
+
+// The bugs from programs 2 and 4, built with -fsanitize=undefined. UBSan adds a
+// check in front of each risky operation and reports the line and column when
+// one fails. It catches bugs only on paths the program actually runs.
+int table[4] = { 10, 20, 30, 40 };
+
+__attribute__((noinline)) int add_or_fail(int a, int b) {
+    if (b > 0 && a + b < a) return -1;
+    return a + b;
+}
+
+__attribute__((noinline)) int in_table(int v) {
+    for (int i = 0; i <= 4; i++)
+        if (table[i] == v) return 1;
+    return 0;
+}
+
+int main(void) {
+    volatile int big = INT_MAX;
+    printf("add_or_fail(40, 2) = %d\n", add_or_fail(40, 2));        // fine
+    printf("add_or_fail(INT_MAX, 1) = %d\n", add_or_fail(big, 1));  // overflows
+    printf("in_table(30) = %d\n", in_table(30));                    // found at i == 2
+    printf("in_table(42) = %d\n", in_table(42));                    // reads table[4]
+    return 0;
+}
+```
+
+```text
+add_or_fail(40, 2) = 42
+add_or_fail(INT_MAX, 1) = -1
+in_table(30) = 1
+in_table(42) = 0
+example.c:10:20: runtime error: signed integer overflow: 1 + 2147483647 cannot be represented in type 'int'
+example.c:16:18: runtime error: index 4 out of bounds for type 'int [4]'
+```
+
+</Run>
+
+UBSan names the line and column of each undefined operation and shows the values involved. The reports come after the normal output here because the panel shows stdout first and stderr second. Notice also that the answers changed: with the sanitizer's checks in place, GCC can no longer delete the overflow check or the loop, so `add_or_fail` returns `-1` and `in_table(42)` returns 0. Undefined behaviour is exactly the kind of bug whose symptoms move when you add instrumentation, a printf or a debugger.
+
+## <span class="sec-tag">Build it</span>Ten bugs, one sanitizer run
+
+The project for this module: ten short functions, each with one undefined operation of the kind real code contains. Read them first and write down where you think each bug is, then run the program with UBSan and compare.
+
+<Run title="8. Project: find the UB in ten functions, then prove it with UBSan" flags="-fsanitize=undefined -fno-sanitize=object-size">
+
+```c
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+// Ten short functions, each with one undefined operation that's easy to write
+// by accident. Built with -fsanitize=undefined, every one is reported with its
+// line and column. Before you run it, find each bug yourself.
+
+int average(int a, int b) { return (a + b) / 2; }                 // 1
+int seconds_in(int years) { return years * 365 * 24 * 3600; }     // 2
+int magnitude(int x) { return x < 0 ? -x : x; }                   // 3
+unsigned low_bits_mask(int bits) { return (1u << bits) - 1; }     // 4
+int twice(int x) { return x << 1; }                               // 5
+int flag(int n) { return 1 << n; }                                // 6
+
+int days_in(int month) {                                          // 7
+    static const int days[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    return days[month];
+}
+
+bool read_flag(const unsigned char *header) {                     // 8
+    bool on;
+    memcpy(&on, header, sizeof on);
+    return on;
+}
+
+int bit_length(unsigned x) { return 32 - __builtin_clz(x); }      // 9
+
+void copy_name(char *dst, const char *src, size_t n) {            // 10
+    memcpy(dst, src, n);
+}
+
+int main(void) {
+    volatile int big = 2000000000, years = 100, low = INT_MIN, bits = 32, neg = -5;
+    volatile int top = 31, month = 12, zero = 0;
+    unsigned char header[1] = { 7 };
+    char name[8];
+    const char *volatile none = NULL;
+    volatile size_t len = 0;
+    volatile long sink = 0;
+
+    sink += average(big, big);            puts(" 1. average of two large ints");
+    sink += seconds_in(years);            puts(" 2. seconds in 100 years");
+    sink += magnitude(low);               puts(" 3. magnitude of INT_MIN");
+    sink += low_bits_mask(bits);          puts(" 4. a mask of the low 32 bits");
+    sink += twice(neg);                   puts(" 5. twice -5, as a shift");
+    sink += flag(top);                    puts(" 6. a flag in bit 31");
+    sink += days_in(month);               puts(" 7. days in month 12, counting from 0");
+    sink += read_flag(header);            puts(" 8. a bool read from a byte holding 7");
+    sink += bit_length(zero);             puts(" 9. bit length of 0");
+    copy_name(name, none, len);           puts("10. copying 0 bytes from a null pointer");
+    puts("\nall ten ran and printed nothing odd; the reports below say otherwise");
+    return 0;
+}
+```
+
+```text
+ 1. average of two large ints
+ 2. seconds in 100 years
+ 3. magnitude of INT_MIN
+ 4. a mask of the low 32 bits
+ 5. twice -5, as a shift
+ 6. a flag in bit 31
+ 7. days in month 12, counting from 0
+ 8. a bool read from a byte holding 7
+ 9. bit length of 0
+10. copying 0 bytes from a null pointer
+
+all ten ran and printed nothing odd; the reports below say otherwise
+example.c:10:39: runtime error: signed integer overflow: 2000000000 + 2000000000 cannot be represented in type 'int'
+example.c:11:53: runtime error: signed integer overflow: 100 * 31536000 cannot be represented in type 'int'
+example.c:12:42: runtime error: negation of -2147483648 cannot be represented in type 'int'; cast to an unsigned type to negate this value to itself
+example.c:13:47: runtime error: shift exponent 32 is too large for 32-bit type 'unsigned int'
+example.c:14:29: runtime error: left shift of negative value -5
+example.c:15:28: runtime error: left shift of 1 by 31 places cannot be represented in type 'int'
+example.c:19:16: runtime error: index 12 out of bounds for type 'int [12]'
+example.c:25:12: runtime error: load of value 7, which is not a valid value for type '_Bool'
+example.c:28:42: runtime error: passing zero to clz(), which is not a valid argument
+example.c:31:5: runtime error: null pointer passed as argument 2, which is declared to never be null
+```
+
+</Run>
+
+Things to notice:
+
+- **Every function "works".** The program runs to the end and prints nothing odd. Without UBSan you'd see ten lines of normal output and believe all is well, which is why undefined behaviour survives testing.
+- **Most of the bugs are integer bugs.** Four are overflows and three are shifts. `1 << 31` surprises people: `1` is an `int`, and shifting into its sign bit can't be represented, while `1u << 31` is fine. Shifting by 32 or more is undefined for a 32-bit type, and on x86 the hardware uses only the low five bits of the count, so `1u << 32` silently gives 1.
+- **Bug 7 is the classic off-by-one.** Months 1 to 12 indexed into a 12-element array counted from 0.
+- **Bug 8 comes from reading data.** A `bool` must hold 0 or 1. Copying a byte from a file or a network packet straight into one gives a value the compiler has promised itself can't exist, and code like `if (flag == true)` can then go either way.
+- **Bug 9 hides in a builtin.** `__builtin_clz(0)` is undefined because the x86 `bsr` instruction leaves its result undefined for 0. C23's `stdc_leading_zeros` and C++20's `std::countl_zero` are defined for every input.
+- **Bug 10 is undefined even though it copies nothing.** `memcpy` is declared with non-null pointer arguments, so passing `NULL` with a length of 0 is still undefined, and GCC may then assume the pointer is non-null in the code that follows. (C2y is set to make this case defined.)
+
+The exercises fix them.
+
+## Check yourself
+
+<Quiz q={[
+  {q: "A function contains if (x + 1 < x) return ERR; where x is an int. What does GCC at -O2 typically do with this check?", o: ["Keeps it, and it catches INT_MAX correctly", "Deletes it, because signed overflow is undefined, so x + 1 < x can never be true in a valid program", "Turns it into a trap instruction", "Converts x to unsigned automatically"], a: 1, w: "The compiler may assume signed arithmetic doesn't overflow. Under that assumption x + 1 is always greater than x, so the condition is false and the branch is removed. Test before the add, or use __builtin_add_overflow."},
+  {q: "Which of these is implementation-defined rather than undefined, in C17?", o: ["INT_MAX + 1", "Reading a[4] of int a[4]", "The result of -7 >> 1", "1 << 31 where 1 is an int"], a: 2, w: "Right-shifting a negative value is implementation-defined: GCC documents an arithmetic shift, giving -4. The other three are undefined: signed overflow, an out-of-bounds read, and shifting a 1 into the sign bit of a signed int."},
+  {q: "What's the defined way to read the bit pattern of a float f as a uint32_t in C?", o: ["*(uint32_t *)&f", "(uint32_t)f", "memcpy(&u, &f, sizeof u)", "*(uint32_t *)(void *)&f"], a: 2, w: "Casting the pointer breaks the strict aliasing rule whatever intermediate cast you add, and (uint32_t)f converts the value, not the bits. memcpy copies the bytes, is fully defined, and compiles to a single register move at -O2."},
+  {q: "A program behaves correctly at -O0 but gives wrong answers at -O2. Which explanation fits best?", o: ["GCC has an optimiser bug", "The program has undefined behaviour that the optimiser relies on not happening", "-O2 changes the meaning of the C standard", "-O0 enables -fwrapv"], a: 1, w: "Compiler bugs exist but are rare. Far more often the program breaks a rule such as signed overflow, strict aliasing or array bounds, and the optimiser's transformations, valid for correct programs, expose it. Run it with -fsanitize=undefined,address first."},
+  {q: "UBSan ran your whole test suite and reported nothing. What can you conclude?", o: ["The program has no undefined behaviour", "No undefined operation that UBSan checks for happened on the paths the tests executed", "The program is also free of memory errors", "The optimiser can no longer change the program's behaviour"], a: 1, w: "Sanitizers check what actually runs. Untested paths, other inputs and kinds of undefined behaviour UBSan doesn't check (such as strict aliasing violations or most use-after-free bugs, which need ASan) can still be there."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fix the arithmetic bugs
+
+Rewrite `average`, `seconds_in` and `magnitude` from the project so each gives the right answer for every `int` input, with no undefined behaviour. You may change return types. Run your version with UBSan switched on and make sure it reports nothing.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Arithmetic without overflow" flags="-fsanitize=undefined -fno-sanitize=object-size">
+
+```c
+#include <limits.h>
+#include <stdio.h>
+
+// Bugs 1 to 3 from the project, fixed. Each gives the right answer for every
+// input, and UBSan, which is switched on for this run, has nothing to report.
+
+// Do the sum in a wider type, where it can't overflow.
+int average(int a, int b) { return (int)(((long long)a + b) / 2); }
+
+// The answer doesn't fit in int, so return a type it fits in, and make the
+// first operand that type so every multiplication happens in it.
+long long seconds_in(int years) { return (long long)years * 365 * 24 * 3600; }
+
+// |INT_MIN| doesn't fit in int, but it fits in unsigned. Negating an unsigned
+// value is defined: 0u - x.
+unsigned magnitude(int x) { return x < 0 ? 0u - (unsigned)x : (unsigned)x; }
+
+int main(void) {
+    volatile int big = 2000000000, years = 100, low = INT_MIN;
+    printf("average(2000000000, 2000000000) = %d\n", average(big, big));
+    printf("average(-7, 2)                  = %d\n", average(-7, 2));
+    printf("seconds_in(100)                 = %lld\n", seconds_in(years));
+    printf("magnitude(INT_MIN)              = %u\n", magnitude(low));
+    printf("magnitude(-42)                  = %u\n", magnitude(-42));
+    return 0;
+}
+```
+
+```text
+average(2000000000, 2000000000) = 2000000000
+average(-7, 2)                  = -2
+seconds_in(100)                 = 3153600000
+magnitude(INT_MIN)              = 2147483648
+magnitude(-42)                  = 42
+```
+
+</Run>
+
+Each fix moves the arithmetic into a type where the true answer fits. `long long` holds the sum of any two `int` values and 100 years in seconds. The magnitude of `INT_MIN` is 2147483648, which fits in `unsigned` but not in `int`, and unsigned negation is defined, so `0u - (unsigned)x` gives it. Note `average(-7, 2)` is `-2` because division rounds toward zero; if you need the floor, say so in the code.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Shifts that are always defined
+
+Fix `low_bits_mask` (it must accept 0 to 32 bits), `twice` and `flag` from the project. Then write `rotl(x, n)`, a 32-bit rotate left that works for every `n`, including 0 and 32. The textbook `(x << n) | (x >> (32 - n))` is undefined for one of those.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Shifts and rotates without undefined behaviour" flags="-fsanitize=undefined -fno-sanitize=object-size">
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+
+// Bugs 4 to 6, fixed, plus the classic rotate. Shift unsigned values only,
+// and only by 0 to width - 1.
+
+uint32_t low_bits_mask(int bits) {               // 0 to 32 bits
+    return bits >= 32 ? UINT32_MAX : (UINT32_C(1) << bits) - 1;
+}
+
+int twice(int x) { return x * 2; }               // multiplication says what you mean
+uint32_t flag(int n) { return UINT32_C(1) << n; } // 1u, not 1
+
+// x >> (32 - n) is a shift by 32 when n is 0. Masking with & 31 keeps both
+// shifts in range, and GCC still compiles this to a single rol instruction.
+uint32_t rotl(uint32_t x, unsigned n) {
+    n &= 31;
+    return (x << n) | (x >> (-n & 31));
+}
+
+int main(void) {
+    volatile int bits = 32, top = 31;
+    printf("low_bits_mask(8)  = 0x%08x\n", low_bits_mask(8));
+    printf("low_bits_mask(32) = 0x%08x\n", low_bits_mask(bits));
+    printf("twice(-5)         = %d\n", twice(-5));
+    printf("flag(31)          = 0x%08x\n", flag(top));
+    for (volatile unsigned n = 0; n < 40; n += 8)
+        printf("rotl(0x12345678, %2u) = 0x%08x\n", n, rotl(0x12345678, n));
+    return 0;
+}
+```
+
+```text
+low_bits_mask(8)  = 0x000000ff
+low_bits_mask(32) = 0xffffffff
+twice(-5)         = -10
+flag(31)          = 0x80000000
+rotl(0x12345678,  0) = 0x12345678
+rotl(0x12345678,  8) = 0x34567812
+rotl(0x12345678, 16) = 0x56781234
+rotl(0x12345678, 24) = 0x78123456
+rotl(0x12345678, 32) = 0x12345678
+```
+
+</Run>
+
+The rules are: shift unsigned values, and only by 0 to width minus 1. A mask of all 32 bits needs its own case. Doubling is a multiplication, so write one; the compiler emits the same instruction. For the rotate, `n &= 31` keeps the left shift in range, and `-n & 31` is `32 - n` for n from 1 to 31 and 0 when n is 0, so the right shift never reaches 32. GCC and Clang recognise this exact pattern and emit a single `rol`. C++20 has `std::rotl`.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Type punning done right
+
+Write `bits_of(float)` and `float_of(uint32_t)` without breaking the strict aliasing rule, then use them to write `my_fabsf`, which clears the sign bit. Check it against `fabsf` for a few values including `-0.0f`. Finally, fix bug 8 from the project: read a flag from a header byte without ever storing a value other than 0 or 1 in a `bool`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reading a float's bits with memcpy" flags="-fsanitize=undefined -fno-sanitize=object-size">
+
+```c
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+// Reinterpreting a float's bits without breaking strict aliasing: copy the
+// bytes with memcpy. It's defined, and at -O2 it's a single register move.
+static uint32_t bits_of(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+static float float_of(uint32_t u) { float f; memcpy(&f, &u, sizeof f); return f; }
+
+// The sign is the top bit, so clearing it gives the absolute value.
+static float my_fabsf(float f) { return float_of(bits_of(f) & 0x7fffffffu); }
+
+// A bool read from outside the program: test the byte, never copy it into a bool.
+static int read_flag(const unsigned char *header) { return header[0] != 0; }
+
+int main(void) {
+    float tests[] = { 1.0f, -2.5f, -0.0f, 3.14159f };
+    for (int i = 0; i < 4; i++)
+        printf("%9.5f  bits 0x%08x  my_fabsf %.5f  fabsf %.5f\n", tests[i],
+               bits_of(tests[i]), my_fabsf(tests[i]), fabsf(tests[i]));
+    unsigned char header[1] = { 7 };
+    printf("\nflag byte 7 read as %d\n", read_flag(header));
+    return 0;
+}
+```
+
+```text
+  1.00000  bits 0x3f800000  my_fabsf 1.00000  fabsf 1.00000
+ -2.50000  bits 0xc0200000  my_fabsf 2.50000  fabsf 2.50000
+ -0.00000  bits 0x80000000  my_fabsf 0.00000  fabsf 0.00000
+  3.14159  bits 0x40490fd0  my_fabsf 3.14159  fabsf 3.14159
+
+flag byte 7 read as 1
+```
+
+</Run>
+
+`memcpy` between a `float` and a `uint32_t` of the same size is defined, and at `-O2` it's a single `movd` between registers, so it costs nothing. The sign of an IEEE 754 float is the top bit, so masking it off gives the absolute value, and `-0.0f` (bits `0x80000000`) becomes `+0.0f`. For the flag, compare the byte with 0: the result of `!=` is an `int` that's always 0 or 1, so any byte value is handled.
+
+</details>
+
+</div>

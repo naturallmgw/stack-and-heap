@@ -7,8 +7,8 @@ module: k5
 meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "malloc looks like magic: ask for any number of bytes, get them back, hand them in later with nothing but the pointer. Underneath, glibc's allocator keeps a header before every block, sorts freed blocks into lists by size, merges neighbours so holes don't pile up, and asks the kernel for more memory with brk or mmap. This lesson has programs read those headers, watch freed blocks get reused, make the heap fragment and shrink, and then build the three allocators you'll actually write yourself: an arena, a pool and a small first-fit malloc."
 next:
-  href: "#track-f"
-  label: "Back to the course map"
+  href: lessons/undefined-behaviour/
+  label: "Next: undefined behaviour"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';
