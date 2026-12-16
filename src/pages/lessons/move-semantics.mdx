@@ -1,0 +1,845 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Move semantics"
+track: p
+num: 9
+module: p9
+meta: C++ · Advanced · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Returning a big vector from a function, or putting a string into a container, used to mean copying every byte, even when the original was about to be thrown away. C++11 added a way to say \"this object is finished with, take its insides\": moving. A move steals a pointer instead of copying what it points to, so it costs a few instructions however big the object is. This lesson covers lvalues and rvalues, rvalue references, what std::move really does, perfect forwarding with std::forward, and when the compiler skips copies altogether, and ends by adding move support to your own string class and measuring the speed-up."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Copy the buffer, or take it
+
+<Fig name="p9-move" wide caption="A std::string holds a pointer to a heap buffer, a size and a capacity. Copying it allocates a new buffer and copies every character. Moving it copies the three fields and sets the source's pointer to empty, so no allocation happens and the cost doesn't depend on the length. The compiler picks the move constructor when the source is an rvalue: a temporary, or something you've marked with std::move." />
+
+Three ideas carry this lesson:
+
+1. **Some values are about to disappear.** A temporary such as the result of `a + b`, or a local variable being returned, will be destroyed straight after it's used. Copying from it is wasted work, because nobody will look at the original again. Such values are called *rvalues*, and C++ lets a function overload on them.
+2. **A move leaves the source empty but valid.** The move constructor `T(T &&other)` takes `other`'s resources and leaves `other` in some valid state, usually empty, so its destructor still works. You may assign to a moved-from object or destroy it, but don't rely on its value.
+3. **Often the compiler avoids even the move.** Returning a local or a temporary from a function usually builds it straight into the caller's variable, with no copy and no move at all. Knowing when that happens tells you when you don't need `std::move`, and when adding it makes things worse.
+
+## <span class="sec-tag">The theory</span>Value categories and references
+
+### lvalues and rvalues
+
+Every expression has a type and a *value category*. Roughly:
+
+- An **lvalue** has an identity you can take the address of and use again: a variable `x`, `v[3]`, `*p`, a function returning `T&`.
+- A **prvalue** ("pure rvalue") is a temporary result with no name: `42`, `a + b`, `std::string("hi")`, a function returning `T` by value.
+- An **xvalue** ("expiring value") is an object that has a name but has been marked as finished with, such as `std::move(x)`.
+
+prvalues and xvalues together are the *rvalues*. The rule that matters: something with a name is an lvalue, even if its type is an rvalue reference.
+
+### Rvalue references
+
+`T &&` is an *rvalue reference*: it binds only to rvalues. With two overloads, `void f(const T &)` and `void f(T &&)`, a named variable goes to the first, and a temporary goes to the second. That's how a class tells copying from moving:
+
+```cpp
+Buffer(const Buffer &other);       // copy: other must stay as it is
+Buffer(Buffer &&other) noexcept;   // move: other is expiring, take its data
+Buffer &operator=(const Buffer &other);
+Buffer &operator=(Buffer &&other) noexcept;
+```
+
+The rule of five from C++ 3 lists these four plus the destructor. If you write none of them, the compiler generates moves that move each member, which is right for classes built from standard types.
+
+### std::move is a cast
+
+`std::move(x)` doesn't move anything. It's `static_cast<T &&>(x)`: it turns the lvalue `x` into an xvalue so overload resolution picks the move constructor or move assignment. If the type has no move constructor, or `x` is `const`, the copy is chosen instead and nothing is moved. After `y = std::move(x)`, treat `x` as empty: assign to it or let it go.
+
+### Sink parameters
+
+A function that keeps its argument, such as a setter or a constructor storing a string, can take it *by value* and move it into place:
+
+```cpp
+void set_name(std::string n) { name_ = std::move(n); }
+```
+
+A caller passing an lvalue pays one copy (into `n`) and one cheap move; a caller passing a temporary pays two cheap moves and no copy. One function handles both well.
+
+### Forwarding references and std::forward
+
+In a template, `T &&` where `T` is deduced isn't an rvalue reference; it's a *forwarding reference* that binds to anything. If you pass an lvalue `std::string`, `T` becomes `std::string &`, and the reference-collapsing rule turns `std::string & &&` into `std::string &`. If you pass an rvalue, `T` is plain `std::string`. `std::forward<T>(x)` then restores the original category: it acts like `std::move` only if an rvalue was passed in. That's how `std::make_unique` and `emplace_back` pass arguments to constructors without adding copies.
+
+### Copy elision
+
+When a function returns a prvalue, as in `return Widget(3);`, C++17 *guarantees* that no copy or move happens: the object is built directly in the caller's storage. When it returns a named local, `return w;`, compilers almost always do the same (*named return value optimisation*, NRVO), and if they can't, the return is treated as a move automatically. So `return std::move(w);` never helps and can block NRVO; GCC warns about it with `-Wpessimizing-move`.
+
+<Callout kind="core">
+A <code>std::string</code> in libstdc++ is 32 bytes: a pointer, a size, and a 16-byte area used for short strings (the <em>small string optimisation</em>, so strings of up to 15 characters need no heap at all) or the capacity. Its move constructor copies those fields and resets the source, a handful of loads and stores with no call to <code>malloc</code>. An rvalue reference is a reference in machine terms, an address in a register, exactly like <code>const T&amp;</code>; the difference exists only at compile time, to choose an overload. Copy elision works through the calling convention: a function returning a large object receives a hidden pointer to the caller's storage (in <code>rdi</code> on x86-64 Linux) and constructs the object there directly, which is why the "copy" in <code>Widget w = make();</code> doesn't exist in the compiled code. Core 4 shows that hidden pointer.
+</Callout>
+
+## <span class="sec-tag">The code</span>Moving in practice
+
+<Run title="1. lvalues, rvalues and overloading on them" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+
+void take(const std::string &s) { std::cout << "lvalue version: " << s << '\n'; }
+void take(std::string &&s) { std::cout << "rvalue version: " << s << '\n'; }
+
+std::string make_greeting() { return "hello from a function"; }
+
+int main() {
+    std::string name = "Arnab";
+    take(name);                          // has a name: lvalue
+    take(std::string("temporary"));      // prvalue
+    take(name + "!");                    // a + b makes a temporary
+    take(make_greeting());               // returned by value: prvalue
+    take(std::move(name));               // cast to xvalue
+
+    std::string &&r = std::string("bound to an rvalue reference");
+    take(r);                             // r has a name, so it's an lvalue!
+    take(std::move(r));
+
+    int x = 5;
+    int &lref = x;
+    // int &&bad = x;                    // error: can't bind an rvalue reference to an lvalue
+    int &&rref = x + 1;                  // fine: x + 1 is a temporary
+    std::cout << lref << ' ' << rref << '\n';
+}
+```
+
+```text
+lvalue version: Arnab
+rvalue version: temporary
+rvalue version: Arnab!
+rvalue version: hello from a function
+rvalue version: Arnab
+lvalue version: bound to an rvalue reference
+rvalue version: bound to an rvalue reference
+5 6
+```
+
+</Run>
+
+The surprising line is `take(r)`: `r` is declared as `std::string &&`, but inside its scope it has a name, so it's an lvalue and picks the first overload. This is the rule that makes `std::move` and `std::forward` necessary: the category of a variable's *expression* isn't the same as its declared type. Notice also that `take(std::move(name))` didn't move anything; the rvalue overload just received a reference and printed it.
+
+<Run title="2. A class that can be copied and moved" lang="cpp">
+
+```cpp
+#include <cstring>
+#include <iostream>
+#include <utility>
+
+class Buffer {
+public:
+    explicit Buffer(std::size_t n) : size_(n), data_(new char[n]) {
+        std::memset(data_, '.', n);
+        std::cout << "  allocate " << n << '\n';
+    }
+    ~Buffer() { delete[] data_; }
+
+    Buffer(const Buffer &o) : size_(o.size_), data_(new char[o.size_]) {
+        std::memcpy(data_, o.data_, size_);
+        std::cout << "  copy " << size_ << " bytes\n";
+    }
+    Buffer(Buffer &&o) noexcept : size_(o.size_), data_(o.data_) {
+        o.size_ = 0;                          // leave the source empty but valid
+        o.data_ = nullptr;
+        std::cout << "  move (steal the pointer)\n";
+    }
+    Buffer &operator=(Buffer o) noexcept {    // copy-and-swap handles both kinds
+        std::swap(size_, o.size_);
+        std::swap(data_, o.data_);
+        return *this;
+    }
+    std::size_t size() const { return size_; }
+private:
+    std::size_t size_;
+    char *data_;
+};
+
+int main() {
+    std::cout << "a:\n";
+    Buffer a(1'000'000);
+    std::cout << "b = copy of a:\n";
+    Buffer b = a;
+    std::cout << "c = moved from a:\n";
+    Buffer c = std::move(a);
+    std::cout << "sizes: a " << a.size() << ", b " << b.size() << ", c " << c.size() << '\n';
+    std::cout << "a = Buffer(10), assign from a temporary:\n";
+    a = Buffer(10);
+    std::cout << "a is usable again: " << a.size() << '\n';
+}
+```
+
+```text
+a:
+  allocate 1000000
+b = copy of a:
+  copy 1000000 bytes
+c = moved from a:
+  move (steal the pointer)
+sizes: a 0, b 1000000, c 1000000
+a = Buffer(10), assign from a temporary:
+  allocate 10
+a is usable again: 10
+```
+
+</Run>
+
+Copying the megabyte allocated and copied it all; moving it copied two fields. After the move, `a` is empty (size 0, null pointer) but still a valid object: we assigned a new buffer to it and its destructor still runs safely, since `delete[]` on a null pointer does nothing. Taking `operator=` by value covers both copy and move assignment in one function: the parameter is copy-constructed or move-constructed as the caller requires, then swapped in.
+
+<Run title="3. What std::move does, and doesn't do" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct Tracker {
+    Tracker() = default;
+    Tracker(const Tracker &) { std::cout << "copied\n"; }
+    Tracker(Tracker &&) noexcept { std::cout << "moved\n"; }
+};
+
+struct OnlyCopy {
+    OnlyCopy() = default;
+    OnlyCopy(const OnlyCopy &) { std::cout << "copied (no move constructor exists)\n"; }
+};
+
+int main() {
+    Tracker t;
+    (void)std::move(t);                    // nothing happens: it's only a cast
+    Tracker a = std::move(t);              // the move constructor does the work
+
+    const Tracker ct;
+    Tracker b = std::move(ct);             // const Tracker&& can't bind to Tracker&&: copies
+
+    OnlyCopy oc;
+    OnlyCopy c = std::move(oc);            // no move constructor: copies
+
+    std::string s = "a long string that does not fit in the small buffer";
+    std::string s2 = std::move(s);
+    std::cout << "moved-from string: \"" << s << "\" (size " << s.size() << ")\n";
+    s = "reused";                           // assigning to it is fine
+    std::cout << s << ' ' << s2.size() << '\n';
+
+    std::vector<int> v{1, 2, 3};
+    std::vector<int> w = std::move(v);
+    std::cout << "moved-from vector size " << v.size() << ", new one " << w.size() << '\n';
+    (void)a; (void)b; (void)c;
+}
+```
+
+```text
+moved
+copied
+copied (no move constructor exists)
+moved-from string: "" (size 0)
+reused 51
+moved-from vector size 0, new one 3
+```
+
+</Run>
+
+`std::move(t)` on its own line prints nothing, because nothing was constructed. GCC warns if you ignore its result, which is why the line casts it to `void`. Moving from a `const` object silently copies: the move constructor takes `Tracker&&`, which can't bind to a `const Tracker`, so the copy constructor wins. The standard library promises its moved-from objects are valid but "unspecified"; in practice strings and vectors are left empty.
+
+<Run title="4. Sink parameters and containers" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+int copies = 0, moves = 0;
+
+struct Song {
+    std::string title;
+    explicit Song(std::string t) : title(std::move(t)) {}
+    Song(const Song &o) : title(o.title) { ++copies; }
+    Song(Song &&o) noexcept : title(std::move(o.title)) { ++moves; }
+};
+
+class Playlist {
+public:
+    void add(Song s) { songs_.push_back(std::move(s)); }      // sink: take by value, move in
+    std::size_t size() const { return songs_.size(); }
+    Playlist() { songs_.reserve(10); }
+private:
+    std::vector<Song> songs_;
+};
+
+void report(const char *what) {
+    std::cout << what << ": " << copies << " copies, " << moves << " moves\n";
+    copies = moves = 0;
+}
+
+int main() {
+    Playlist p;
+    Song keep("Ami Banglay Gaan Gai");
+    p.add(keep);                              // lvalue: one copy into s, one move into the vector
+    report("add(keep)");
+    p.add(Song("Tumi Robe Nirobe"));          // temporary: elided into s, one move
+    report("add(Song(...))");
+    p.add(std::move(keep));                   // we're done with keep: two moves, no copy
+    report("add(std::move(keep))");
+
+    std::vector<Song> v;
+    v.reserve(4);
+    v.push_back(Song("Ekla Cholo Re"));       // build a temporary, then move it in
+    report("push_back(Song(...))");
+    v.emplace_back("Purano Shei Diner Kotha"); // build it inside the vector directly
+    report("emplace_back(\"...\")");
+    std::cout << "playlist has " << p.size() << " songs, keep is now \"" << keep.title << "\"\n";
+}
+```
+
+```text
+add(keep): 1 copies, 1 moves
+add(Song(...)): 0 copies, 1 moves
+add(std::move(keep)): 0 copies, 2 moves
+push_back(Song(...)): 0 copies, 1 moves
+emplace_back("..."): 0 copies, 0 moves
+playlist has 3 songs, keep is now ""
+```
+
+</Run>
+
+One `add(Song)` function serves every kind of caller, and the only copy happens when the caller kept its own `Song`, which is when a copy is truly needed. `emplace_back` passes its arguments through to the constructor (with perfect forwarding, Run 6) and builds the element in place, so not even a move is needed. The `reserve` calls keep reallocation from adding moves of their own and confusing the counts.
+
+<Run title="5. Returning values: copy elision" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <vector>
+
+struct Widget {
+    int id;
+    explicit Widget(int i) : id(i) { std::cout << "  construct " << id << '\n'; }
+    Widget(const Widget &o) : id(o.id) { std::cout << "  copy " << id << '\n'; }
+    Widget(Widget &&o) noexcept : id(o.id) { std::cout << "  move " << id << '\n'; }
+};
+
+Widget make_temp() { return Widget(1); }        // prvalue: elision guaranteed in C++17
+
+Widget make_named() {
+    Widget w(2);
+    w.id += 10;
+    return w;                                   // NRVO: built straight into the caller
+}
+
+Widget pick(bool first) {
+    Widget a(3), b(4);
+    if (first) return a;                        // two candidates: no NRVO, but moved, never copied
+    return b;
+}
+
+std::vector<int> squares(int n) {
+    std::vector<int> v;
+    for (int i = 1; i <= n; ++i) v.push_back(i * i);
+    return v;                                   // no copy of the vector's elements
+}
+
+int main() {
+    std::cout << "make_temp:\n";
+    Widget a = make_temp();
+    std::cout << "make_named:\n";
+    Widget b = make_named();
+    std::cout << "pick:\n";
+    Widget c = pick(true);
+    std::cout << "ids: " << a.id << ' ' << b.id << ' ' << c.id << '\n';
+    std::cout << squares(100'000).size() << " squares returned with no element copied\n";
+}
+```
+
+```text
+make_temp:
+  construct 1
+make_named:
+  construct 2
+pick:
+  construct 3
+  construct 4
+  move 3
+ids: 1 12 3
+100000 squares returned with no element copied
+```
+
+</Run>
+
+The first two functions build their `Widget` directly in `main`'s variables: one construction each, no copy, no move. In `pick`, the compiler can't know at compile time which of two objects will be returned, so it can't build either in place; but a returned local is treated as an rvalue, so it moves instead of copying. That's why `return std::move(local);` is never needed, and why returning big containers by value is the normal style in modern C++.
+
+<Run title="6. Perfect forwarding with std::forward" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <string>
+#include <utility>
+
+void target(const std::string &) { std::cout << "  target got an lvalue (will copy)\n"; }
+void target(std::string &&) { std::cout << "  target got an rvalue (can move)\n"; }
+
+template <typename T>
+void bad_wrapper(T &&x) {
+    target(x);                               // x has a name: always an lvalue
+}
+
+template <typename T>
+void good_wrapper(T &&x) {
+    target(std::forward<T>(x));              // restores what the caller passed
+}
+
+template <typename T>
+void show_deduced(T &&) {
+    if constexpr (std::is_lvalue_reference_v<T>) std::cout << "  T is an lvalue reference\n";
+    else std::cout << "  T is a plain type (an rvalue was passed)\n";
+}
+
+struct Person {
+    std::string name;
+    int age;
+    Person(std::string n, int a) : name(std::move(n)), age(a) {}
+};
+
+template <typename T, typename A, typename B>
+std::unique_ptr<T> my_make_unique(A &&a, B &&b) {
+    return std::unique_ptr<T>(new T(std::forward<A>(a), std::forward<B>(b)));
+}
+
+int main() {
+    std::string s = "text";
+    std::cout << "bad_wrapper:\n";
+    bad_wrapper(s);
+    bad_wrapper(std::string("temp"));        // the rvalue is lost
+    std::cout << "good_wrapper:\n";
+    good_wrapper(s);
+    good_wrapper(std::string("temp"));
+    std::cout << "deduction:\n";
+    show_deduced(s);
+    show_deduced(std::string("temp"));
+
+    std::string who = "Shapla";
+    auto p = my_make_unique<Person>(who, 9);  // who is copied into Person, as it should be
+    auto q = my_make_unique<Person>(std::string("Tuhin"), 12);   // moved
+    std::cout << p->name << ' ' << p->age << ", " << q->name << ' ' << q->age << ", who is still \"" << who << "\"\n";
+}
+```
+
+```text
+bad_wrapper:
+  target got an lvalue (will copy)
+  target got an lvalue (will copy)
+good_wrapper:
+  target got an lvalue (will copy)
+  target got an rvalue (can move)
+deduction:
+  T is an lvalue reference
+  T is a plain type (an rvalue was passed)
+Shapla 9, Tuhin 12, who is still "Shapla"
+```
+
+</Run>
+
+`bad_wrapper` loses the temporary: inside it, `x` has a name, so it's an lvalue and `target` copies. `good_wrapper` forwards: when the caller passed an rvalue, `T` is `std::string` and `std::forward<T>(x)` casts back to an rvalue; when the caller passed an lvalue, `T` is `std::string &` and `std::forward` leaves it alone. `if constexpr` checks which at compile time; C++ 10 explains it. `my_make_unique` is a two-argument version of the real `std::make_unique`, which uses a variadic template to forward any number of arguments.
+
+<Run title="7. Move-only types and std::exchange" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+class Connection {                           // owns a socket: copying would make no sense
+public:
+    explicit Connection(int fd) : fd_(fd) { std::cout << "open fd " << fd_ << '\n'; }
+    ~Connection() { if (fd_ >= 0) std::cout << "close fd " << fd_ << '\n'; }
+    Connection(const Connection &) = delete;
+    Connection &operator=(const Connection &) = delete;
+    Connection(Connection &&o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
+    Connection &operator=(Connection &&o) noexcept {
+        if (this != &o) {
+            if (fd_ >= 0) std::cout << "close fd " << fd_ << " (replaced)\n";
+            fd_ = std::exchange(o.fd_, -1);
+        }
+        return *this;
+    }
+    int fd() const { return fd_; }
+private:
+    int fd_;
+};
+
+Connection connect_to(const std::string &host, int fd) {
+    std::cout << "connecting to " << host << '\n';
+    return Connection(fd);
+}
+
+int main() {
+    std::vector<Connection> pool;
+    pool.push_back(connect_to("db.local", 3));
+    pool.push_back(connect_to("cache.local", 4));
+    // pool.push_back(pool[0]);              // error: copy constructor is deleted
+
+    Connection spare = std::move(pool[1]);   // ownership moves out of the vector
+    std::cout << "pool[1] fd is now " << pool[1].fd() << '\n';
+    spare = connect_to("backup.local", 7);   // move assignment closes the old one first
+
+    std::vector<std::unique_ptr<std::string>> notes;
+    notes.push_back(std::make_unique<std::string>("unique_ptr is move-only too"));
+    auto taken = std::move(notes[0]);
+    std::cout << *taken << ", slot now " << (notes[0] ? "full" : "empty") << '\n';
+    std::cout << "end of main\n";
+}
+```
+
+```text
+connecting to db.local
+open fd 3
+connecting to cache.local
+open fd 4
+pool[1] fd is now -1
+connecting to backup.local
+open fd 7
+close fd 4 (replaced)
+unique_ptr is move-only too, slot now empty
+end of main
+close fd 7
+close fd 3
+```
+
+</Run>
+
+Deleting the copy operations and providing moves makes a *move-only* type: there's only ever one owner of fd 3, and the compiler enforces it. `std::exchange(o.fd_, -1)` sets the source to -1 and returns the old value in one step, the neatest way to write a move constructor. Move-only types work in vectors, can be returned from functions, and transfer ownership explicitly with `std::move`, exactly like `std::unique_ptr`. The `this != &o` check stops `x = std::move(x)` from closing the socket it's keeping.
+
+## <span class="sec-tag">Build it</span>Your own string class, with and without moves
+
+To see the speed-up for yourself, build a small string class that counts its allocations and the bytes it copies, then run the same workload twice: once with only copy operations, once with moves added. The workload is typical: build strings in a function, return them, store them in a vector that grows, and sort the vector.
+
+<Run title="8. Project: a string class with move support" lang="cpp" check="skip">
+
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct Stats { long allocs = 0, bytes_copied = 0; };
+Stats stats;
+
+template <bool WithMoves>
+class Str {
+public:
+    Str() = default;
+    explicit Str(const char *s) { assign(s, std::strlen(s)); }
+    ~Str() { delete[] data_; }
+
+    Str(const Str &o) { assign(o.data_, o.len_); }
+    Str &operator=(const Str &o) {
+        if (this != &o) { Str tmp(o); swap(tmp); }
+        return *this;
+    }
+
+    // The move operations exist only when WithMoves is true (requires is from C++ 10)
+    Str(Str &&o) noexcept requires WithMoves
+        : data_(std::exchange(o.data_, nullptr)), len_(std::exchange(o.len_, 0)) {}
+    Str &operator=(Str &&o) noexcept requires WithMoves {
+        Str tmp(std::move(o));
+        swap(tmp);
+        return *this;
+    }
+
+    void swap(Str &o) noexcept { std::swap(data_, o.data_); std::swap(len_, o.len_); }
+    friend void swap(Str &a, Str &b) noexcept { a.swap(b); }
+    std::size_t size() const { return len_; }
+    const char *c_str() const { return data_ ? data_ : ""; }
+    friend bool operator<(const Str &a, const Str &b) { return std::strcmp(a.c_str(), b.c_str()) < 0; }
+
+private:
+    void assign(const char *s, std::size_t n) {
+        data_ = new char[n + 1];
+        len_ = n;
+        std::memcpy(data_, s, n + 1);
+        ++stats.allocs;
+        stats.bytes_copied += static_cast<long>(n + 1);
+    }
+    char *data_ = nullptr;
+    std::size_t len_ = 0;
+};
+
+template <bool WithMoves>
+Str<WithMoves> make_line(int i) {
+    std::string text = "log line " + std::to_string(i * 7919 % 100'000) + ": " + std::string(500, 'x');
+    return Str<WithMoves>(text.c_str());
+}
+
+template <bool WithMoves>
+void workload(const char *label) {
+    stats = {};
+    auto start = std::chrono::steady_clock::now();
+    std::vector<Str<WithMoves>> lines;
+    for (int i = 0; i < 200'000; ++i) lines.push_back(make_line<WithMoves>(i));   // no reserve: it grows
+    std::sort(lines.begin(), lines.end());
+    auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::cout << label << ": " << stats.allocs << " allocations, "
+              << stats.bytes_copied / 1'000'000 << " MB copied, " << static_cast<int>(ms) << " ms\n";
+    std::cout << "  first: " << std::string(lines.front().c_str()).substr(0, 15) << "...\n";
+}
+
+int main() {
+    workload<false>("copy only ");
+    workload<true>("with moves");
+}
+```
+
+```text
+copy only : 1550199 allocations, 801 MB copied, 257 ms
+  first: log line 0: xxx...
+with moves: 200000 allocations, 103 MB copied, 125 ms
+  first: log line 0: xxx...
+```
+
+</Run>
+
+Your times will differ (this sample is from GCC 13 with `-O2`), but the counts are the same on any run with the same compiler, and the shape won't change:
+
+- **With moves, every string is allocated exactly once**, when it's created: 200,000 allocations for 200,000 strings. Returning it, pushing it into the vector, the vector's reallocations and every swap during the sort only move pointers. The 103 MB is the strings being written the first time.
+- **Without moves**, every one of those steps allocates and copies the whole string, about 515 bytes: over 1.5 million allocations and eight times the bytes. Here that doubles the run time. Even the `push_back` of a temporary copies, because there's no move constructor for it to pick.
+- The `requires WithMoves` clauses switch the move operations off for the first version, so the copy constructor is used everywhere, exactly as for a C++98 class. This uses a C++20 feature from C++ 10, so for now read it as "only if `WithMoves` is true".
+- `noexcept` on the moves matters here too: without it, the vector would copy during reallocation even in the second version, as C++ 8 showed.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Given std::string &&r = make();, what is the value category of the expression r in the next line?", o:["An rvalue, because its type is an rvalue reference","An lvalue, because it has a name","A prvalue","It depends on make()"], a:1, w:"Named things are lvalues. Use std::move(r) or std::forward to get an rvalue again."},
+{q:"What does std::move(x) do by itself?", o:["Moves x's contents somewhere","Frees x","Casts x to an rvalue reference so that a move constructor or move assignment can be chosen","Makes x const"], a:2, w:"The actual moving is done by the move constructor or assignment that the cast selects."},
+{q:"Why does Tracker b = std::move(ct); copy when ct is const Tracker?", o:["Moves are disabled for local variables","The move constructor takes Tracker&&, which can't bind to const Tracker&&, so the copy constructor const Tracker& is chosen","It's a compiler bug","It doesn't compile"], a:1, w:"You can't steal from a const object, and the compiler quietly copies instead."},
+{q:"Should you write return std::move(local); when returning a local variable by value?", o:["Yes, always, to make it fast","No: returned locals are already treated as rvalues, and std::move can stop the compiler from building the result in place (NRVO)","Only for vectors","Only in C++11"], a:1, w:"GCC warns about it with -Wpessimizing-move."},
+{q:"In template <typename T> void f(T &&x), why use std::forward<T>(x) instead of std::move(x)?", o:["They're identical","std::forward casts to an rvalue only if the caller passed an rvalue, so lvalues aren't moved from by surprise","std::forward is faster","std::move doesn't work in templates"], a:1, w:"T&& with deduced T is a forwarding reference, and forward preserves the caller's value category."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A moving matrix
+
+Write a `Matrix` class that stores `rows * cols` doubles on the heap. Give it a copy constructor, a `noexcept` move constructor, and copy and move assignment, each printing what it does. Return a matrix from a function, store several in a vector, and swap two with `std::swap`. Count how many element copies happen.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a Matrix with copy and move" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <memory>
+#include <utility>
+#include <vector>
+
+long element_copies = 0;
+
+class Matrix {
+public:
+    Matrix(std::size_t r, std::size_t c, double fill = 0)
+        : r_(r), c_(c), d_(std::make_unique<double[]>(r * c)) {
+        for (std::size_t i = 0; i < r * c; ++i) d_[i] = fill;
+    }
+    Matrix(const Matrix &o) : r_(o.r_), c_(o.c_), d_(std::make_unique<double[]>(o.r_ * o.c_)) {
+        for (std::size_t i = 0; i < r_ * c_; ++i) d_[i] = o.d_[i];
+        element_copies += static_cast<long>(r_ * c_);
+        std::cout << "  copy " << r_ << 'x' << c_ << '\n';
+    }
+    Matrix(Matrix &&o) noexcept
+        : r_(std::exchange(o.r_, 0)), c_(std::exchange(o.c_, 0)), d_(std::move(o.d_)) {}
+    Matrix &operator=(Matrix o) noexcept {       // by value: covers copy and move
+        std::swap(r_, o.r_); std::swap(c_, o.c_); std::swap(d_, o.d_);
+        return *this;
+    }
+    double at(std::size_t i, std::size_t j) const { return d_[i * c_ + j]; }
+    void set(std::size_t i, std::size_t j, double v) { d_[i * c_ + j] = v; }
+    std::size_t rows() const { return r_; }
+private:
+    std::size_t r_, c_;
+    std::unique_ptr<double[]> d_;
+};
+
+Matrix identity(std::size_t n) {
+    Matrix id(n, n, 0);
+    for (std::size_t i = 0; i < n; ++i) id.set(i, i, 1.0);
+    return id;                                    // NRVO or a move: never a copy
+}
+
+int main() {
+    std::cout << "build from a function:\n";
+    Matrix a = identity(500);
+    std::cout << "store in a vector:\n";
+    std::vector<Matrix> v;
+    v.reserve(3);
+    v.push_back(Matrix(300, 300, 1.0));           // temporary: moved
+    v.push_back(std::move(a));                    // done with a: moved
+    v.push_back(v[0]);                            // a real copy is needed here
+    std::cout << "swap two:\n";
+    std::swap(v[0], v[1]);                        // three moves, no copies
+    std::cout << "rows now: " << v[0].rows() << ' ' << v[1].rows() << ' ' << v[2].rows() << '\n';
+    std::cout << "element copies in total: " << element_copies << '\n';
+}
+```
+
+```text
+build from a function:
+store in a vector:
+  copy 300x300
+swap two:
+rows now: 500 300 300
+element copies in total: 90000
+```
+
+</Run>
+
+Only one line asked for a copy, `v.push_back(v[0])`, and only that line paid for one: 90,000 doubles. Everything else, the return, the pushes of a temporary and of `std::move(a)`, and `std::swap`, moved a pointer and two sizes. Holding the data in a `std::unique_ptr<double[]>` means the defaulted destructor is right and the move constructor can just move the pointer member.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An event log with sink parameters
+
+Write `class EventLog` with `void add(std::string text)` that stores each entry. Count the copies of the text by wrapping it in a type that counts, and call `add` with a string literal, a named string you still need, a named string you're finished with, and the result of a function. Explain each count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="sink parameters, counted" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct Text {
+    std::string s;
+    static inline int copies = 0, moves = 0;
+    Text(const char *c) : s(c) {}
+    Text(std::string str) : s(std::move(str)) {}
+    Text(const Text &o) : s(o.s) { ++copies; }
+    Text(Text &&o) noexcept : s(std::move(o.s)) { ++moves; }
+};
+
+class EventLog {
+public:
+    EventLog() { entries_.reserve(8); }
+    void add(Text t) { entries_.push_back(std::move(t)); }
+    std::size_t size() const { return entries_.size(); }
+private:
+    std::vector<Text> entries_;
+};
+
+Text timestamped(const char *what) { return Text(std::string("[09:30] ") + what); }
+
+void step(const char *label) {
+    std::cout << label << ": " << Text::copies << " copies, " << Text::moves << " moves\n";
+    Text::copies = Text::moves = 0;
+}
+
+int main() {
+    EventLog log;
+    log.add("server started");                 step("literal         ");
+    Text keep("user login: rumana");
+    log.add(keep);                             step("named, kept     ");
+    Text done("user logout: rumana");
+    log.add(std::move(done));                  step("named, finished ");
+    log.add(timestamped("backup complete"));   step("from a function ");
+    std::cout << log.size() << " entries, keep still holds \"" << keep.s << "\"\n";
+}
+```
+
+```text
+literal         : 0 copies, 1 moves
+named, kept     : 1 copies, 1 moves
+named, finished : 0 copies, 2 moves
+from a function : 0 copies, 1 moves
+4 entries, keep still holds "user login: rumana"
+```
+
+</Run>
+
+The literal builds `t` directly (an implicit conversion, so a prvalue: no copy, no move) and then one move puts it in the vector. The kept string must be copied, since the caller still needs it, and that's the only copy in the program. The finished one is moved twice: into `t`, then into the vector. The function's result is built straight into `t` by copy elision and moved once. A `const std::string&` parameter would have forced a copy in all four cases.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A forwarding factory with logging
+
+Write `template <typename T, typename Arg> T make_logged(Arg &&arg)` that prints whether `arg` arrived as an lvalue or an rvalue, then constructs a `T` from it with perfect forwarding. Test it with a type whose constructor has both a `const std::string&` and a `std::string&&` overload, and check that each call reaches the right one.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a logging factory that forwards" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+struct Label {
+    std::string text;
+    Label(const std::string &s) : text(s) { std::cout << "    Label copied the string\n"; }
+    Label(std::string &&s) : text(std::move(s)) { std::cout << "    Label moved the string\n"; }
+};
+
+template <typename T, typename Arg>
+T make_logged(Arg &&arg) {
+    if constexpr (std::is_lvalue_reference_v<Arg>)
+        std::cout << "  make_logged received an lvalue\n";
+    else
+        std::cout << "  make_logged received an rvalue\n";
+    return T(std::forward<Arg>(arg));
+}
+
+int main() {
+    std::string name = "Padma Bridge";
+    std::cout << "from a named string:\n";
+    Label a = make_logged<Label>(name);
+    std::cout << "from a temporary:\n";
+    Label b = make_logged<Label>(std::string("Jamuna Bridge"));
+    std::cout << "from std::move:\n";
+    Label c = make_logged<Label>(std::move(name));
+    std::cout << a.text << " | " << b.text << " | " << c.text << " | name is now \"" << name << "\"\n";
+}
+```
+
+```text
+from a named string:
+  make_logged received an lvalue
+    Label copied the string
+from a temporary:
+  make_logged received an rvalue
+    Label moved the string
+from std::move:
+  make_logged received an rvalue
+    Label moved the string
+Padma Bridge | Jamuna Bridge | Padma Bridge | name is now ""
+```
+
+</Run>
+
+`Arg` records how the argument came in: `std::string&` for the named string, plain `std::string` for the temporary and the moved one. `std::forward<Arg>` turns that record back into the right category, so `Label` copies only when it must. Replace `std::forward<Arg>(arg)` with `arg` and all three calls copy; replace it with `std::move(arg)` and the first call steals from `name` behind the caller's back, which is the bug forwarding exists to prevent.
+
+</details>
+</div>

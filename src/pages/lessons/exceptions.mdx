@@ -7,8 +7,8 @@ module: p8
 meta: C++ · Advanced · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "In C every function that can fail returns an error code, and every caller has to check it, pass it up and clean up by hand on the way. Forget one check and the program carries on with bad data. C++ gives you three better tools: exceptions, which jump straight to the code that can handle the problem and clean up everything in between; std::optional, for a value that may simply be missing; and std::expected from C++23, for a value or an explanation of why there isn't one. This lesson covers all three, the guarantees that make code safe when things go wrong, and ends with a config loader that reports errors each way."
 next:
-  href: lessons/core-memory/
-  label: "Next: memory layout of a running program"
+  href: lessons/move-semantics/
+  label: "Next: move semantics"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';

@@ -37,7 +37,7 @@ export const T=[
 ['p6','Templates, part 1','i','Function and class templates, type deduction, specialisation, non-type template parameters','A generic fixed-size ring buffer','templates-part-1'],
 ['p7','Containers and algorithms','i','vector, array, deque, list, map, unordered_map, set; iterators and invalidation; algorithms; lambdas; std::function','A word-frequency report using only standard containers','containers-and-algorithms'],
 ['p8','Errors and exceptions','a','throw and catch, stack unwinding, noexcept, exception-safety guarantees, std::optional, std::expected (C++23)','A config-file loader that reports errors three different ways','exceptions'],
-['p9','Move semantics','a','Value categories, rvalue references, std::move, perfect forwarding with std::forward, copy elision and return value optimisation','Add move support to your own string class and measure the speed-up'],
+['p9','Move semantics','a','Value categories, rvalue references, std::move, perfect forwarding with std::forward, copy elision and return value optimisation','Add move support to your own string class and measure the speed-up','move-semantics'],
 ['p10','Templates, part 2: generic code','a','Variadic templates, fold expressions, type traits, SFINAE, if constexpr, concepts and requires (C++20), CRTP','A type-safe formatting function'],
 ['p11','Compile-time programming','a','constexpr, consteval, constinit, compile-time tables, template metaprogramming','A lookup table computed entirely at compile time'],
 ['p12','Modern C++: 17, 20 and 23','a','Structured bindings, string_view, span, variant, ranges and views, coroutines, modules, std::format and std::print, deducing this','Rebuild the word-frequency report with ranges and std::print'],
