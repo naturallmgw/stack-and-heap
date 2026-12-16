@@ -1,0 +1,1024 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Lifetimes and exceptions underneath"
+track: k
+num: 9
+module: k9
+meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "C++ runs a lot of code you never call. Globals are built before main and destroyed after it. Every closing brace may hide destructor calls. A throw walks back up the stack, running cleanups in every frame it crosses, and costs nothing at all until it happens. This lesson shows the machinery behind all of that: how globals are initialised and in what order, what a destructor call compiles to, where a thrown object lives, how the unwinder uses tables in the binary to find its way, and why noexcept matters to the library. The project traces a real exception from the throw to the catch."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Code that runs where you didn't write a call
+
+<Fig name="k9-lifetimes" wide caption="Before main, the C library zeroes the globals and runs every dynamic initialiser listed in .init_array; after main returns, exit() runs static destructors and atexit handlers in reverse order. A throw makes two passes up the stack: first a search that only reads the unwind tables to find a matching catch, then a cleanup pass that runs each frame's destructors on the way to it." />
+
+Three ideas carry this lesson:
+
+1. **Lifetimes are scheduled by the compiler.** Every object has a point where it is built and a point where it is destroyed, and the compiler inserts the calls at those points: at a closing brace, at the end of a full expression, before and after `main`.
+2. **Globals are initialised in two stages.** First everything is zero or a constant baked into the binary. Then initialisers that need code run before `main`, in declaration order within a file but in no fixed order across files.
+3. **Exceptions are table-driven.** A `try` block adds nothing to the normal path. The compiler writes tables that describe every frame, and only a `throw` reads them, walking up the stack to find a handler and running the cleanups it passes.
+
+## <span class="sec-tag">The theory</span>Lifetimes and the unwinder
+
+### Static initialisation: zero, constant, dynamic
+
+Every object with static storage duration (globals, namespace-scope variables, `static` members and `static` locals) starts as all zero bytes, because the loader maps `.bss` as zero pages. If its initialiser is a constant expression, the compiler writes the value straight into `.data` or `.rodata` and no code runs: this is **constant initialisation**, and `constexpr` and `constinit` guarantee it. Anything else, like a call to a function or a constructor that isn't `constexpr`, needs **dynamic initialisation**: the compiler emits a function for each file that runs those initialisers in declaration order, and puts a pointer to it in the `.init_array` section. Before `main`, the C library calls every entry in `.init_array`.
+
+Within one file the order is the declaration order. Across files it is whatever order the linker happened to place the objects, which can change when you add a file or reorder the link line. If a global in one file reads a global in another during its initialisation, it may see zero. This is the **static initialisation order fiasco**, and the fix is to make the dependency a function: a `static` local inside a function is built the first time the function runs, so whoever asks first gets a ready object.
+
+### Static locals and the guard
+
+A `static` local is initialised when control first reaches its declaration. GCC guards it with a hidden 8-byte flag. The fast path checks the flag with one load; the slow path calls `__cxa_guard_acquire`, which takes a lock so that two threads arriving together build it once, then runs the initialiser and calls `__cxa_guard_release`. This is the "magic statics" rule from C++11, and it is why a function-local static is the simplest thread-safe singleton.
+
+### Destruction at exit
+
+When an object with a non-trivial destructor finishes dynamic initialisation, the compiler registers its destructor with `__cxa_atexit`. `std::atexit` adds to the same list. When `main` returns, its caller calls `exit()`, which runs the list backwards: the last thing built is the first destroyed, and an `atexit` handler registered between two constructions runs between their destructions. Then come the C stdio flushes, and finally `_exit` hands control back to the kernel. `std::_Exit` and `quick_exit` skip the list.
+
+### What a destructor call compiles to
+
+A destructor is an ordinary function with `this` as its argument. At each closing brace the compiler inserts calls for the objects that scope built, in reverse order of construction. Inside a destructor the order is: the body, then each member's destructor in reverse declaration order, then the bases in reverse order. A temporary dies at the end of the full expression that made it, unless it is bound directly to a `const` reference or an rvalue reference, which extends its life to that reference's scope. Objects with trivial destructors, like `int` or a struct of `int`s, generate no code at all.
+
+There is a second copy of every one of those calls. Each point where an exception could leave a scope gets a **landing pad**: a small block of code, placed away from the normal path, that destroys whatever that scope had built so far and then calls `_Unwind_Resume` to carry on unwinding. The normal path never jumps to it.
+
+### Zero-cost exceptions
+
+GCC and Clang on Linux use the Itanium C++ ABI's exception model, often called zero-cost because a `try` block costs no instructions until something throws. The work is moved into two tables in the binary:
+
+- **`.eh_frame`** describes, for every function, how to undo its stack frame: where the return address is and how to restore the registers it saved. It is the same data a debugger uses to print a backtrace.
+- **`.gcc_except_table`** holds each function's **LSDA** (language-specific data area): for each range of code, which landing pad to jump to and which `catch` types the range is covered by.
+
+A `throw` expression calls `__cxa_allocate_exception` to put the object in its own heap block, then `__cxa_throw`, which calls `_Unwind_RaiseException` in the unwinder library. That runs **two phases**. Phase 1, the search, walks up the frames using `.eh_frame` and asks each frame's **personality routine** (`__gxx_personality_v0` for C++) whether its LSDA has a matching handler. Nothing is changed yet, so if no handler exists anywhere, the program can call `std::terminate` with the whole stack still intact for a debugger to inspect. Phase 2, the cleanup, walks up again from the throw, jumping into each frame's landing pad to run its destructors, until it reaches the frame with the handler and jumps into the `catch` block.
+
+<Callout kind="core">
+
+Nothing about lifetimes is magic. Before main, the C library calls a list of functions the compiler wrote to build your globals; after main, exit() calls their destructors from a list kept in reverse. At every closing brace, the compiler wrote the destructor calls into your code, twice: once on the normal path and once in a landing pad for the exceptional one. A throw allocates the exception on the heap, finds a handler by reading tables in the binary, and then walks the stack a second time, jumping into each landing pad on the way. The cost of all this is paid in file size and in the throw itself, never on the path where nothing goes wrong.
+
+</Callout>
+
+### The price of a throw
+
+Zero-cost means zero on the normal path. A throw is expensive: it allocates, it decodes `.eh_frame` and the LSDA for every frame it crosses (twice), and it calls destructors. A throw can take a few microseconds, against nanoseconds for a return, and the cost grows with the depth of the stack. The tables also add size to the binary, which is why some embedded and game code builds with `-fno-exceptions`. The design is right for errors that are rare. For results that are expected to fail often, a return value like `std::expected` is the better tool.
+
+### noexcept
+
+`noexcept` on a function means an exception that tries to leave it calls `std::terminate` instead of carrying on up the stack. The compiler can then skip writing cleanup entries for calls inside it. The bigger effect is on the library: `std::vector` must keep the strong guarantee when it grows, so it moves the old elements into the new buffer only if the move constructor is `noexcept`; if a move could throw, it copies them instead, so the old buffer stays intact if something fails. A move constructor without `noexcept` can make every regrowth a full copy. Destructors are `noexcept` by default, because throwing during unwinding would leave two exceptions in flight, and that also ends in `std::terminate`.
+
+## <span class="sec-tag">The code</span>Watching lifetimes and throws
+
+Each program prints from constructors, destructors and handlers, so the output shows exactly when the compiler's hidden calls run. Programs 5 and 8 use `_Unwind_Backtrace` from the unwinder library, which walks the stack with the same tables a throw uses.
+
+<Run title="1. Constant and dynamic initialisation" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cmath>
+
+// A global is initialised in one of two ways.
+//  - Constant initialisation: the value is known at compile time, so it is
+//    written straight into the program's data. Nothing runs.
+//  - Dynamic initialisation: the value needs code, so the compiler emits a
+//    function that runs before main. Within one file, these run in the order
+//    the globals are declared.
+// Before any of that, every global is zero-filled.
+
+static int trace(const char* name, int value) {
+    std::printf("  dynamic init: %-8s = %d\n", name, value);
+    return value;
+}
+
+constexpr int  limit  = 64;                      // constant: no code runs
+const double   root2  = 1.4142135623730951;      // constant
+int            uses_b = trace("uses_b", 0) + 1;  // dynamic, but reads b below...
+int            b      = trace("b", 41);          // ...which is still zero then
+double         s      = std::sqrt(2.0);          // dynamic: needs a call (GCC may fold it)
+
+struct Logger {
+    Logger()  { std::puts("  Logger() runs before main"); }
+    ~Logger() { std::puts("  ~Logger() runs after main returns"); }
+};
+Logger logger;                                   // a global with a constructor
+
+int main() {
+    std::puts("main starts");
+    std::printf("  limit = %d, root2 = %.4f, s = %.4f\n", limit, root2, s);
+    std::printf("  b = %d, uses_b = %d (b was still 0 when uses_b was set)\n", b, uses_b);
+    std::puts("main returns");
+    return 0;
+}
+```
+
+```text
+  dynamic init: uses_b   = 0
+  dynamic init: b        = 41
+  Logger() runs before main
+main starts
+  limit = 64, root2 = 1.4142, s = 1.4142
+  b = 41, uses_b = 1 (b was still 0 when uses_b was set)
+main returns
+  ~Logger() runs after main returns
+```
+
+</Run>
+
+`limit` and `root2` are constants, so their values are in the binary and no code runs for them. `uses_b`, `b` and the `Logger` need code, and that code runs before `main` in declaration order. `uses_b` is set before `b`, so it reads the zero that every global starts as. Nothing warns about this, and across two files the order wouldn't even be fixed. `~Logger()` runs after `main` returns.
+
+<Run title="2. Static locals and the exit list" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+
+// A static local is built the first time control passes through its
+// declaration, not before main. GCC guards it with a hidden flag (and a lock,
+// so two threads can't both build it), and registers its destructor to run at
+// exit. Static objects are destroyed in the reverse order they were built.
+
+struct Noisy {
+    const char* name;
+    explicit Noisy(const char* n) : name(n) { std::printf("  build   %s\n", name); }
+    ~Noisy() { std::printf("  destroy %s\n", name); }
+};
+
+Noisy global_a("global_a");                 // built before main
+
+Noisy& settings() {
+    static Noisy s("settings (static local)"); // built on the first call only
+    return s;
+}
+Noisy& logger() {
+    static Noisy l("logger (static local)");
+    return l;
+}
+
+void goodbye() { std::puts("  atexit handler runs"); }
+
+int main() {
+    std::puts("main starts");
+    std::atexit(goodbye);              // registered after global_a was built
+    std::puts("first call to logger():");
+    logger();
+    std::puts("first call to settings():");
+    settings();
+    std::puts("second call to settings(): (nothing is built)");
+    settings();
+    std::puts("main returns, then exit() runs the cleanup list backwards:");
+    return 0;
+}
+```
+
+```text
+  build   global_a
+main starts
+first call to logger():
+  build   logger (static local)
+first call to settings():
+  build   settings (static local)
+second call to settings(): (nothing is built)
+main returns, then exit() runs the cleanup list backwards:
+  destroy settings (static local)
+  destroy logger (static local)
+  atexit handler runs
+  destroy global_a
+```
+
+</Run>
+
+The static locals are built when their functions are first called, `logger` before `settings`, and a second call builds nothing. At exit the list runs backwards: `settings`, then `logger`, then the `atexit` handler, which was registered after `global_a` was built and before either static local was, then `global_a`.
+
+<Run title="3. Where destructor calls go" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// A destructor runs at the closing brace of the scope that owns the object.
+// The compiler inserts the calls: locals in reverse order of construction,
+// then, inside each object, its own body, then its members in reverse
+// declaration order, then its base classes.
+
+struct Tag {
+    const char* name;
+    explicit Tag(const char* n) : name(n) { std::printf("  + %s\n", name); }
+    ~Tag() { std::printf("  - %s\n", name); }
+};
+
+struct Base {
+    Tag b{"Base::b"};
+    Base() { std::puts("  Base() body"); }
+    ~Base() { std::puts("  ~Base() body"); }
+};
+
+struct Widget : Base {
+    Tag first{"Widget::first"};
+    Tag second{"Widget::second"};
+    Widget() { std::puts("  Widget() body"); }
+    ~Widget() { std::puts("  ~Widget() body"); }
+};
+
+Tag make(const char* n) { return Tag(n); }
+
+int main() {
+    std::puts("one Widget:");
+    {
+        Widget w;
+        std::puts("  ...in scope...");
+    }
+    std::puts("\nlocals die in reverse order:");
+    {
+        Tag x("x"), y("y"), z("z");
+    }
+    std::puts("\na temporary dies at the end of its full expression:");
+    {
+        std::printf("  using %s\n", make("temp").name);
+        std::puts("  next statement");
+    }
+    std::puts("\nbinding it to a const reference extends its life to the scope:");
+    {
+        const Tag& kept = make("kept");
+        std::printf("  still alive: %s\n", kept.name);
+    }
+    return 0;
+}
+```
+
+```text
+one Widget:
+  + Base::b
+  Base() body
+  + Widget::first
+  + Widget::second
+  Widget() body
+  ...in scope...
+  ~Widget() body
+  - Widget::second
+  - Widget::first
+  ~Base() body
+  - Base::b
+
+locals die in reverse order:
+  + x
+  + y
+  + z
+  - z
+  - y
+  - x
+
+a temporary dies at the end of its full expression:
+  + temp
+  using temp
+  - temp
+  next statement
+
+binding it to a const reference extends its life to the scope:
+  + kept
+  still alive: kept
+  - kept
+```
+
+</Run>
+
+A `Widget` is built from the outside in: its base's members, the base's constructor body, then its own members in declaration order, then its own body. Destruction is the exact mirror. Locals die in reverse order. The temporary from `make("temp")` dies at the semicolon, before the next statement runs, while `kept` lives to the end of its scope because a `const` reference is bound to it.
+
+<Run title="4. Stack unwinding" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <stdexcept>
+
+// When an exception is thrown, the runtime walks back up the stack one frame
+// at a time. In each frame it runs the destructors of the objects that are
+// alive at that point, then moves on, until it reaches a frame with a
+// matching catch. This is stack unwinding.
+
+struct Guard {
+    const char* name;
+    explicit Guard(const char* n) : name(n) { std::printf("  enter %s\n", name); }
+    ~Guard() { std::printf("  leave %s (destructor)\n", name); }
+};
+
+[[gnu::noinline]] void parse(int depth) {
+    Guard g("parse");
+    if (depth == 3) throw std::runtime_error("bad token on line 3");
+    std::puts("  parse finished normally");   // never printed
+}
+
+[[gnu::noinline]] void load() {
+    Guard g("load");
+    Guard buffer("load's buffer");
+    parse(3);
+    std::puts("  load finished normally");    // never printed
+}
+
+[[gnu::noinline]] void run() {
+    Guard g("run");
+    try {
+        load();
+    } catch (const std::logic_error& e) {     // wrong type: not this handler
+        std::printf("  run caught a logic_error: %s\n", e.what());
+    }
+    std::puts("  run finished normally");     // never printed
+}
+
+int main() {
+    try {
+        run();
+    } catch (const std::exception& e) {       // runtime_error is-an exception
+        std::printf("main caught: %s\n", e.what());
+    }
+
+    std::puts("\nrethrowing keeps the same exception object:");
+    const void* first_seen = nullptr;
+    try {
+        try {
+            throw std::runtime_error("disk full");
+        } catch (const std::exception& e) {
+            first_seen = &e;
+            std::printf("  inner handler sees '%s', rethrows\n", e.what());
+            throw;                            // not 'throw e;', which would copy and slice
+        }
+    } catch (const std::exception& e) {
+        std::printf("  outer handler sees '%s', same object: %s\n", e.what(),
+                    (const void*)&e == first_seen ? "yes" : "no");
+    }
+    return 0;
+}
+```
+
+```text
+  enter run
+  enter load
+  enter load's buffer
+  enter parse
+  leave parse (destructor)
+  leave load's buffer (destructor)
+  leave load (destructor)
+  leave run (destructor)
+main caught: bad token on line 3
+
+rethrowing keeps the same exception object:
+  inner handler sees 'disk full', rethrows
+  outer handler sees 'disk full', same object: yes
+```
+
+</Run>
+
+`parse` throws three calls below the handler. Each frame's guards are destroyed on the way up, innermost first, and none of the "finished normally" lines run. The `catch (const std::logic_error&)` in `run` doesn't match a `runtime_error`, so the search goes on past it to `main`. The second part shows that `throw;` rethrows the same object: the handler further out sees the very same address. `throw e;` would copy `e` as its static type and lose the derived part.
+
+<Run title="5. The unwind tables, read without a throw" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <initializer_list>
+#include <unwind.h>
+
+// Zero-cost exceptions: a try block adds no instructions to the normal path.
+// Instead, the compiler writes tables into the binary (.eh_frame says how to
+// undo each function's stack frame; .gcc_except_table says which code ranges
+// have destructors to run or handlers to try). Only a throw reads them.
+//
+// _Unwind_Backtrace walks the stack with exactly the same tables a throw
+// uses. Here it counts frames from deeper and deeper calls.
+
+static _Unwind_Reason_Code count_frame(_Unwind_Context*, void* arg) {
+    ++*static_cast<int*>(arg);
+    return _URC_NO_REASON;           // keep walking
+}
+
+static int frames_now() {
+    int n = 0;
+    _Unwind_Backtrace(count_frame, &n);
+    return n;
+}
+
+[[gnu::noinline]] int dive(int depth) {
+    if (depth == 0) return frames_now();
+    int r = dive(depth - 1);
+    asm volatile("" ::: "memory");    // keep the call from becoming a loop
+    return r;
+}
+
+[[gnu::noinline]] int checked(int x) {
+    try {                             // costs nothing unless something throws
+        if (x < 0) throw x;
+        return x * 2;
+    } catch (int) {
+        return -1;
+    }
+}
+
+int main() {
+    int base = dive(0);
+    std::printf("frames found from dive(0): baseline\n");
+    for (int d : {1, 5, 20}) {
+        int n = dive(d);
+        std::printf("frames found from dive(%2d): baseline + %d\n", d, n - base);
+    }
+    std::printf("\nchecked(21) = %d, checked(-1) = %d\n", checked(21), checked(-1));
+    std::puts("each extra frame was found by reading the unwind tables, as a throw would");
+    return 0;
+}
+```
+
+```text
+frames found from dive(0): baseline
+frames found from dive( 1): baseline + 1
+frames found from dive( 5): baseline + 5
+frames found from dive(20): baseline + 20
+
+checked(21) = 42, checked(-1) = -1
+each extra frame was found by reading the unwind tables, as a throw would
+```
+
+</Run>
+
+`_Unwind_Backtrace` steps from frame to frame using `.eh_frame`, exactly as phase 1 of a throw does, and each extra level of recursion adds one frame to the count. `checked` has a `try` block, and on the normal path it costs nothing: open the program in Compiler Explorer and you'll see the `x * 2` path with no extra instructions, while the code that throws and catches has been moved out of the way, into a separate `.cold` part of the function.
+
+<Run title="6. noexcept: what the library does with it" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+// noexcept is a promise the compiler and the library both use.
+//  - If an exception tries to leave a noexcept function, the unwinder finds no
+//    way out and calls std::terminate. No handler further up gets a chance.
+//  - std::vector moves its elements when it grows only if the move
+//    constructor is noexcept; otherwise it copies them, so that a throw
+//    half-way can't leave the old buffer half-moved.
+
+struct Moves {                         // move is noexcept
+    int id;
+    explicit Moves(int i) : id(i) {}
+    Moves(const Moves& o) : id(o.id) { ++copies; }
+    Moves(Moves&& o) noexcept : id(o.id) { ++moves; }
+    static inline int copies = 0, moves = 0;
+};
+
+struct MaybeThrows {                   // move might throw (no noexcept)
+    int id;
+    explicit MaybeThrows(int i) : id(i) {}
+    MaybeThrows(const MaybeThrows& o) : id(o.id) { ++copies; }
+    MaybeThrows(MaybeThrows&& o) : id(o.id) { ++moves; }
+    static inline int copies = 0, moves = 0;
+};
+
+template <class T> void grow(const char* name) {
+    std::vector<T> v;
+    v.reserve(1);
+    for (int i = 0; i < 5; ++i) v.emplace_back(i);   // capacity 1, 2, 4, 8: relocates 1 + 2 + 4
+    std::printf("%-12s on regrowth: %d copies, %d moves\n", name, T::copies, T::moves);
+}
+
+void promise_kept() noexcept { std::puts("promise_kept() returns normally"); }
+
+[[gnu::noinline]] void parse_config() {   // an ordinary function that throws
+    throw std::runtime_error("bad config");
+}
+void promise_broken() noexcept {          // ...called from one that promised not to
+    parse_config();
+}
+
+int main() {
+    grow<Moves>("Moves");
+    grow<MaybeThrows>("MaybeThrows");
+    std::printf("\nnoexcept(promise_kept()) = %s\n\n", noexcept(promise_kept()) ? "true" : "false");
+
+    std::set_terminate([] {
+        std::puts("std::terminate was called: the catch below never ran");
+        std::fflush(stdout);
+        std::_Exit(0);                     // end the demo cleanly
+    });
+    promise_kept();
+    try {
+        promise_broken();
+    } catch (const std::exception& e) {
+        std::printf("caught %s\n", e.what());
+    }
+    std::puts("not reached");
+    return 0;
+}
+```
+
+```text
+Moves        on regrowth: 0 copies, 7 moves
+MaybeThrows  on regrowth: 7 copies, 0 moves
+
+noexcept(promise_kept()) = true
+
+promise_kept() returns normally
+std::terminate was called: the catch below never ran
+```
+
+</Run>
+
+Both types grow from capacity 1 to 8, relocating 1, 2 and 4 elements. `Moves` has a `noexcept` move constructor, so `vector` moves all 7. `MaybeThrows` doesn't, so `vector` copies all 7 to keep the strong guarantee. Then `parse_config` throws inside `promise_broken`, which promised `noexcept`: the unwinder reaches the noexcept boundary, calls `std::terminate`, and the `catch` in `main` never runs. The terminate handler here only prints and exits so the demo can finish.
+
+<Run title="7. Where the exception object lives" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <exception>
+#include <stdexcept>
+#include <cstdint>
+
+// Where does a thrown object live? Not on the stack being unwound: that is
+// being torn down. throw calls __cxa_allocate_exception, which puts the object
+// in its own heap block (with an emergency pool if malloc fails), then
+// __cxa_throw starts the unwinder. The object lives until the last handler or
+// exception_ptr that refers to it is done.
+
+struct Error {
+    int code;
+    explicit Error(int c) : code(c) { std::printf("  Error(%d) built\n", code); }
+    Error(const Error& o) : code(o.code) { std::printf("  Error(%d) copied\n", code); }
+    ~Error() { std::printf("  Error(%d) destroyed\n", code); }
+};
+
+static bool on_stack(const void* p) {
+    int marker;                                   // somewhere on this thread's stack
+    auto a = reinterpret_cast<std::uintptr_t>(p), b = reinterpret_cast<std::uintptr_t>(&marker);
+    auto d = a > b ? a - b : b - a;
+    return d < (1u << 20);                        // within a megabyte of it
+}
+
+int main() {
+    std::puts("catch by reference:");
+    try {
+        throw Error(1);                           // built directly in the exception block
+    } catch (const Error& e) {
+        std::printf("  handler: code %d, object on the stack? %s\n", e.code, on_stack(&e) ? "yes" : "no");
+    }                                             // destroyed when the handler ends
+
+    std::puts("\ncatch by value (makes a copy):");
+    try {
+        throw Error(2);
+    } catch (Error e) {
+        std::printf("  handler: code %d, this copy on the stack? %s\n", e.code, on_stack(&e) ? "yes" : "no");
+    }
+
+    std::puts("\nexception_ptr keeps the object alive after the handler:");
+    std::exception_ptr saved;
+    try {
+        throw Error(3);
+    } catch (...) {
+        saved = std::current_exception();         // a reference count, not a copy
+        std::puts("  handler ends");
+    }
+    std::puts("  ...later, maybe on another thread...");
+    try {
+        std::rethrow_exception(saved);
+    } catch (const Error& e) {
+        std::printf("  rethrown: code %d\n", e.code);
+    }
+    saved = nullptr;                              // last reference gone
+    std::puts("done");
+    return 0;
+}
+```
+
+```text
+catch by reference:
+  Error(1) built
+  handler: code 1, object on the stack? no
+  Error(1) destroyed
+
+catch by value (makes a copy):
+  Error(2) built
+  Error(2) copied
+  handler: code 2, this copy on the stack? yes
+  Error(2) destroyed
+  Error(2) destroyed
+
+exception_ptr keeps the object alive after the handler:
+  Error(3) built
+  handler ends
+  ...later, maybe on another thread...
+  rethrown: code 3
+  Error(3) destroyed
+done
+```
+
+</Run>
+
+The thrown `Error` is built once, directly in a heap block from `__cxa_allocate_exception`, not on the stack, and a handler that catches by reference sees that block. Catching by value makes a copy on the handler's stack, so there are two objects and two destructions. `std::current_exception` returns an `exception_ptr` that holds a reference count on the block, so the object outlives its handler and can be rethrown later, even on another thread; it is destroyed when the last `exception_ptr` lets go.
+
+## <span class="sec-tag">Build it</span>Trace an exception from throw to catch
+
+The project asks you to trace an exception from the throw to the catch. This program does it from inside: every function holds a `Frame` tracer, the throw site counts the frames the unwinder will cross, and each destructor reports whether it ran because its function returned or because an exception was passing through.
+
+<Run title="Tracing three orders through a pricing pipeline" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <unwind.h>
+
+// Project: trace an exception from throw to catch.
+// Every function holds a Frame. Its destructor can tell whether it is running
+// because the function returned or because an exception is passing through
+// (std::uncaught_exceptions() is higher than when the Frame was built).
+// At the throw, _Unwind_Backtrace counts the frames the unwinder will cross.
+
+static int depth = 0;
+static int frames_at_try = 0;
+
+static _Unwind_Reason_Code count(_Unwind_Context*, void* n) { ++*static_cast<int*>(n); return _URC_NO_REASON; }
+static int stack_frames() { int n = 0; _Unwind_Backtrace(count, &n); return n; }
+
+struct Frame {
+    const char* name;
+    int pending;
+    explicit Frame(const char* n) : name(n), pending(std::uncaught_exceptions()) {
+        std::printf("%*s-> %s\n", 2 * depth++, "", name);
+    }
+    ~Frame() {
+        bool unwinding = std::uncaught_exceptions() > pending;
+        std::printf("%*s<- %s (%s)\n", 2 * --depth, "", name, unwinding ? "unwound" : "returned");
+    }
+};
+
+struct TaxError : std::runtime_error {
+    std::string region;
+    explicit TaxError(const std::string& r) : std::runtime_error("no tax rate"), region(r) {}
+};
+
+[[gnu::noinline]] double lookup_tax(const char* region) {
+    Frame f("lookup_tax");
+    if (std::strcmp(region, "BD") == 0) return 0.15;
+    if (std::strcmp(region, "DE") == 0) return 0.19;
+    int crossing = stack_frames() - frames_at_try;
+    std::printf("%*sthrow TaxError: the unwinder will cross %d frames to reach the handler\n",
+                2 * depth, "", crossing);
+    throw TaxError(region);
+}
+
+[[gnu::noinline]] double price_item(double net, const char* region) {
+    Frame f("price_item");
+    double gross = net * (1 + lookup_tax(region));
+    return gross;
+}
+
+[[gnu::noinline]] double validate(double net, const char* region) {
+    Frame f("validate");
+    if (net <= 0) throw std::invalid_argument("price must be positive");
+    return price_item(net, region);
+}
+
+[[gnu::noinline]] double load_order(double net, const char* region) {
+    Frame f("load_order");
+    std::string note = std::string("order for ") + region;   // destroyed during unwinding too
+    return validate(net, region);
+}
+
+static void place(double net, const char* region) {
+    std::printf("\nplace(%.0f, %s):\n", net, region);
+    frames_at_try = stack_frames();
+    try {
+        double total = load_order(net, region);
+        std::printf("total %.2f\n", total);
+    } catch (const TaxError& e) {                  // most specific handler first
+        std::printf("caught TaxError: %s for region %s\n", e.what(), e.region.c_str());
+    } catch (const std::exception& e) {
+        std::printf("caught %s\n", e.what());
+    }
+}
+
+int main() {
+    place(100, "BD");
+    place(100, "XX");
+    place(-5, "DE");
+    return 0;
+}
+```
+
+```text
+
+place(100, BD):
+-> load_order
+  -> validate
+    -> price_item
+      -> lookup_tax
+      <- lookup_tax (returned)
+    <- price_item (returned)
+  <- validate (returned)
+<- load_order (returned)
+total 115.00
+
+place(100, XX):
+-> load_order
+  -> validate
+    -> price_item
+      -> lookup_tax
+        throw TaxError: the unwinder will cross 4 frames to reach the handler
+      <- lookup_tax (unwound)
+    <- price_item (unwound)
+  <- validate (unwound)
+<- load_order (unwound)
+caught TaxError: no tax rate for region XX
+
+place(-5, DE):
+-> load_order
+  -> validate
+  <- validate (unwound)
+<- load_order (unwound)
+caught price must be positive
+```
+
+</Run>
+
+Things to notice:
+
+- For region BD every frame returns. For XX, `lookup_tax` throws and the four frames between it and the handler are unwound in order, innermost first. The count of 4 came from the unwind tables at the throw site, before any unwinding began.
+- `std::uncaught_exceptions()` is the number of exceptions currently in flight. A destructor that sees it higher than when its object was built knows it is running inside phase 2. This is how scope guards that act only on failure work, and you'll build one in exercise 2.
+- `load_order`'s `std::string note` was destroyed during the unwind as well. Its landing pad called `~basic_string` and then `_Unwind_Resume`; no line of your code asked for that.
+- The third order fails in `validate` with a different type. The `TaxError` handler doesn't match `invalid_argument`, so the second handler takes it. Handlers are tried in order, which is why the most specific one goes first.
+
+To watch the same thing in a debugger on your own computer, build with `g++ -g -O0` and run under GDB. `catch throw` stops at `__cxa_throw` with the whole stack still in place, and `bt` shows it. `catch catch` stops when a handler is entered. `info frame` shows what each frame saved. To see the tables themselves, `readelf --debug-dump=frames` prints `.eh_frame`, and in an `-O0` build `objdump -d` shows the landing pads after each function's `ret`, ending in calls to `_Unwind_Resume`.
+
+## Check yourself
+
+<Quiz q={[
+  {q: "Global a in file one.cpp is initialised by calling a function that reads global b in two.cpp. Both need dynamic initialisation. What value of b does a's initialiser see?", o: ["Always b's initialised value", "Always zero", "Either, depending on the order the linker placed the two files", "It is a compile error"], a: 2, w: "Within one file, dynamic initialisation follows declaration order. Across files the order is unspecified, so a may see b's final value or the zero that every global starts as. Making b a function-local static fixes it."},
+  {q: "What does a try block cost when no exception is thrown, with GCC on Linux?", o: ["A setjmp call on entry", "Nothing on the normal path: the cost is in tables in the binary and in the throw itself", "One branch per statement inside it", "A heap allocation"], a: 1, w: "The zero-cost model puts the cleanup and handler information in .eh_frame and .gcc_except_table. The normal path has no extra instructions; only a throw reads the tables."},
+  {q: "Why does a throw make two passes up the stack?", o: ["The first pass runs destructors and the second finds the handler", "The first pass finds a handler without changing anything; the second runs each frame's cleanups on the way to it", "One pass is for C frames and one for C++ frames", "It doesn't: it makes one pass"], a: 1, w: "Phase 1 searches using the tables only. If no handler exists, std::terminate can be called with the stack untouched, which helps debugging. Phase 2 then unwinds, jumping into each landing pad."},
+  {q: "A type's move constructor is not marked noexcept. What does std::vector do when it grows?", o: ["Moves the elements anyway", "Copies the elements, so a throw can't leave the old buffer half-moved", "Refuses to compile", "Calls std::terminate if a move throws"], a: 1, w: "vector gives the strong guarantee on growth. It uses std::move_if_noexcept, which moves only when the move can't throw, and copies otherwise."},
+  {q: "Where does the object created by throw MyError() live while handlers run?", o: ["In the frame of the function that threw", "In the frame of the handler", "In a separate heap block from __cxa_allocate_exception, freed when the last handler or exception_ptr is done", "In a static buffer shared by all exceptions"], a: 2, w: "The thrower's frame is about to be torn down, so the object is allocated separately. A catch by reference refers to that block; catch by value copies it onto the handler's stack."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fix an initialisation order bug
+
+A global `timeout_ms` is computed from another global, `raw_seconds`, which is loaded by a function call. Declare `timeout_ms` first, show that it comes out as 0, then fix it so the order of the globals no longer matters.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Construct on first use" lang="cpp">
+
+```cpp
+#include <cstdio>
+
+// The bug: 'timeout' is built from 'config_seconds', but it is declared first,
+// so its initialiser runs while config_seconds is still zero. In one file the
+// order is the declaration order. Across files the order is unspecified, which
+// is the "static initialisation order fiasco".
+
+static int load_seconds() { std::puts("  loading config"); return 30; }
+
+namespace broken {
+    extern int raw_seconds;
+    int timeout_ms = raw_seconds * 1000;        // runs first: raw_seconds is still 0
+    int raw_seconds = load_seconds();           // runs second
+}
+
+// The fix: construct on first use. A function-local static is built the first
+// time the function runs, so whoever asks first gets a ready value, whatever
+// order the globals run in. GCC also makes the first call thread-safe.
+namespace fixed {
+    int& raw_seconds() {
+        static int s = load_seconds();
+        return s;
+    }
+    int timeout_ms = raw_seconds() * 1000;      // asks for it, so it gets built now
+}
+
+int main() {
+    std::printf("broken: raw_seconds = %d, timeout_ms = %d\n", broken::raw_seconds, broken::timeout_ms);
+    std::printf("fixed:  raw_seconds = %d, timeout_ms = %d\n", fixed::raw_seconds(), fixed::timeout_ms);
+    return 0;
+}
+```
+
+```text
+  loading config
+  loading config
+broken: raw_seconds = 30, timeout_ms = 0
+fixed:  raw_seconds = 30, timeout_ms = 30000
+```
+
+</Run>
+
+In the broken version the initialisers run in declaration order, so `timeout_ms` reads `raw_seconds` while it still holds the zero every global starts with. The fix turns `raw_seconds` into a function with a `static` local: the first caller, whoever it is, causes it to be built, and every caller gets the finished value. "loading config" prints twice because the two namespaces each load their own copy. The same pattern fixes the cross-file case, where you can't control the order at all.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Scope guards
+
+Write `ScopeExit`, which runs a function when its scope ends however it ends and can be dismissed, and `ScopeFail`, which runs a function only when an exception is leaving the scope. Use them in a `transfer` function that locks, debits and credits, so a failure part-way rolls back the debit and always unlocks.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="ScopeExit and ScopeFail" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <exception>
+#include <stdexcept>
+#include <utility>
+
+// A scope guard runs a function when the scope ends, however it ends.
+// on_fail only runs when an exception is leaving the scope, using the same
+// uncaught_exceptions() test as the project.
+
+template <class F> class ScopeExit {
+    F fn;
+    bool active = true;
+public:
+    explicit ScopeExit(F f) : fn(std::move(f)) {}
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ~ScopeExit() { if (active) fn(); }
+    void dismiss() noexcept { active = false; }
+};
+
+template <class F> class ScopeFail {
+    F fn;
+    int pending = std::uncaught_exceptions();
+public:
+    explicit ScopeFail(F f) : fn(std::move(f)) {}
+    ScopeFail(const ScopeFail&) = delete;
+    ScopeFail& operator=(const ScopeFail&) = delete;
+    ~ScopeFail() { if (std::uncaught_exceptions() > pending) fn(); }
+};
+
+static void transfer(int amount, bool fail_midway) {
+    std::printf("transfer(%d)%s:\n", amount, fail_midway ? ", failing midway" : "");
+    std::puts("  lock accounts");
+    ScopeExit unlock([] { std::puts("  unlock accounts"); });   // always
+
+    std::puts("  debit source");
+    ScopeFail undo_debit([] { std::puts("  roll back the debit"); });   // only on failure
+
+    if (fail_midway) throw std::runtime_error("credit failed");
+    std::puts("  credit destination");
+}
+
+int main() {
+    transfer(50, false);
+    try {
+        transfer(80, true);
+    } catch (const std::exception& e) {
+        std::printf("caught: %s\n", e.what());
+    }
+
+    std::puts("\ndismiss() cancels a guard:");
+    {
+        ScopeExit cleanup([] { std::puts("  delete the temp file"); });
+        std::puts("  keep the file after all");
+        cleanup.dismiss();
+    }
+    std::puts("  (nothing deleted)");
+    return 0;
+}
+```
+
+```text
+transfer(50):
+  lock accounts
+  debit source
+  credit destination
+  unlock accounts
+transfer(80), failing midway:
+  lock accounts
+  debit source
+  roll back the debit
+  unlock accounts
+caught: credit failed
+
+dismiss() cancels a guard:
+  keep the file after all
+  (nothing deleted)
+```
+
+</Run>
+
+Both guards are destructors placed where the compiler will call them on both paths: at the closing brace, and in the landing pad if an exception passes. `ScopeFail` remembers `std::uncaught_exceptions()` when it is built and compares it in its destructor, so it fires only during an unwind that started after it. On success the debit stays; on failure it is rolled back before the unlock, because the guards are destroyed in reverse order of construction.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>The strong guarantee
+
+Write two assignment functions for a `Team` that holds a `vector<Name>`, where copying a `Name` can throw. The first copies element by element into the existing members. The second gives the strong guarantee: if it fails, the team is unchanged. Make the third copy throw and print the team after each attempt.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Copy, then swap" lang="cpp">
+
+```cpp
+#include <cstdio>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+// A Name whose copy throws once copies_left runs out, to simulate running out of memory.
+struct Name {
+    char text[16];
+    static inline int copies_left = 1000;
+    explicit Name(const char* s) { std::snprintf(text, sizeof text, "%s", s); }
+    Name(const Name& o) {
+        if (copies_left-- == 0) throw std::runtime_error("out of memory");
+        std::snprintf(text, sizeof text, "%s", o.text);
+    }
+    Name& operator=(const Name& o) {
+        if (copies_left-- == 0) throw std::runtime_error("out of memory");
+        std::snprintf(text, sizeof text, "%s", o.text);
+        return *this;
+    }
+};
+
+struct Team {
+    std::vector<Name> members;
+
+    // Basic guarantee only: copies element by element into *this, so a throw
+    // part-way leaves a mix of old and new members.
+    void assign_naive(const Team& other) {
+        members.resize(other.members.size(), Name("?"));
+        for (std::size_t i = 0; i < other.members.size(); ++i)
+            members[i] = other.members[i];
+    }
+
+    // Strong guarantee: do everything that can throw on a copy first, then
+    // swap, which can't throw. Either all of it happens or none of it does.
+    void assign_strong(const Team& other) {
+        std::vector<Name> copy = other.members;    // may throw: *this untouched
+        members.swap(copy);                        // noexcept
+    }                                              // old members destroyed here
+
+    void show(const char* label) const {
+        std::printf("  %-22s", label);
+        for (const Name& n : members) std::printf(" %s", n.text);
+        std::puts("");
+    }
+};
+
+static Team make(std::initializer_list<const char*> names) {
+    Team t;
+    for (const char* n : names) t.members.emplace_back(n);
+    return t;
+}
+
+int main() {
+    const Team red = make({"Ana", "Ben", "Cy", "Dee"});
+    const Team blue = make({"Eli", "Fay", "Gus", "Hal"});
+
+    for (int strong = 0; strong < 2; ++strong) {
+        Team t = blue;
+        std::puts(strong ? "assign_strong:" : "assign_naive:");
+        t.show("before");
+        Name::copies_left = 2;                     // the third copy will fail
+        try {
+            strong ? t.assign_strong(red) : t.assign_naive(red);
+        } catch (const std::exception& e) {
+            std::printf("  threw: %s\n", e.what());
+        }
+        Name::copies_left = 1000;
+        t.show("after the failed copy");
+    }
+    return 0;
+}
+```
+
+```text
+assign_naive:
+  before                 Eli Fay Gus Hal
+  threw: out of memory
+  after the failed copy  Ana Ben Gus Hal
+assign_strong:
+  before                 Eli Fay Gus Hal
+  threw: out of memory
+  after the failed copy  Eli Fay Gus Hal
+```
+
+</Run>
+
+The naive version had already overwritten two members when the third copy threw, so the team is left half old and half new: the basic guarantee, where nothing leaks but the value is unspecified. The strong version does everything that can throw on a separate copy, then swaps it in with an operation that can't throw, so a failure leaves `*this` exactly as it was. The old members are destroyed when the copy goes out of scope. This is the same reasoning that makes `vector` insist on `noexcept` moves.
+
+</details>
+
+</div>

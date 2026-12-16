@@ -286,7 +286,7 @@ function runner(el){
   blocks[0].after(bar);
   const [rb,eb,xb]=$$('button',bar),st=$('.rs',bar),ce=$('.ce',bar);
   const flags=()=>`${cfg.std} -O2 -Wall -Wextra ${el.dataset.flags||''}${cfg.lang==='c'?' -lm':''}`.trim();
-  const src=()=>(codeEl.innerText??codeEl.textContent).replace(/ /g,' ');
+  const src=()=>{const t=codeEl.innerText;return(t&&t.trim()?t:codeEl.textContent).replace(/ /g,' ')};
   const link=()=>{const state={sessions:[{id:1,language:cfg.lang,source:src(),compilers:[{id:cfg.id,options:flags()}],executors:[{compiler:{id:cfg.id,options:flags(),libs:[]},stdin:el.dataset.stdin||''}]}]};
     ce.href='https://godbolt.org/clientstate/'+btoa(unescape(encodeURIComponent(JSON.stringify(state))));};
   ce.addEventListener('mousedown',link);ce.addEventListener('focus',link);link();

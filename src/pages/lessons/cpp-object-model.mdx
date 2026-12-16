@@ -198,7 +198,7 @@ AsBase still works as a comparator: 3 < 5 is true
 
 </Run>
 
-As a member, the empty `Less` costs a byte and then 7 bytes of padding before the `long`. As a base it costs nothing. `[[no_unique_address]]` gets the same result for a member. The same trick keeps `unique_ptr` with a captureless lambda deleter at 8 bytes, while a function-pointer deleter has to be stored, which doubles it.
+As a member, the empty `Less` costs a byte and then 7 bytes of padding before the pointer. As a base it costs nothing. `[[no_unique_address]]` gets the same result for a member. The same trick keeps `unique_ptr` with a captureless lambda deleter at 8 bytes, while a function-pointer deleter has to be stored, which doubles it.
 
 <Run title="3. The vptr and a virtual call done by hand" lang="cpp">
 
