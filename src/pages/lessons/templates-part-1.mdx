@@ -1,0 +1,826 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Templates, part 1"
+track: p
+num: 6
+module: p6
+meta: C++ · Intermediate · about 90 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "You've written a stack of ints, then wanted a stack of strings and copied the whole thing. In C the usual fixes are void pointers, which throw type checking away, or macros, which are hard to read and debug. C++ templates let you write the code once with the type left as a parameter, and the compiler writes a correct, fully type-checked version for every type you use. This lesson covers function and class templates, how the compiler deduces the types, specialisation, and templates that take numbers instead of types, and ends with a generic fixed-size ring buffer."
+next:
+  href: lessons/core-memory/
+  label: "Next: memory layout of a running program"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A template is a pattern, not a function
+
+<Fig name="p6-templates" wide caption="A function template is a pattern with the type left open. Each call with a new type makes the compiler write a fresh function, called an instantiation, with T filled in. A template can also take a value, such as a size, so RingBuffer<double, 8> and RingBuffer<Reading, 4> are two different types with their sizes fixed at compile time." />
+
+Three ideas carry this lesson:
+
+1. **The compiler writes the code for you.** A template isn't code that runs. It's a recipe. When you call `largest(3, 9)`, the compiler works out that `T` is `int` and writes `int largest(int, int)` from the recipe, exactly as if you'd typed it. Call it with `double` and you get a second function. Each one is checked and optimised like ordinary code.
+2. **The type is part of the contract.** A template asks things of its type: `largest` needs `<` to work on `T`, and nothing else. If you call it with a type that lacks `<`, the error comes at compile time, not as a crash at run time. That's the big difference from `void *` in C.
+3. **You can give special cases.** When one type needs different code, such as `bool`, or any pointer, you write a *specialisation* and the compiler picks it over the general recipe. And templates can take numbers too, so a buffer's size can be part of its type.
+
+## <span class="sec-tag">The theory</span>How templates work
+
+### Function templates
+
+```cpp
+template <typename T>
+T largest(T a, T b) { return a < b ? b : a; }
+```
+
+`template <typename T>` introduces a *template parameter* named `T`. (`class T` means exactly the same thing; `typename` reads better.) Calling `largest(3, 9)` makes the compiler *deduce* `T = int` from the arguments and *instantiate* the template. You can also name the type yourself: `largest<double>(3, 2.5)` converts `3` to `double` first.
+
+### Deduction rules worth knowing
+
+Deduction matches each argument against its parameter, and every match must agree:
+
+- `largest(3, 2.5)` fails: the first argument says `int`, the second `double`, and the compiler won't pick one for you. Fix it with `largest<double>(3, 2.5)`, or give the template two parameters.
+- For a by-value parameter `T`, top-level `const` and references are dropped, and arrays and functions decay to pointers. Passing a `const int` deduces `int`.
+- For a `const T&` parameter, `T` is the type without the `const`, and arrays don't decay.
+- No conversions happen during deduction. A `char` argument deduces `char`, never `int`.
+
+With two type parameters, `auto` lets the compiler work out the return type: `template <typename A, typename B> auto add(A a, B b) { return a + b; }`.
+
+### Class templates
+
+```cpp
+template <typename T>
+class Stack {
+public:
+    void push(const T &x) { items_.push_back(x); }
+    T pop();
+private:
+    std::vector<T> items_;
+};
+```
+
+`Stack` alone isn't a type; `Stack<int>` and `Stack<std::string>` are, and they're unrelated types. Members defined outside the class repeat the template header: `template <typename T> T Stack<T>::pop() { … }`. Since C++17, *class template argument deduction* (CTAD) lets you write `std::pair p(1, 2.5);` and the compiler deduces `std::pair<int, double>` from the constructor.
+
+Only the member functions you actually call get instantiated. A `Stack<T>` with a `print()` that uses `<<` still works for a `T` that can't be printed, as long as you never call `print()`.
+
+### Specialisation
+
+A *full specialisation* replaces the template for one exact set of arguments:
+
+```cpp
+template <typename T> struct Describe        { static const char *name() { return "something"; } };
+template <>           struct Describe<bool>  { static const char *name() { return "a yes or no"; } };
+```
+
+A *partial specialisation* covers a family of types, such as every pointer: `template <typename T> struct Describe<T *> { … };`. The compiler picks the most specialised version that matches. Class templates can be partially specialised; function templates can't, so for functions you write overloads instead, and the compiler again prefers the more specific one.
+
+### Non-type template parameters
+
+A template parameter can be a value instead of a type: an integer, an `enum`, a pointer, and since C++20 a floating-point value or a simple class.
+
+```cpp
+template <typename T, std::size_t N>
+struct Buffer { T data[N]; };
+```
+
+`N` must be known at compile time, and `Buffer<int, 4>` and `Buffer<int, 8>` are different types. That's how `std::array<int, 4>` works, and it lets the compiler catch size mistakes before the program runs.
+
+### Templates live in headers
+
+The compiler needs the whole template body at the point where it instantiates it, so templates are written in header files, not split into a `.h` and `.cpp` like ordinary functions. Two translation units that both instantiate `largest<int>` each produce a copy, and the linker keeps one.
+
+<Callout kind="core">
+Instantiation happens in the compiler, so templates cost nothing at run time: <code>largest&lt;int&gt;</code> compiles to the same few instructions (a compare and a conditional move) you would get by hand. The names carry the arguments, so the linker sees symbols like <code>_Z7largestIiET_S0_S0_</code> for <code>largest&lt;int&gt;</code> and <code>_Z7largestIdET_S0_S0_</code> for <code>largest&lt;double&gt;</code>. Each instantiation is a separate function, emitted as a weak symbol in every object file that uses it, and the linker keeps just one copy. The price is paid elsewhere: longer compile times and more machine code when many types are used, which is called code bloat. Core 10 opens these object files and looks.
+</Callout>
+
+## <span class="sec-tag">The code</span>Templates in practice
+
+<Run title="1. A function template and deduction" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+
+template <typename T>
+T largest(T a, T b) {
+    return a < b ? b : a;
+}
+
+template <typename T>
+void swap_values(T &a, T &b) {
+    T tmp = a;
+    a = b;
+    b = tmp;
+}
+
+int main() {
+    std::cout << largest(3, 9) << '\n';                  // T = int
+    std::cout << largest(2.5, 1.0) << '\n';              // T = double
+    std::string a = "mango", b = "jackfruit";
+    std::cout << largest(a, b) << '\n';                  // T = std::string, compared alphabetically
+    std::cout << largest('x', 'q') << '\n';              // T = char
+
+    // largest(3, 2.5) would not compile: int and double disagree
+    std::cout << largest<double>(3, 2.5) << '\n';        // name T yourself, 3 becomes 3.0
+
+    int x = 1, y = 2;
+    swap_values(x, y);
+    swap_values(a, b);
+    std::cout << x << ' ' << y << ' ' << a << ' ' << b << '\n';
+}
+```
+
+```text
+9
+2.5
+mango
+x
+3
+2 1 jackfruit mango
+```
+
+</Run>
+
+One template, five different functions. The compiler wrote `largest<int>`, `largest<double>`, `largest<std::string>` and `largest<char>`, plus two versions of `swap_values`. The string comparison works because `std::string` has `<`; the template didn't need to know anything about strings.
+
+<Run title="2. Two type parameters and an auto return type" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+
+template <typename A, typename B>
+auto add(A a, B b) {
+    return a + b;               // the return type is whatever a + b gives
+}
+
+template <typename T>
+void show_kind(T) { std::cout << "by value     : " << sizeof(T) << " bytes\n"; }
+
+template <typename T>
+void show_ref(const T &) { std::cout << "by const ref : " << sizeof(T) << " bytes\n"; }
+
+int main() {
+    std::cout << add(3, 2.5) << '\n';                    // int + double = double
+    std::cout << add(std::string("bit"), "wise") << '\n';
+    std::cout << add('a', 1) << '\n';                    // char + int = int, prints 98
+
+    int marks[10] = {};
+    show_kind(marks);           // the array decays: T is int*, 8 bytes
+    show_ref(marks);            // no decay: T is int[10], 40 bytes
+
+    const int limit = 5;
+    show_kind(limit);           // const dropped: T is int
+}
+```
+
+```text
+5.5
+bitwise
+98
+by value     : 8 bytes
+by const ref : 40 bytes
+by value     : 4 bytes
+```
+
+</Run>
+
+`add('a', 1)` prints `98`, not `b`, because `char + int` is `int`: the template does exactly what the expression would do by hand. The two `marks` calls show the deduction rules from the theory. By value, the array decays to a pointer; through a reference, `T` is the whole array type `int[10]`.
+
+<Run title="3. A class template" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+template <typename T>
+class Stack {
+public:
+    void push(const T &x) { items_.push_back(x); }
+    T pop();
+    bool empty() const { return items_.empty(); }
+    std::size_t size() const { return items_.size(); }
+private:
+    std::vector<T> items_;
+};
+
+template <typename T>                    // members defined outside repeat the header
+T Stack<T>::pop() {
+    if (items_.empty()) throw std::out_of_range("pop on empty stack");
+    T top = items_.back();
+    items_.pop_back();
+    return top;
+}
+
+template <typename K, typename V>
+struct Pair {
+    K key;
+    V value;
+};
+
+int main() {
+    Stack<int> numbers;
+    for (int i = 1; i <= 4; ++i) numbers.push(i * i);
+    while (!numbers.empty()) std::cout << numbers.pop() << ' ';
+    std::cout << '\n';
+
+    Stack<std::string> undo;
+    undo.push("typed hello");
+    undo.push("deleted o");
+    std::cout << "undo: " << undo.pop() << ", " << undo.size() << " left\n";
+
+    Pair<std::string, int> p{"Rajshahi", 1};
+    Pair q{std::string("Khulna"), 2.5};    // CTAD: Pair<std::string, double>
+    std::cout << p.key << ' ' << p.value << ", " << q.key << ' ' << q.value << '\n';
+}
+```
+
+```text
+16 9 4 1 
+undo: deleted o, 1 left
+Rajshahi 1, Khulna 2.5
+```
+
+</Run>
+
+`Stack<int>` and `Stack<std::string>` share source code and nothing else: each has its own `push`, `pop` and layout. `Pair q{…}` shows CTAD on an aggregate (C++20): the compiler deduced `Pair<std::string, double>` from the braces.
+
+<Run title="4. Full specialisation: one type gets its own version" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <vector>
+
+template <typename T>
+struct TypeName { static std::string get() { return "unknown"; } };
+
+template <> struct TypeName<int>         { static std::string get() { return "int"; } };
+template <> struct TypeName<double>      { static std::string get() { return "double"; } };
+template <> struct TypeName<bool>        { static std::string get() { return "bool"; } };
+template <> struct TypeName<std::string> { static std::string get() { return "string"; } };
+
+template <typename T>
+void describe(const T &x) {
+    std::cout << TypeName<T>::get() << ": " << x << '\n';
+}
+
+// A whole class can be specialised. Here, a set of flags stored as bits.
+template <typename T>
+class Flags {
+public:
+    void add(const T &x) { items_.push_back(x); }
+    std::size_t bytes() const { return items_.size() * sizeof(T); }
+private:
+    std::vector<T> items_;
+};
+
+template <>
+class Flags<bool> {
+public:
+    void add(bool b) { bits_ = (bits_ << 1) | (b ? 1u : 0u); ++count_; }
+    std::size_t bytes() const { return (count_ + 7) / 8; }
+private:
+    unsigned long long bits_ = 0;
+    std::size_t count_ = 0;
+};
+
+int main() {
+    describe(42);
+    describe(3.5);
+    describe(std::string("Sylhet"));
+    describe('z');                       // no specialisation for char: falls back
+
+    Flags<int> ints;
+    Flags<bool> switches;
+    for (int i = 0; i < 20; ++i) { ints.add(i); switches.add(i % 3 == 0); }
+    std::cout << "20 ints take " << ints.bytes() << " bytes, 20 bools take " << switches.bytes() << '\n';
+}
+```
+
+```text
+int: 42
+double: 3.5
+string: Sylhet
+unknown: z
+20 ints take 80 bytes, 20 bools take 3
+```
+
+</Run>
+
+`template <>` with empty brackets starts a full specialisation: every parameter is fixed. `Flags<bool>` is a completely different class that happens to share a name, and the standard library does the same thing with `std::vector<bool>`, which packs bools into bits. That choice is famous for surprising people, because `vector<bool>` doesn't hand out real `bool&` references.
+
+<Run title="5. Partial specialisation: a whole family of types" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <vector>
+
+template <typename T>
+struct TypeName { static std::string get() { return "?"; } };
+template <> struct TypeName<int>    { static std::string get() { return "int"; } };
+template <> struct TypeName<char>   { static std::string get() { return "char"; } };
+template <> struct TypeName<double> { static std::string get() { return "double"; } };
+
+template <typename T>                       // any pointer
+struct TypeName<T *> { static std::string get() { return "pointer to " + TypeName<T>::get(); } };
+
+template <typename T>                       // any const type
+struct TypeName<const T> { static std::string get() { return "const " + TypeName<T>::get(); } };
+
+template <typename T>                       // any vector
+struct TypeName<std::vector<T>> { static std::string get() { return "vector of " + TypeName<T>::get(); } };
+
+template <typename T, std::size_t N>        // any array of known size
+struct TypeName<T[N]> { static std::string get() { return "array of " + std::to_string(N) + " " + TypeName<T>::get(); } };
+
+int main() {
+    std::cout << TypeName<int>::get() << '\n';
+    std::cout << TypeName<int *>::get() << '\n';
+    std::cout << TypeName<const char *>::get() << '\n';
+    std::cout << TypeName<char *const>::get() << '\n';
+    std::cout << TypeName<std::vector<std::vector<double>>>::get() << '\n';
+    std::cout << TypeName<int *[3]>::get() << '\n';
+    std::cout << TypeName<std::vector<double *>>::get() << '\n';
+}
+```
+
+```text
+int
+pointer to int
+pointer to const char
+const pointer to char
+vector of vector of double
+array of 3 pointer to int
+vector of pointer to double
+```
+
+</Run>
+
+Each partial specialisation peels one layer off the type and asks `TypeName` about what's inside, so the compiler recurses through the type at compile time. `const char *` and `char *const` come out differently, which is a good way to remember which one is the constant pointer. This kind of code, which computes with types rather than values, is the start of template metaprogramming, and C++ 10 and C++ 11 take it much further.
+
+<Run title="6. Non-type parameters: sizes in the type" lang="cpp">
+
+```cpp
+#include <array>
+#include <iostream>
+
+template <typename T, std::size_t N>
+T sum(const T (&values)[N]) {            // N is deduced from the array
+    T total{};
+    for (const T &v : values) total += v;
+    return total;
+}
+
+template <int M>
+class Mod {                              // integers modulo M, M part of the type
+public:
+    explicit Mod(long v) : v_(static_cast<int>(((v % M) + M) % M)) {}
+    int value() const { return v_; }
+    friend Mod operator+(Mod a, Mod b) { return Mod(a.v_ + b.v_); }
+    friend Mod operator*(Mod a, Mod b) { return Mod(static_cast<long>(a.v_) * b.v_); }
+private:
+    int v_;
+};
+
+int main() {
+    int a[] = {4, 8, 15, 16, 23, 42};
+    double b[] = {0.5, 0.25, 0.125};
+    std::cout << sum(a) << ' ' << sum(b) << '\n';
+
+    std::array<int, 3> rgb = {255, 128, 0};
+    std::cout << "an array<int, 3> is " << sizeof(rgb) << " bytes, size() = " << rgb.size() << '\n';
+
+    Mod<7> day(3);                       // Wednesday, counting Sunday as 0
+    Mod<7> later = day + Mod<7>(100);
+    std::cout << "100 days after day 3 is day " << later.value() << '\n';
+
+    Mod<1000000007> big(123456789);
+    std::cout << (big * big).value() << '\n';
+    // Mod<7> + Mod<12> doesn't compile: they're different types
+}
+```
+
+```text
+108 0.875
+an array<int, 3> is 12 bytes, size() = 3
+100 days after day 3 is day 5
+643499475
+```
+
+</Run>
+
+`sum` takes the array by reference, so its size isn't lost and the compiler deduces `N`. `Mod<7>` and `Mod<12>` are unrelated types, so adding a weekday to a month is a compile error rather than a wrong answer. `std::array` has no size field at all: `sizeof(rgb)` is exactly three `int`s, because the size lives in the type.
+
+<Run title="7. What a template asks of its type" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+// average needs: T{} to start, += to add, and division by a count
+template <typename T>
+T average(const std::vector<T> &xs) {
+    static_assert(!std::is_same_v<T, bool>, "average of bools makes no sense");
+    T total{};
+    for (const T &x : xs) total += x;
+    return total / static_cast<T>(xs.size());
+}
+
+struct Celsius {
+    double deg = 0;
+    Celsius &operator+=(Celsius o) { deg += o.deg; return *this; }
+    explicit Celsius(double d = 0) : deg(d) {}
+    friend Celsius operator/(Celsius c, Celsius n) { return Celsius(c.deg / n.deg); }
+};
+
+template <typename T = int, int Start = 0>     // default template arguments
+std::vector<T> counting(int n) {
+    std::vector<T> out;
+    for (int i = 0; i < n; ++i) out.push_back(static_cast<T>(Start + i));
+    return out;
+}
+
+int main() {
+    std::cout << average(std::vector<double>{30.5, 31.0, 29.5}) << '\n';
+    std::cout << average(std::vector<int>{1, 2, 4}) << " (integer division)\n";
+
+    std::vector<Celsius> week{Celsius(31), Celsius(33), Celsius(30), Celsius(34)};
+    std::cout << average(week).deg << " degrees\n";
+
+    for (int v : counting(4)) std::cout << v << ' ';
+    for (double v : counting<double, 10>(3)) std::cout << v / 4 << ' ';
+    std::cout << '\n';
+
+    // average(std::vector<std::string>{"a"}) fails: string has no / operator
+    // average(std::vector<bool>{true}) fails with our own static_assert message
+}
+```
+
+```text
+30.3333
+2 (integer division)
+32 degrees
+0 1 2 3 2.5 2.75 3
+```
+
+</Run>
+
+A template's requirements are whatever its body uses. `Celsius` works because it supplies `{}`, `+=`, `/` and a conversion from the count, even though nobody declared that `average` needs those. The cost of this freedom is the error message: call `average` with strings and the compiler complains deep inside the body. `static_assert` lets you fail early with your own words, and C++ 10 introduces concepts, which state the requirements in the template's signature.
+
+## <span class="sec-tag">Build it</span>A generic fixed-size ring buffer
+
+A ring buffer keeps the last `N` items in a fixed block of memory. When it's full, a new item overwrites the oldest one. Sensors use them for recent readings, shells use them for command history, and audio code uses them everywhere. Making it a template means one implementation serves any element type and any size, with no heap allocation and the size checked at compile time.
+
+<Run title="8. Project: RingBuffer<T, N>" lang="cpp">
+
+```cpp
+#include <array>
+#include <iostream>
+#include <optional>
+#include <string>
+
+template <typename T, std::size_t N>
+class RingBuffer {
+    static_assert(N > 0, "a ring buffer needs at least one slot");
+public:
+    // Add an item. When full, the oldest item is overwritten.
+    void push(const T &x) {
+        slots_[(start_ + count_) % N] = x;
+        if (count_ < N) ++count_;
+        else start_ = (start_ + 1) % N;
+    }
+
+    // Remove and return the oldest item, or nothing if empty.
+    std::optional<T> pop() {
+        if (count_ == 0) return std::nullopt;
+        T x = slots_[start_];
+        start_ = (start_ + 1) % N;
+        --count_;
+        return x;
+    }
+
+    // i = 0 is the oldest item still held
+    const T &operator[](std::size_t i) const { return slots_[(start_ + i) % N]; }
+
+    const T &newest() const { return (*this)[count_ - 1]; }
+    std::size_t size() const { return count_; }
+    bool full() const { return count_ == N; }
+    static constexpr std::size_t capacity() { return N; }
+
+    template <typename F>
+    void for_each(F f) const {
+        for (std::size_t i = 0; i < count_; ++i) f((*this)[i]);
+    }
+
+private:
+    std::array<T, N> slots_{};
+    std::size_t start_ = 0;     // index of the oldest item
+    std::size_t count_ = 0;
+};
+
+template <typename T, std::size_t N>
+double mean(const RingBuffer<T, N> &rb) {
+    double total = 0;
+    rb.for_each([&](const T &x) { total += x; });
+    return rb.size() ? total / static_cast<double>(rb.size()) : 0.0;
+}
+
+int main() {
+    // A temperature sensor that keeps the last 5 readings
+    RingBuffer<double, 5> temps;
+    double readings[] = {29.1, 29.4, 30.0, 30.8, 31.5, 32.1, 32.0, 31.2};
+    for (double r : readings) {
+        temps.push(r);
+        std::cout << "read " << r << ", average of last " << temps.size() << " = " << mean(temps) << '\n';
+    }
+
+    // A shell's history of the last 3 commands
+    RingBuffer<std::string, 3> history;
+    for (const char *cmd : {"ls", "cd src", "make", "./app", "git status"}) history.push(cmd);
+    std::cout << "history (oldest first):";
+    history.for_each([](const std::string &s) { std::cout << " [" << s << ']'; });
+    std::cout << "\nlatest: " << history.newest() << ", capacity " << history.capacity() << '\n';
+
+    while (auto cmd = history.pop()) std::cout << "replay " << *cmd << '\n';
+    std::cout << "empty now: " << (history.pop() ? "no" : "yes") << '\n';
+
+    std::cout << "sizeof(RingBuffer<double, 5>) = " << sizeof(temps) << " bytes, no heap\n";
+    // RingBuffer<int, 0> bad;   // stops at the static_assert
+}
+```
+
+```text
+read 29.1, average of last 1 = 29.1
+read 29.4, average of last 2 = 29.25
+read 30, average of last 3 = 29.5
+read 30.8, average of last 4 = 29.825
+read 31.5, average of last 5 = 30.16
+read 32.1, average of last 5 = 30.76
+read 32, average of last 5 = 31.28
+read 31.2, average of last 5 = 31.52
+history (oldest first): [make] [./app] [git status]
+latest: git status, capacity 3
+replay make
+replay ./app
+replay git status
+empty now: yes
+sizeof(RingBuffer<double, 5>) = 56 bytes, no heap
+```
+
+</Run>
+
+Things to notice:
+
+- The modulo arithmetic wraps the indices, so the items never move. Pushing into a full buffer just advances `start_`.
+- `pop` returns `std::optional<T>`, which either holds a value or is empty, so callers can't forget to check. `while (auto cmd = history.pop())` stops when it's empty. C++ 8 looks at `optional` properly.
+- `for_each` is itself a template inside a template: it accepts any callable, and the lambdas passed to it are inlined.
+- `mean` is a function template that takes any `RingBuffer<T, N>` and deduces both `T` and `N`.
+- `sizeof` shows five `double`s plus two counters and no pointer to the heap. The whole buffer can live on the stack or inside another object.
+
+## Check yourself
+
+<Quiz q={[
+{q:"What happens when you call largest(3, 9) and largest(2.5, 1.0) on a function template?", o:["One function handles both at run time","The compiler writes two separate functions, largest<int> and largest<double>","The values are converted to void*","Only the first call compiles"], a:1, w:"Each new set of template arguments produces a new instantiation, checked and optimised like hand-written code."},
+{q:"Why does largest(3, 2.5) fail to compile when largest is template <typename T> T largest(T, T)?", o:["Templates can't take doubles","The arguments deduce T as int and as double, which conflict, and deduction never converts","3 is not a valid argument","It compiles and returns 3"], a:1, w:"Write largest<double>(3, 2.5), or give the template two type parameters."},
+{q:"Which can be partially specialised?", o:["Function templates and class templates","Class templates only; for function templates you write overloads","Function templates only","Neither"], a:1, w:"A partial specialisation like TypeName<T*> works for classes; functions get the same effect from overloading."},
+{q:"What does template <typename T, std::size_t N> class Buffer let you do?", o:["Choose N at run time","Make the size part of the type, so Buffer<int, 4> and Buffer<int, 8> are different types checked at compile time","Allocate N buffers on the heap","Nothing, N is ignored"], a:1, w:"Non-type template parameters must be compile-time constants. std::array works this way."},
+{q:"Why are templates normally written entirely in header files?", o:["Headers compile faster","The compiler needs the full template body wherever it instantiates it, and each translation unit may instantiate it","Templates are not allowed in .cpp files","The linker can't see templates"], a:1, w:"Duplicate instantiations across object files are weak symbols, and the linker keeps one copy."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>The smallest and largest in one pass
+
+Write a function template `min_max` that takes any container (a `std::vector`, a `std::array`, a `std::string`) and returns a `Pair` of its smallest and largest element in one pass. It should work for numbers, strings and characters. What does it need from the element type?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="min and max of any container" lang="cpp">
+
+```cpp
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+template <typename T>
+struct Pair {
+    T low;
+    T high;
+};
+
+template <typename Container>
+auto min_max(const Container &c) {
+    using T = typename Container::value_type;   // the element type, whatever it is
+    auto it = c.begin();
+    if (it == c.end()) throw std::invalid_argument("min_max of an empty container");
+    Pair<T> r{*it, *it};
+    for (++it; it != c.end(); ++it) {
+        if (*it < r.low) r.low = *it;
+        if (r.high < *it) r.high = *it;
+    }
+    return r;
+}
+
+int main() {
+    std::vector<int> rain{12, 0, 45, 7, 88, 3};
+    auto r = min_max(rain);
+    std::cout << r.low << " to " << r.high << " mm\n";
+
+    std::array<double, 4> prices{89.5, 92.0, 87.25, 90.0};
+    auto p = min_max(prices);
+    std::cout << p.low << " to " << p.high << " Tk\n";
+
+    std::vector<std::string> rivers{"Padma", "Meghna", "Jamuna", "Karnaphuli"};
+    auto s = min_max(rivers);
+    std::cout << s.low << " to " << s.high << '\n';
+
+    auto c = min_max(std::string("templates"));
+    std::cout << "'" << c.low << "' to '" << c.high << "'\n";
+}
+```
+
+```text
+0 to 88 mm
+87.25 to 92 Tk
+Jamuna to Padma
+'a' to 't'
+```
+
+</Run>
+
+The template is on the container, not the element. `typename Container::value_type` asks the container what it holds; the word `typename` tells the compiler that this name is a type, which it can't know until `Container` is filled in. The element type needs only copying and `<`, which is why `r.high < *it` is written that way round instead of using `>`. The standard library has this already as `std::minmax_element`, which C++ 7 covers.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Matrices that check their sizes at compile time
+
+Write `Matrix<R, C>` holding `R` rows and `C` columns of `double`, using non-type parameters. Multiplying an `R×K` matrix by a `K×C` matrix gives an `R×C` matrix. Make the sizes part of the types, so multiplying matrices whose sizes don't fit is a compile error, not a run-time check.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="a Matrix whose sizes are types" lang="cpp">
+
+```cpp
+#include <array>
+#include <cstddef>
+#include <iostream>
+
+template <std::size_t R, std::size_t C>
+struct Matrix {
+    std::array<std::array<double, C>, R> m{};
+
+    double &operator()(std::size_t r, std::size_t c) { return m[r][c]; }
+    double operator()(std::size_t r, std::size_t c) const { return m[r][c]; }
+};
+
+// The shared K must match: Matrix<2,3> * Matrix<3,4> is fine, Matrix<2,3> * Matrix<2,3> is not
+template <std::size_t R, std::size_t K, std::size_t C>
+Matrix<R, C> operator*(const Matrix<R, K> &a, const Matrix<K, C> &b) {
+    Matrix<R, C> out;
+    for (std::size_t i = 0; i < R; ++i)
+        for (std::size_t j = 0; j < C; ++j)
+            for (std::size_t k = 0; k < K; ++k)
+                out(i, j) += a(i, k) * b(k, j);
+    return out;
+}
+
+template <std::size_t R, std::size_t C>
+void print(const Matrix<R, C> &x) {
+    for (std::size_t i = 0; i < R; ++i) {
+        for (std::size_t j = 0; j < C; ++j) std::cout << x(i, j) << (j + 1 < C ? "\t" : "\n");
+    }
+}
+
+int main() {
+    Matrix<2, 3> prices;            // 2 shops, 3 items: price of each item at each shop
+    prices.m = {{{50, 120, 30}, {55, 110, 28}}};
+    Matrix<3, 1> basket;            // how many of each item
+    basket.m = {{{2}, {1}, {5}}};
+
+    Matrix<2, 1> total = prices * basket;
+    std::cout << "basket cost at each shop:\n";
+    print(total);
+
+    Matrix<2, 2> turn;              // rotate a point by 90 degrees
+    turn.m = {{{0, -1}, {1, 0}}};
+    Matrix<2, 1> point;
+    point.m = {{{3}, {1}}};
+    std::cout << "rotated twice:\n";
+    print(turn * (turn * point));
+
+    // prices * prices;   // error: no operator* for Matrix<2,3> and Matrix<2,3>
+    std::cout << "sizeof(Matrix<2, 3>) = " << sizeof(prices) << " bytes\n";
+}
+```
+
+```text
+basket cost at each shop:
+370
+360
+rotated twice:
+-3
+-1
+sizeof(Matrix<2, 3>) = 48 bytes
+```
+
+</Run>
+
+`operator*` deduces `R`, `K` and `C` from its two arguments, and deduction only succeeds when both arguments agree on `K`. So `prices * prices` doesn't find any `operator*` at all, and the mistake is caught before the program exists. Because the sizes are compile-time constants, the compiler can unroll these loops completely for small matrices, which is how graphics libraries make 4×4 maths fast.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Printing nested containers
+
+Write `show(x)` so that `show(42)` prints `42`, `show(std::string("hi"))` prints `"hi"` with quotes, a `std::vector` prints as `[a, b, c]`, and a `std::pair` prints as `(a, b)`. It should work for any nesting, such as a vector of pairs of strings and vectors. Use overloaded function templates; let the compiler pick the most specific one.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="show() for any nesting" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+// Declare them all first, so each can call the others whatever the nesting
+template <typename T> void show(const T &x);
+void show(const std::string &s);
+template <typename A, typename B> void show(const std::pair<A, B> &p);
+template <typename T> void show(const std::vector<T> &v);
+
+template <typename T>
+void show(const T &x) { std::cout << x; }                    // the general case
+
+void show(const std::string &s) { std::cout << '"' << s << '"'; }   // a plain overload wins for strings
+
+template <typename A, typename B>
+void show(const std::pair<A, B> &p) {
+    std::cout << '(';
+    show(p.first);
+    std::cout << ", ";
+    show(p.second);
+    std::cout << ')';
+}
+
+template <typename T>
+void show(const std::vector<T> &v) {
+    std::cout << '[';
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (i) std::cout << ", ";
+        show(v[i]);
+    }
+    std::cout << ']';
+}
+
+int main() {
+    show(42); std::cout << '\n';
+    show(std::string("hi")); std::cout << '\n';
+    show(std::vector<int>{1, 2, 3}); std::cout << '\n';
+    show(std::pair<std::string, double>{"pi", 3.14}); std::cout << '\n';
+
+    std::vector<std::pair<std::string, std::vector<int>>> scores{
+        {"Nadia", {78, 91}}, {"Arif", {66}}, {"Tania", {}}};
+    show(scores); std::cout << '\n';
+
+    std::vector<std::vector<std::vector<char>>> cube{{{'a', 'b'}, {'c'}}, {{'d'}}};
+    show(cube); std::cout << '\n';
+}
+```
+
+```text
+42
+"hi"
+[1, 2, 3]
+("pi", 3.14)
+[("Nadia", [78, 91]), ("Arif", [66]), ("Tania", [])]
+[[[a, b], [c]], [[d]]]
+```
+
+</Run>
+
+For `show(scores)`, two templates could match: the general `show(const T&)`, and `show(const std::vector<T>&)`. The compiler ranks them by *partial ordering*: the vector version accepts fewer types, so it's more specialised and wins. A non-template function such as the string overload beats any template when it matches exactly. Declaring all four before defining any of them matters: inside a template, an overload declared later isn't found for a call like `show(p.first)` whose argument is an `int` or a `double`, so the order of declarations quietly changes which version runs. C++ 12 shows how `std::format` solves the same problem.
+
+</details>
+</div>
