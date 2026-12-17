@@ -1,0 +1,1456 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Inside the toolchain"
+track: k
+num: 13
+module: k13
+meta: Core · Internals · about 80 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Every lesson so far has ended with gcc or g++ turning your source into a program. This one opens that box. A compiler is a pipeline: a front end that reads characters and builds a tree, a middle that rewrites a simple intermediate language, and a back end that picks instructions and registers. Around it sit the debug information that lets gdb map an address back to a line, and the build system and cache that decide which files need compiling at all. You will write each piece in miniature, and the project is a small but complete compiler that turns arithmetic expressions into x86-64 assembly you can assemble and run."
+next:
+  href: "#track-f"
+  label: "Back to the course map"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From characters to machine code, and back
+
+<Fig name="k13-toolchain" wide caption="A compiler is three stages joined by data structures: tokens and a tree in the front end, an intermediate representation (IR) in the middle, instructions in the back end. Debug information records the way back from each machine-code address to a source line. A build system follows the dependency graph to rebuild only what an edit affects, and a compiler cache skips even those compiles when it has seen the same input before." />
+
+Three ideas carry this lesson:
+
+1. **A compiler is a chain of translations, each into a simpler language.** Text becomes tokens, tokens become a tree, the tree becomes a list of simple instructions, and those become machine instructions. Each step is ordinary code you could write, and each is easy to inspect with the right flag.
+2. **The middle is where the compiler is shared.** One IR lets GCC and LLVM support many languages and many processors with one optimiser. Everything Core 12 described happens there.
+3. **The tools around the compiler matter as much as the compiler.** Debug information is a second program description stored next to the machine code. Build systems and caches decide what gets compiled, and on a large project they decide whether a rebuild takes seconds or an hour.
+
+## <span class="sec-tag">The theory</span>How a compiler is built
+
+### The front end: lexing
+
+The **lexer** (or scanner) reads characters and groups them into **tokens**: numbers, names, keywords, operators, punctuation. Whitespace and comments disappear here. Each token remembers where it came from, so a later error can say "line 12, column 8". A lexer is a loop with a few branches: if the character is a digit, keep reading digits; if it is a letter, keep reading letters, digits and underscores and then check whether the word is a keyword; otherwise look up the operator, preferring the longest match, so that `>>=` is one token and not three.
+
+C and C++ add a step before this, the **preprocessor** (C 4), which works on tokens too: it replaces macros, pastes in included files and drops the branches of `#if` that are false. That is why `gcc -E` shows a file the compiler proper never had to read from disk.
+
+### The front end: parsing and the AST
+
+The **parser** checks that the tokens follow the grammar and builds an **abstract syntax tree** (AST). In the tree, `12 + 3 * x` is a `+` node whose right child is a `*` node. Precedence and grouping are now the shape of the tree, and the parentheses are gone.
+
+Most hand-written parsers, including GCC's and Clang's, use **recursive descent**: one function per grammar rule, each calling the rules below it. An expression is terms joined by `+` or `-`; a term is factors joined by `*` or `/`; a factor is a number, a name or an expression in parentheses. Lower precedence means a rule higher up the call chain. A loop inside each rule makes the operators left-associative, so `1 - 2 - 3` is `(1 - 2) - 3`. Parser generators such as yacc and bison build the same thing from a grammar file, and were common before C++ became too irregular for them.
+
+### Semantic analysis
+
+A tree can be well formed and still wrong. **Semantic analysis** walks the AST and checks the meaning: every name refers to a declaration in scope, every expression has a type, the operands of `+` can be added, a function call has the right number of arguments. It also fills in what the source leaves implicit: integer promotions, conversions, which overload is called, which template is instantiated, where destructors run. Most of the error messages you have ever seen come from this stage. Clang can print its typed tree with `clang -Xclang -ast-dump -fsyntax-only file.c`.
+
+### The middle: intermediate representation
+
+The tree is close to the source, which makes it awkward to optimise. The compiler lowers it into an **intermediate representation**: a list of simple instructions, each doing one operation on a few operands, like `t2 = x * t1`. Nested expressions become a sequence of temporaries, and `if`, `while` and `for` become blocks of instructions joined by jumps, a **control-flow graph**.
+
+Both GCC and LLVM put their IR in **SSA form** (static single assignment): every variable is assigned exactly once. Where two paths join and a variable could have either value, a phi instruction picks the one that matches the path taken. With one assignment per name, "where did this value come from" has a single answer, and constant propagation, dead code removal and common subexpression elimination become simple passes over a list.
+
+- **LLVM IR** is a real language with a text form. `clang -S -emit-llvm -O1 file.c` writes it to `file.ll`, and it reads much like the IR in program 3, with types: `%3 = mul nsw i32 %0, 5`.
+- **GCC** has three: GENERIC (a tree for all its languages), **GIMPLE** (three-address code in SSA form, where the middle-end optimisations run) and **RTL** (register transfer language, close to the machine, for the back end). `gcc -O2 -fdump-tree-optimized file.c` writes the final GIMPLE to a file next to your source, and `-fdump-tree-all` writes one file per pass so you can watch a function change.
+
+### The back end
+
+The back end turns IR into instructions for one processor:
+
+- **Instruction selection** matches patterns of IR operations to machine instructions. One x86 `lea` can do an add, a shift and another add; `imul rax, rdi, 5` multiplies a register by a constant in one step.
+- **Register allocation** maps the unlimited temporaries of the IR onto the 16 general registers of x86-64. When there are too many live values, some are **spilled** to the stack. Register allocation is one of the hardest problems in the compiler, and much of the difference between `-O0` and `-O2` assembly is that `-O0` doesn't do it at all.
+- **Instruction scheduling** orders instructions so the processor isn't kept waiting for a load or a multiply, and **emission** writes the result as assembly text or straight into an object file.
+
+The assembler then turns that text into an object file, and the linker joins object files into a program (Core 2).
+
+### Why LLVM is built in pieces
+
+LLVM is a set of libraries rather than one program. Clang is a front end for C, C++ and Objective-C; Rust, Swift, Zig and Julia have their own front ends that produce LLVM IR and then reuse the whole optimiser and every back end. A new processor needs only a back end, and every language gains it. The same libraries power tools you have used in this course: clang-tidy and clangd read Clang's AST, the sanitizers are passes over LLVM IR, and Compiler Explorer shows the IR on request.
+
+<Callout kind="core">A compiler is a pipeline of translations: characters to tokens, tokens to a tree, the tree to a simple intermediate language, and that to machine instructions. Errors come mostly from the front end, speed mostly from the middle, and the processor-specific work all happens at the end.</Callout>
+
+### Debug information and DWARF
+
+Machine code has no variable names and no line numbers. With `-g`, the compiler writes a description of the program alongside the code, in the **DWARF** format, in sections whose names start with `.debug_`:
+
+- `.debug_info` describes every type, function, variable and scope, and where each variable lives: in a register, at an offset from the frame, or in different places at different addresses.
+- `.debug_line` is a table from machine-code addresses to file, line and column. This is how a crash address becomes `calc.c:14`.
+- `.debug_str`, `.debug_abbrev`, `.debug_loclists` and others hold the strings, compact encodings and location lists that the first two refer to.
+
+`-g` doesn't change the code: the same `.text` with or without it, only extra sections. Those sections are not loaded into memory when the program runs, so a debug build at `-O2` is as fast as a release build at `-O2`. It is `-O0` that makes debug builds slow, not `-g`. With optimisation on, debug information gets harder to keep accurate, which is why gdb sometimes says a variable was "optimized out" or steps back and forth between lines. `-Og` optimises in ways that keep debugging sensible.
+
+Tools that read DWARF: `gdb` and `lldb`, `addr2line -e prog 0x1139` (address to line), `objdump -dl` (disassembly with line numbers), `readelf --debug-dump=info`, `perf report` and the sanitizers' stack traces. For a shipped program, `strip` removes the debug sections; `objcopy --only-keep-debug` saves them to a separate file first, which is how Linux distributions ship their `-dbgsym` packages. `-gsplit-dwarf` writes most of the debug information to `.dwo` files next to the objects, which makes linking big C++ programs much faster.
+
+### Build systems
+
+A program with hundreds of source files should not be compiled from scratch after every edit. A **build system** keeps a dependency graph: `calc` depends on four object files, `parser.o` depends on `parser.c` and `ast.h`, and so on. After an edit it rebuilds a target only if one of its inputs is newer, and only after rebuilding the inputs first.
+
+- **make** reads that graph from a Makefile and compares file modification times. It can't know which headers a `.c` file includes, so compilers can write it down for you: `gcc -MMD -MP -c parser.c` also writes `parser.d`, a small Makefile fragment listing every header the file used, which the main Makefile includes.
+- **Ninja** is a smaller and faster make, designed to be generated rather than written by hand. It starts quickly even with tens of thousands of targets and runs independent steps in parallel by default.
+- **CMake**, **Meson** and **Bazel** are build generators or full build systems: you describe targets and libraries, and they write the Ninja or make files, find compilers and libraries, and handle each platform's differences. CMake with Ninja is the most common setup for C and C++ today.
+
+Parallel builds follow from the graph: steps that don't depend on each other can run at the same time, which is what `make -j8` or plain `ninja` does.
+
+### Caching compilations
+
+A build system avoids compiling a file whose inputs haven't changed since the last build in the same directory. A **compiler cache** goes further. **ccache** and **sccache** sit in front of the compiler, run the preprocessor, and hash the preprocessed text together with the compiler version and every flag. If the hash has been seen before, they copy the stored object file instead of compiling. A fresh checkout, a different branch with the same file, or a teammate's build (sccache can share its cache over the network) all hit the cache. Touching a file without changing it, or editing only a comment, gives the same preprocessed text and so a hit.
+
+Two other tricks attack the cost of headers, which is most of the cost of compiling C++. **Precompiled headers** save the compiler's parsed state for a large header that many files include. **C++20 modules** go further: a module is compiled once into a binary interface file, and `import` reads that instead of re-parsing text.
+
+## <span class="sec-tag">The code</span>Each stage in miniature
+
+All seven programs work on the same tiny language: arithmetic expressions with integers, names, `+ - * /`, unary minus and parentheses.
+
+<Run title="1. A lexer" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+// Stage 1 of every compiler: the lexer (or scanner). It reads characters and
+// groups them into tokens, the "words" of the language, throwing away spaces
+// and comments. The parser never sees a character, only tokens.
+
+enum class Kind { Number, Name, Plus, Minus, Star, Slash, LParen, RParen, End, Bad };
+
+struct Token {
+    Kind kind;
+    std::string text;
+    int column;               // where it started, for error messages
+};
+
+const char* kind_name(Kind k) {
+    switch (k) {
+        case Kind::Number: return "Number";  case Kind::Name:   return "Name";
+        case Kind::Plus:   return "Plus";    case Kind::Minus:  return "Minus";
+        case Kind::Star:   return "Star";    case Kind::Slash:  return "Slash";
+        case Kind::LParen: return "LParen";  case Kind::RParen: return "RParen";
+        case Kind::End:    return "End";     default:           return "Bad";
+    }
+}
+
+std::vector<Token> lex(const std::string& s) {
+    std::vector<Token> out;
+    std::size_t i = 0;
+    while (true) {
+        while (i < s.size() && std::isspace((unsigned char)s[i])) ++i;   // skip blanks
+        if (i == s.size()) { out.push_back({Kind::End, "", (int)i}); return out; }
+        int col = (int)i;
+        char c = s[i];
+        if (std::isdigit((unsigned char)c)) {                 // longest run of digits
+            std::size_t j = i;
+            while (j < s.size() && std::isdigit((unsigned char)s[j])) ++j;
+            out.push_back({Kind::Number, s.substr(i, j - i), col});
+            i = j;
+        } else if (std::isalpha((unsigned char)c) || c == '_') {   // names: letters, digits, _
+            std::size_t j = i;
+            while (j < s.size() && (std::isalnum((unsigned char)s[j]) || s[j] == '_')) ++j;
+            out.push_back({Kind::Name, s.substr(i, j - i), col});
+            i = j;
+        } else {
+            Kind k = c == '+' ? Kind::Plus : c == '-' ? Kind::Minus : c == '*' ? Kind::Star
+                   : c == '/' ? Kind::Slash : c == '(' ? Kind::LParen : c == ')' ? Kind::RParen
+                   : Kind::Bad;
+            out.push_back({k, std::string(1, c), col});
+            ++i;
+        }
+    }
+}
+
+int main() {
+    const char* inputs[] = {"12 + 3*(40 - width)", "  7/x_2", "2 $ 3"};
+    for (const char* in : inputs) {
+        std::printf("source: \"%s\"\n", in);
+        for (const Token& t : lex(in)) {
+            if (t.text.empty()) std::printf("  col %2d  %s\n", t.column, kind_name(t.kind));
+            else std::printf("  col %2d  %-6s  %s\n", t.column, kind_name(t.kind), t.text.c_str());
+            if (t.kind == Kind::Bad)
+                std::printf("  error at column %d: unexpected character '%s'\n", t.column, t.text.c_str());
+        }
+        std::printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+source: "12 + 3*(40 - width)"
+  col  0  Number  12
+  col  3  Plus    +
+  col  5  Number  3
+  col  6  Star    *
+  col  7  LParen  (
+  col  8  Number  40
+  col 11  Minus   -
+  col 13  Name    width
+  col 18  RParen  )
+  col 19  End
+
+source: "  7/x_2"
+  col  2  Number  7
+  col  3  Slash   /
+  col  4  Name    x_2
+  col  7  End
+
+source: "2 $ 3"
+  col  0  Number  2
+  col  2  Bad     $
+  error at column 2: unexpected character '$'
+  col  4  Number  3
+  col  5  End
+```
+
+</Run>
+
+The lexer is one function with a cursor. Spaces are skipped, a digit starts a number, a letter or underscore starts a name, and anything else must be one of six operator characters. Each token records its column, which is what lets the error for `$` say exactly where it is. Note that the lexer reports the bad character and carries on: real compilers keep going after an error so they can report several at once.
+
+<Run title="2. A recursive-descent parser" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+// Stage 2: the parser. It reads tokens and builds an abstract syntax tree (AST)
+// that records the structure the grammar gives them. This is a recursive-descent
+// parser: one function per grammar rule, and each rule calls the rules below it.
+//
+//   expr    = term   { ("+" | "-") term }
+//   term    = unary  { ("*" | "/") unary }
+//   unary   = "-" unary | primary
+//   primary = number | name | "(" expr ")"
+//
+// Precedence comes from the layering: term sits below expr, so * binds tighter.
+
+struct Node {
+    char op;                          // '+', '-', '*', '/', 'n' (negate), '#' number, 'v' variable
+    long value = 0;
+    std::string name;
+    std::unique_ptr<Node> lhs, rhs;
+};
+using P = std::unique_ptr<Node>;
+
+struct Parser {
+    std::string s;
+    std::size_t i = 0;
+
+    void skip() { while (i < s.size() && std::isspace((unsigned char)s[i])) ++i; }
+    char peek() { skip(); return i < s.size() ? s[i] : '\0'; }
+    [[noreturn]] void fail(const char* what) {
+        throw std::runtime_error("column " + std::to_string(i) + ": " + what);
+    }
+    P make(char op, P l, P r) { auto n = std::make_unique<Node>(); n->op = op; n->lhs = std::move(l); n->rhs = std::move(r); return n; }
+
+    P expr() {
+        P left = term();
+        while (peek() == '+' || peek() == '-') { char op = s[i++]; left = make(op, std::move(left), term()); }
+        return left;
+    }
+    P term() {
+        P left = unary();
+        while (peek() == '*' || peek() == '/') { char op = s[i++]; left = make(op, std::move(left), unary()); }
+        return left;
+    }
+    P unary() {
+        if (peek() == '-') { ++i; return make('n', unary(), nullptr); }
+        return primary();
+    }
+    P primary() {
+        char c = peek();
+        auto n = std::make_unique<Node>();
+        if (std::isdigit((unsigned char)c)) {
+            n->op = '#';
+            while (i < s.size() && std::isdigit((unsigned char)s[i])) n->value = n->value * 10 + (s[i++] - '0');
+        } else if (std::isalpha((unsigned char)c)) {
+            n->op = 'v';
+            while (i < s.size() && std::isalnum((unsigned char)s[i])) n->name += s[i++];
+        } else if (c == '(') {
+            ++i; n = expr();
+            if (peek() != ')') fail("expected ')'");
+            ++i;
+        } else fail("expected a number, a name or '('");
+        return n;
+    }
+    P parse() { P e = expr(); if (peek() != '\0') fail("unexpected text after the expression"); return e; }
+};
+
+void show(const Node& n, int depth) {
+    std::printf("%*s", depth * 2, "");
+    if (n.op == '#') std::printf("%ld\n", n.value);
+    else if (n.op == 'v') std::printf("%s\n", n.name.c_str());
+    else std::printf("%s\n", n.op == 'n' ? "neg" : std::string(1, n.op).c_str());
+    if (n.lhs) show(*n.lhs, depth + 1);
+    if (n.rhs) show(*n.rhs, depth + 1);
+}
+
+long eval(const Node& n, const std::map<std::string, long>& env) {
+    switch (n.op) {
+        case '#': return n.value;
+        case 'v': return env.at(n.name);
+        case 'n': return -eval(*n.lhs, env);
+        case '+': return eval(*n.lhs, env) + eval(*n.rhs, env);
+        case '-': return eval(*n.lhs, env) - eval(*n.rhs, env);
+        case '*': return eval(*n.lhs, env) * eval(*n.rhs, env);
+        default:  return eval(*n.lhs, env) / eval(*n.rhs, env);
+    }
+}
+
+int main() {
+    std::map<std::string, long> env{{"width", 25}};
+    for (const char* src : {"12 + 3*(40 - width)", "1 - 2 - 3", "-2 * -(3 + 4)", "4 * (2 +", "7 7"}) {
+        std::printf("source: %s\n", src);
+        try {
+            Parser p{src};
+            P tree = p.parse();
+            show(*tree, 1);
+            std::printf("  value with width = 25: %ld\n\n", eval(*tree, env));
+        } catch (const std::exception& e) {
+            std::printf("  syntax error at %s\n\n", e.what());
+        }
+    }
+    return 0;
+}
+```
+
+```text
+source: 12 + 3*(40 - width)
+  +
+    12
+    *
+      3
+      -
+        40
+        width
+  value with width = 25: 57
+
+source: 1 - 2 - 3
+  -
+    -
+      1
+      2
+    3
+  value with width = 25: -4
+
+source: -2 * -(3 + 4)
+  *
+    neg
+      2
+    neg
+      +
+        3
+        4
+  value with width = 25: 14
+
+source: 4 * (2 +
+  syntax error at column 8: expected a number, a name or '('
+
+source: 7 7
+  syntax error at column 2: unexpected text after the expression
+```
+
+</Run>
+
+`expr`, `term`, `unary` and `primary` are the four grammar rules, each a function. The printed trees show precedence as shape: in the first, `*` sits below `+`, so it is evaluated first. `1 - 2 - 3` leans left, because the `while` loop in `expr` keeps making the tree so far the left child of the next operator, which is what gives -4 and not 2. Unary minus is its own node, `neg`. The last two inputs show the two kinds of syntax error: the parser expected something it didn't find, or it finished the grammar with tokens left over.
+
+<Run title="3. Lowering to IR, then folding and dead-code removal" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+// Stage 3: the middle end. Real compilers don't optimise the syntax tree; they
+// lower it to an intermediate representation (IR) that is closer to a machine
+// but still independent of any one CPU. Here the IR is three-address code: each
+// instruction does one operation and writes one new temporary, as in LLVM IR
+// (where they are called %1, %2) or GCC's GIMPLE. Each temporary is assigned
+// exactly once (static single assignment, SSA), which makes passes simple.
+
+struct Operand { char kind; long value; std::string name; };   // 'c' const, 't' temp, 'v' variable
+struct Instr { int dst; char op; Operand a, b; };
+
+std::string str(const Operand& o) {
+    if (o.kind == 'c') return std::to_string(o.value);
+    if (o.kind == 't') return "t" + std::to_string(o.value);
+    return o.name;
+}
+void print(const std::vector<Instr>& code, const Operand& result) {
+    for (const Instr& in : code)
+        std::printf("    t%d = %s %c %s\n", in.dst, str(in.a).c_str(), in.op, str(in.b).c_str());
+    std::printf("    return %s\n", str(result).c_str());
+}
+
+// A parser that emits IR as it goes (syntax-directed translation): every rule
+// returns the operand that holds its value.
+struct Lower {
+    std::string s; std::size_t i = 0; std::vector<Instr> code; int next = 1;
+    explicit Lower(const char* src) : s(src) {}
+    char peek() { while (i < s.size() && s[i] == ' ') ++i; return i < s.size() ? s[i] : 0; }
+    Operand emit(char op, Operand a, Operand b) { code.push_back({next, op, a, b}); return {'t', next++, ""}; }
+    Operand expr() { Operand l = term(); while (peek() == '+' || peek() == '-') { char op = s[i++]; l = emit(op, l, term()); } return l; }
+    Operand term() { Operand l = primary(); while (peek() == '*' || peek() == '/') { char op = s[i++]; l = emit(op, l, primary()); } return l; }
+    Operand primary() {
+        char c = peek();
+        if (c == '(') { ++i; Operand e = expr(); ++i; return e; }
+        std::size_t j = i;
+        while (j < s.size() && std::isalnum((unsigned char)s[j])) ++j;
+        std::string tok = s.substr(i, j - i); i = j;
+        if (std::isdigit((unsigned char)c)) return {'c', std::stol(tok), ""};
+        return {'v', 0, tok};
+    }
+};
+
+// Pass 1: constant folding and algebraic simplification. When a temporary turns
+// out to be a known value or a copy of another operand, record that, and replace
+// later uses (constant and copy propagation).
+Operand fold(std::vector<Instr>& code, Operand result, int& folded) {
+    std::map<int, Operand> known;
+    auto sub = [&](Operand o) { return (o.kind == 't' && known.count(o.value)) ? known[o.value] : o; };
+    for (Instr& in : code) {
+        in.a = sub(in.a); in.b = sub(in.b);
+        bool ac = in.a.kind == 'c', bc = in.b.kind == 'c';
+        if (ac && bc && !(in.op == '/' && in.b.value == 0)) {
+            long x = in.a.value, y = in.b.value;
+            long r = in.op == '+' ? x + y : in.op == '-' ? x - y : in.op == '*' ? x * y : x / y;
+            known[in.dst] = {'c', r, ""}; ++folded;
+        } else if ((in.op == '*' && ((ac && in.a.value == 0) || (bc && in.b.value == 0)))) {
+            known[in.dst] = {'c', 0, ""}; ++folded;                       // x * 0 = 0
+        } else if ((in.op == '*' || in.op == '/') && bc && in.b.value == 1) {
+            known[in.dst] = in.a; ++folded;                               // x * 1 = x, x / 1 = x
+        } else if (in.op == '+' && bc && in.b.value == 0) {
+            known[in.dst] = in.a; ++folded;                               // x + 0 = x
+        }
+    }
+    return sub(result);
+}
+
+// Pass 2: dead code elimination. Walk backwards from the result and keep only
+// instructions whose temporary is still used.
+void dce(std::vector<Instr>& code, const Operand& result) {
+    std::map<int, bool> live;
+    if (result.kind == 't') live[result.value] = true;
+    std::vector<Instr> kept;
+    for (auto it = code.rbegin(); it != code.rend(); ++it) {
+        if (!live[it->dst]) continue;
+        if (it->a.kind == 't') live[it->a.value] = true;
+        if (it->b.kind == 't') live[it->b.value] = true;
+        kept.insert(kept.begin(), *it);
+    }
+    code = kept;
+}
+
+int main() {
+    for (const char* src : {"x * (2 + 3) + (10 - 4) / 2", "(y + 0) * (8 / 4 - 1) + x * 0"}) {
+        Lower lo{src};
+        Operand result = lo.expr();
+        std::printf("source: %s\n  IR as lowered (%zu instructions):\n", src, lo.code.size());
+        print(lo.code, result);
+        int folded = 0;
+        result = fold(lo.code, result, folded);
+        dce(lo.code, result);
+        std::printf("  after folding %d instructions and removing dead ones (%zu left):\n", folded, lo.code.size());
+        print(lo.code, result);
+        std::printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+source: x * (2 + 3) + (10 - 4) / 2
+  IR as lowered (5 instructions):
+    t1 = 2 + 3
+    t2 = x * t1
+    t3 = 10 - 4
+    t4 = t3 / 2
+    t5 = t2 + t4
+    return t5
+  after folding 3 instructions and removing dead ones (2 left):
+    t2 = x * 5
+    t5 = t2 + 3
+    return t5
+
+source: (y + 0) * (8 / 4 - 1) + x * 0
+  IR as lowered (6 instructions):
+    t1 = y + 0
+    t2 = 8 / 4
+    t3 = t2 - 1
+    t4 = t1 * t3
+    t5 = x * 0
+    t6 = t4 + t5
+    return t6
+  after folding 6 instructions and removing dead ones (0 left):
+    return y
+```
+
+</Run>
+
+This program skips the tree: it emits three-address instructions while it parses, a technique called syntax-directed translation, which is how the earliest one-pass compilers worked. Each temporary `t1`, `t2` is assigned once, as in SSA. The two passes are miniature versions of real ones. Folding replaces any instruction whose operands are both known with its value and simplifies `x * 1`, `x + 0` and `x * 0`, then substitutes the result into later instructions. Dead-code removal walks backwards from `return` and deletes anything whose result is never used. The second input collapses completely: `x * 0` becomes 0, `8 / 4 - 1` becomes 1, and `(y + 0) * 1 + 0` is just `y`.
+
+<Run title="4. How big is the debug information? (your sizes will differ)" flags="-g" check="skip">
+
+```c
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Debug information. With -g the compiler adds DWARF data to the object file:
+// .debug_info describes every function, variable and type (names, where each
+// variable lives at each point), .debug_line maps machine-code addresses back to
+// source lines, and .debug_str, .debug_abbrev and friends hold the shared parts.
+// None of it is loaded when the program runs; debuggers and tools such as
+// addr2line read it from the file. This program opens its own executable and
+// lists its sections. It is built with -g, so the .debug_ sections are there.
+
+static int answer(int x) {
+    int doubled = x * 2;          // the debugger can show 'doubled' thanks to DWARF
+    return doubled + 1;
+}
+
+int main(void) {
+    FILE* f = fopen("/proc/self/exe", "rb");      // Linux: the running program's file
+    if (!f) { puts("can't open /proc/self/exe on this system"); return 1; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    unsigned char* buf = malloc(size);
+    if (fread(buf, 1, size, f) != (size_t)size) { puts("short read"); return 1; }
+    fclose(f);
+
+    Elf64_Ehdr* eh = (Elf64_Ehdr*)buf;
+    Elf64_Shdr* sh = (Elf64_Shdr*)(buf + eh->e_shoff);
+    const char* names = (const char*)(buf + sh[eh->e_shstrndx].sh_offset);
+
+    long code = 0, debug = 0;
+    printf("answer(20) = %d\n\n", answer(20));
+    printf("%-20s %8s\n", "section", "bytes");
+    for (int i = 1; i < eh->e_shnum; ++i) {
+        const char* n = names + sh[i].sh_name;
+        long bytes = (long)sh[i].sh_size;
+        if (strcmp(n, ".text") == 0) code = bytes;
+        if (strncmp(n, ".debug_", 7) == 0) debug += bytes;
+        if (strcmp(n, ".text") == 0 || strcmp(n, ".rodata") == 0 || strcmp(n, ".data") == 0 ||
+            strcmp(n, ".symtab") == 0 || strncmp(n, ".debug_", 7) == 0)
+            printf("%-20s %8ld\n", n, bytes);
+    }
+    printf("\nmachine code: %ld bytes, debug information: %ld bytes\n", code, debug);
+    free(buf);
+    return 0;
+}
+```
+
+```text
+answer(20) = 41
+
+section                 bytes
+.text                     825
+.rodata                   232
+.data                      16
+.debug_aranges             48
+.debug_info              2909
+.debug_abbrev             651
+.debug_line               677
+.debug_str               1131
+.debug_line_str           245
+.debug_loclists           661
+.debug_rnglists           109
+.symtab                  1128
+
+machine code: 825 bytes, debug information: 6431 bytes
+```
+
+</Run>
+
+The program opens its own executable through `/proc/self/exe`, reads the ELF section headers (Core 2) and prints the size of each interesting section. Built here with `-g`, the debug sections together are several times the size of the machine code, for a program of fifty lines. Remove `-g` from the flags and run it again: the `.debug_` lines disappear and `.text` is the same size, because the code didn't change. On a large C++ program the debug information is often ten times the size of the code.
+
+<Run title="5. A miniature make" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+// What make and Ninja do, in miniature. A build is a graph: each target lists
+// the files it is made from. A target must be rebuilt when it is missing or older
+// than anything it depends on, and then everything that depends on it must be
+// rebuilt too. Header dependencies come from the compiler itself: gcc -MMD writes
+// lines such as "parser.o: parser.c parser.h ast.h lexer.h" while it compiles.
+
+std::map<std::string, std::vector<std::string>> deps = {
+    {"calc",      {"main.o", "lexer.o", "parser.o", "codegen.o"}},   // link step
+    {"main.o",    {"main.c", "parser.h", "codegen.h"}},
+    {"lexer.o",   {"lexer.c", "lexer.h"}},
+    {"parser.o",  {"parser.c", "parser.h", "ast.h", "lexer.h"}},
+    {"codegen.o", {"codegen.c", "codegen.h", "ast.h"}},
+};
+
+std::map<std::string, int> mtime;      // modification "times"; missing = not built yet
+int clock_now = 100;
+
+// Returns true if target was (re)built. Visits dependencies first (depth first),
+// which gives a valid order: nothing is built before what it needs.
+bool build(const std::string& t, std::vector<std::string>& log, std::set<std::string>& done) {
+    if (!deps.count(t)) return false;                        // a source file: nothing to do
+    if (done.count(t)) return false;
+    done.insert(t);
+    bool stale = !mtime.count(t);
+    for (const std::string& d : deps[t]) {
+        build(d, log, done);
+        if (!stale && mtime[d] > mtime[t]) stale = true;     // a dependency is newer
+    }
+    if (stale) { mtime[t] = ++clock_now; log.push_back(t); }
+    return stale;
+}
+
+void run(const char* title) {
+    std::vector<std::string> log;
+    std::set<std::string> done;
+    build("calc", log, done);
+    std::printf("%s\n", title);
+    if (log.empty()) std::printf("  calc is up to date: nothing to do\n");
+    for (const std::string& t : log)
+        std::printf("  %s %s\n", t == "calc" ? "link   " : "compile", t.c_str());
+    std::printf("\n");
+}
+
+// Ninja runs independent jobs in parallel. A job's level is one more than the
+// highest level among its dependencies; all jobs on one level can run at once.
+int level(const std::string& t, std::map<std::string, int>& memo) {
+    if (!deps.count(t)) return 0;
+    if (memo.count(t)) return memo[t];
+    int lv = 0;
+    for (const std::string& d : deps[t]) lv = std::max(lv, level(d, memo));
+    return memo[t] = lv + 1;
+}
+
+int main() {
+    for (const char* src : {"main.c", "lexer.c", "parser.c", "codegen.c",
+                            "lexer.h", "parser.h", "codegen.h", "ast.h"})
+        mtime[src] = 1;
+
+    run("first build (no .o files yet):");
+    run("second build, nothing changed:");
+    mtime["ast.h"] = ++clock_now;     // edit a header that two .c files include
+    run("after editing ast.h:");
+    mtime["lexer.c"] = ++clock_now;   // edit one source file
+    run("after editing lexer.c:");
+
+    std::map<std::string, int> memo;
+    std::map<int, std::vector<std::string>> by_level;
+    for (auto& [t, _] : deps) by_level[level(t, memo)].push_back(t);
+    std::printf("what can run in parallel (ninja -j):\n");
+    for (auto& [lv, ts] : by_level) {
+        std::printf("  step %d:", lv);
+        for (auto& t : ts) std::printf(" %s", t.c_str());
+        std::printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+first build (no .o files yet):
+  compile main.o
+  compile lexer.o
+  compile parser.o
+  compile codegen.o
+  link    calc
+
+second build, nothing changed:
+  calc is up to date: nothing to do
+
+after editing ast.h:
+  compile parser.o
+  compile codegen.o
+  link    calc
+
+after editing lexer.c:
+  compile lexer.o
+  link    calc
+
+what can run in parallel (ninja -j):
+  step 1: codegen.o lexer.o main.o parser.o
+  step 2: calc
+```
+
+</Run>
+
+Each target has a modification time and a list of inputs. `build` rebuilds its inputs first, then rebuilds the target if it is missing or older than any input, exactly what make does. Editing `ast.h` rebuilds only the two objects that include it, then relinks. The last part groups the targets by depth in the graph: everything in step 1 can compile at the same time, and the link must wait for all of them. This graph, plus timestamps, is the whole idea behind make; real build systems add the details: header dependencies from `-MMD`, stored command lines so that changing a flag also forces a rebuild, and better scheduling.
+
+<Run title="6. A compiler cache" lang="cpp">
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <sstream>
+#include <string>
+
+// Build caching, the way ccache and sccache do it. make decides by timestamps,
+// so touching a file or switching git branches and back rebuilds it. A compiler
+// cache decides by content: it hashes everything that can change the output
+// (the compiler, the flags and the preprocessed source, with headers pasted in
+// and comments removed) and looks the hash up. A hit means the object file is
+// copied from the cache instead of compiled.
+
+std::map<std::string, std::string> files = {
+    {"shapes.h", "struct Circle { double r; };  // a circle\n"},
+    {"area.c",   "#include \"shapes.h\"\n// area of a circle\ndouble area(struct Circle c) { return 3.14159 * c.r * c.r; }\n"},
+};
+
+// A toy preprocessor: paste #include "x" files in, drop // comments.
+std::string preprocess(const std::string& name) {
+    std::istringstream in(files[name]);
+    std::string line, out;
+    while (std::getline(in, line)) {
+        if (line.rfind("#include \"", 0) == 0) { out += preprocess(line.substr(10, line.size() - 11)); continue; }
+        auto c = line.find("//");
+        if (c != std::string::npos) line.erase(c);
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        if (!line.empty()) out += line + "\n";
+    }
+    return out;
+}
+
+std::uint64_t fnv1a(const std::string& s) {                 // a simple 64-bit hash
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+std::map<std::uint64_t, std::string> cache;               // hash -> object file
+int compiles = 0;
+
+void compile(const char* what, const std::string& flags) {
+    std::uint64_t key = fnv1a("gcc-13.2|" + flags + "|" + preprocess("area.c"));
+    bool hit = cache.count(key);
+    if (!hit) { cache[key] = "area.o #" + std::to_string(++compiles); }
+    std::printf("%-34s key %016llx  %s\n", what, (unsigned long long)key,
+                hit ? "hit, copied from cache" : "miss, compiled");
+}
+
+int main() {
+    compile("first build, -O2", "-O2");
+    compile("touch area.c (same bytes)", "-O2");
+    std::string& src = files["area.c"];
+    src.replace(src.find("// area of a circle"), 19, "// circle area: pi r squared");
+    compile("edit a comment in area.c", "-O2");
+    compile("build with -O0 instead", "-O0");
+    std::string old = files["shapes.h"];
+    files["shapes.h"] = "struct Circle { float r; };\n";
+    compile("change shapes.h: double -> float", "-O2");
+    files["shapes.h"] = old;
+    compile("change shapes.h back", "-O2");
+    std::printf("\n6 builds, %d real compiles, %zu entries in the cache\n", compiles, cache.size());
+    return 0;
+}
+```
+
+```text
+first build, -O2                   key a82068f86e7437a8  miss, compiled
+touch area.c (same bytes)          key a82068f86e7437a8  hit, copied from cache
+edit a comment in area.c           key a82068f86e7437a8  hit, copied from cache
+build with -O0 instead             key 236a238c805e0cee  miss, compiled
+change shapes.h: double -> float   key 8aa0243a4cca4c31  miss, compiled
+change shapes.h back               key a82068f86e7437a8  hit, copied from cache
+
+6 builds, 3 real compiles, 3 entries in the cache
+```
+
+</Run>
+
+The toy preprocessor pastes in the included header and drops comments, and the cache key is a hash of that text plus the flags. Touching the file and editing a comment both give the same text, so both hit the cache where make would have recompiled. Changing a flag or a header changes the key. Changing the header back gives the original key again, and the old object file is still in the cache, so that is a hit too: this is why switching back to a branch you built yesterday is fast with ccache.
+
+## <span class="sec-tag">Build it</span>A tiny compiler
+
+The project joins the pieces into a real compiler. It reads an expression in two inputs `a` and `b`, parses it into a tree, and generates x86-64 assembly for a function `long expr(long a, long b)`. Under the System V calling convention (Core 4), `a` arrives in `rdi`, `b` in `rsi`, and the result goes back in `rax`. Because Compiler Explorer runs the compiler and not your output, the program checks itself: it runs the assembly it just wrote on a small simulator and compares the answer with evaluating the tree directly.
+
+<Run title="A compiler for arithmetic expressions, checked by simulation" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// The project: a complete compiler for arithmetic expressions. It has the same
+// stages as GCC or Clang, only tiny: lexing and parsing into an AST, then code
+// generation into x86-64 assembly (Intel syntax, System V calling convention:
+// the inputs a and b arrive in rdi and rsi, the result goes back in rax).
+// To prove the assembly is right without leaving the browser, the program then
+// runs its own output on a small x86-64 simulator and compares the answer with
+// evaluating the tree directly.
+
+// ---------- front end: parse straight into a tree ----------
+struct Node { char op; long value = 0; std::unique_ptr<Node> l, r; };
+using P = std::unique_ptr<Node>;
+
+struct Parser {
+    std::string s; std::size_t i = 0;
+    explicit Parser(std::string src) : s(std::move(src)) {}
+    char peek() { while (i < s.size() && s[i] == ' ') ++i; return i < s.size() ? s[i] : 0; }
+    [[noreturn]] void fail(const char* m) { throw std::runtime_error("column " + std::to_string(i) + ": " + m); }
+    P node(char op, P l = nullptr, P r = nullptr) { auto n = std::make_unique<Node>(); n->op = op; n->l = std::move(l); n->r = std::move(r); return n; }
+    P expr() { P x = term(); while (peek() == '+' || peek() == '-') { char o = s[i++]; x = node(o, std::move(x), term()); } return x; }
+    P term() { P x = unary(); while (peek() == '*' || peek() == '/') { char o = s[i++]; x = node(o, std::move(x), unary()); } return x; }
+    P unary() { if (peek() == '-') { ++i; return node('n', unary()); } return primary(); }
+    P primary() {
+        char c = peek();
+        if (c == '(') { ++i; P e = expr(); if (peek() != ')') fail("expected ')'"); ++i; return e; }
+        if (c == 'a' || c == 'b') { ++i; return node(c); }
+        if (!std::isdigit((unsigned char)c)) fail("expected a number, a, b or '('");
+        P n = node('#');
+        while (i < s.size() && std::isdigit((unsigned char)s[i])) n->value = n->value * 10 + (s[i++] - '0');
+        return n;
+    }
+    P parse() { P e = expr(); if (peek()) fail("unexpected text"); return e; }
+};
+
+// ---------- back end: a stack-based code generator ----------
+// Every subexpression leaves its value in rax. For a binary operator: compute
+// the right side, push it, compute the left side, pop the right side into rcx,
+// combine. Simple and always correct; real compilers allocate registers instead.
+void gen(const Node& n, std::vector<std::string>& out) {
+    switch (n.op) {
+        case '#': out.push_back("mov rax, " + std::to_string(n.value)); return;
+        case 'a': out.push_back("mov rax, rdi"); return;
+        case 'b': out.push_back("mov rax, rsi"); return;
+        case 'n': gen(*n.l, out); out.push_back("neg rax"); return;
+    }
+    gen(*n.r, out);
+    out.push_back("push rax");
+    gen(*n.l, out);
+    out.push_back("pop rcx");
+    switch (n.op) {
+        case '+': out.push_back("add rax, rcx"); break;
+        case '-': out.push_back("sub rax, rcx"); break;
+        case '*': out.push_back("imul rax, rcx"); break;
+        case '/': out.push_back("cqo"); out.push_back("idiv rcx"); break;  // rdx:rax / rcx
+    }
+}
+
+// ---------- check: run the assembly text on a tiny x86-64 simulator ----------
+long simulate(const std::vector<std::string>& code, long a, long b) {
+    std::map<std::string, long> reg{{"rax", 0}, {"rcx", 0}, {"rdx", 0}, {"rdi", a}, {"rsi", b}};
+    std::vector<long> stack;
+    for (const std::string& line : code) {
+        std::istringstream in(line);
+        std::string op, x, y;
+        in >> op >> x >> y;
+        if (!x.empty() && x.back() == ',') x.pop_back();
+        auto val = [&](const std::string& s) { return reg.count(s) ? reg[s] : std::stol(s); };
+        if (op == "mov") reg[x] = val(y);
+        else if (op == "add") reg[x] += val(y);
+        else if (op == "sub") reg[x] -= val(y);
+        else if (op == "imul") reg[x] *= val(y);
+        else if (op == "neg") reg[x] = -reg[x];
+        else if (op == "push") stack.push_back(reg[x]);
+        else if (op == "pop") { reg[x] = stack.back(); stack.pop_back(); }
+        else if (op == "cqo") reg["rdx"] = reg["rax"] < 0 ? -1 : 0;
+        else if (op == "idiv") { long d = val(x); long q = reg["rax"] / d; reg["rdx"] = reg["rax"] % d; reg["rax"] = q; }
+        else if (op == "ret") break;
+        else throw std::runtime_error("simulator: unknown instruction " + op);
+    }
+    return reg["rax"];
+}
+
+long eval(const Node& n, long a, long b) {
+    switch (n.op) {
+        case '#': return n.value;  case 'a': return a;  case 'b': return b;
+        case 'n': return -eval(*n.l, a, b);
+        case '+': return eval(*n.l, a, b) + eval(*n.r, a, b);
+        case '-': return eval(*n.l, a, b) - eval(*n.r, a, b);
+        case '*': return eval(*n.l, a, b) * eval(*n.r, a, b);
+        default:  return eval(*n.l, a, b) / eval(*n.r, a, b);
+    }
+}
+
+int main() {
+    const char* programs[] = {"(a + b) * (a - b)", "2 * a - 10 / b", "-(a * 3 + 4) / -b", "a * (b +"};
+    for (const char* src : programs) {
+        std::printf("// expr(a, b) = %s\n", src);
+        try {
+            Parser p{src};
+            P tree = p.parse();
+            std::vector<std::string> code;
+            gen(*tree, code);
+            code.push_back("ret");
+            std::printf(".intel_syntax noprefix\n.section .note.GNU-stack,\"\",@progbits\n.text\n.globl expr\nexpr:\n");
+            for (const std::string& line : code) std::printf("    %s\n", line.c_str());
+            std::printf("// %zu instructions\n", code.size());
+            for (auto [a, b] : {std::pair{7L, 3L}, std::pair{-12L, 5L}}) {
+                long got = simulate(code, a, b), want = eval(*tree, a, b);
+                std::printf("// a = %ld, b = %ld: simulated %ld, tree says %ld, %s\n",
+                            a, b, got, want, got == want ? "match" : "MISMATCH");
+            }
+        } catch (const std::exception& e) {
+            std::printf("// error at %s\n", e.what());
+        }
+        std::printf("\n");
+    }
+    return 0;
+}
+```
+
+```text
+// expr(a, b) = (a + b) * (a - b)
+.intel_syntax noprefix
+.section .note.GNU-stack,"",@progbits
+.text
+.globl expr
+expr:
+    mov rax, rsi
+    push rax
+    mov rax, rdi
+    pop rcx
+    sub rax, rcx
+    push rax
+    mov rax, rsi
+    push rax
+    mov rax, rdi
+    pop rcx
+    add rax, rcx
+    pop rcx
+    imul rax, rcx
+    ret
+// 14 instructions
+// a = 7, b = 3: simulated 40, tree says 40, match
+// a = -12, b = 5: simulated 119, tree says 119, match
+
+// expr(a, b) = 2 * a - 10 / b
+.intel_syntax noprefix
+.section .note.GNU-stack,"",@progbits
+.text
+.globl expr
+expr:
+    mov rax, rsi
+    push rax
+    mov rax, 10
+    pop rcx
+    cqo
+    idiv rcx
+    push rax
+    mov rax, rdi
+    push rax
+    mov rax, 2
+    pop rcx
+    imul rax, rcx
+    pop rcx
+    sub rax, rcx
+    ret
+// 15 instructions
+// a = 7, b = 3: simulated 11, tree says 11, match
+// a = -12, b = 5: simulated -26, tree says -26, match
+
+// expr(a, b) = -(a * 3 + 4) / -b
+.intel_syntax noprefix
+.section .note.GNU-stack,"",@progbits
+.text
+.globl expr
+expr:
+    mov rax, rsi
+    neg rax
+    push rax
+    mov rax, 4
+    push rax
+    mov rax, 3
+    push rax
+    mov rax, rdi
+    pop rcx
+    imul rax, rcx
+    pop rcx
+    add rax, rcx
+    neg rax
+    pop rcx
+    cqo
+    idiv rcx
+    ret
+// 17 instructions
+// a = 7, b = 3: simulated 8, tree says 8, match
+// a = -12, b = 5: simulated -6, tree says -6, match
+
+// expr(a, b) = a * (b +
+// error at column 8: expected a number, a, b or '('
+```
+
+</Run>
+
+How the code generator works:
+
+- Every node leaves its value in `rax`. A number becomes `mov rax, 12`, and a name becomes `mov rax, rdi` or `mov rax, rsi`.
+- For a binary operator, it generates the right side, pushes `rax` on the stack, generates the left side, then pops the right side into `rcx` and combines: `add rax, rcx`, `sub rax, rcx` or `imul rax, rcx`.
+- Division needs `cqo` first, which sign-extends `rax` into `rdx`, because `idiv` divides the 128-bit value `rdx:rax`. The quotient is left in `rax`.
+- Unary minus is `neg rax`.
+
+This is a **stack machine** code generator: it needs no register allocator, because every intermediate value goes on the stack, and it is correct for any expression. It is also slow, like GCC at `-O0`, which works in much the same way. The two exercises below improve it the way a real back end would.
+
+To run the output on your own computer, save one function's assembly as `expr.s` and write a `main.c` that declares `long expr(long a, long b);` and prints `expr(7, 3)`. Then `gcc main.c expr.s -o test` assembles and links them, and `./test` prints the same 40 the simulator did. The `.note.GNU-stack` line tells the linker the stack doesn't need to be executable, which avoids a warning.
+
+## Check yourself
+
+<Quiz q={[
+  {q:"Which stage of the compiler decides that 2 + 3 * x means 2 + (3 * x)?", o:["The lexer","The parser, through the shape of the tree it builds","The register allocator","The linker"], a:1, w:"The lexer only produces tokens. The parser's grammar gives * higher precedence, so the * node becomes a child of the + node."},
+  {q:"What is the main property of SSA form?", o:["Every instruction uses at most one register","Every variable is assigned exactly once","The program has no loops","All values are stored on the stack"], a:1, w:"Static single assignment means each name has one definition. Where control flow joins, a phi instruction chooses between values. This makes data flow easy to follow for optimisation passes."},
+  {q:"You build the same file with -O2 and with -O2 -g. What is different?", o:["The -g build runs much more slowly","The machine code differs","The -g build has extra .debug_ sections, and the code is the same","The -g build cannot be optimised"], a:2, w:"-g adds DWARF sections that map addresses to lines and describe variables. They are not loaded when the program runs, so performance is unchanged. -O0 is what makes debug builds slow."},
+  {q:"Why do build systems need gcc -MMD or something like it?", o:["To compile faster","Because a .c file's dependencies include every header it includes, which the Makefile does not list by hand","To strip debug information","To run the linker in parallel"], a:1, w:"If parser.c includes ast.h, editing ast.h must rebuild parser.o. -MMD writes a .d file listing those headers, so the build graph is complete without maintaining it by hand."},
+  {q:"You edit only a comment in a .c file. What do make and ccache do?", o:["Both skip the file","make recompiles it because the timestamp changed; ccache finds the same preprocessed text and returns the stored object","make skips it; ccache recompiles it","Both recompile it"], a:1, w:"make compares modification times, so any save triggers a rebuild. ccache hashes the preprocessed text, which drops comments, so the key is unchanged and the cached object is used."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fold constants in the tree
+
+Add a pass to the project's compiler that replaces any subtree with no `a` or `b` in it by a single number before generating code. Compare the instruction counts before and after, and check that the answers don't change.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Constant folding on the AST" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// Exercise 1: constant folding on the tree, before code generation.
+// Any operator whose operands are both numbers is replaced by a number, working
+// from the leaves up, so (2 + 3) * 4 folds all the way to 20.
+
+// ---------- front end: parse straight into a tree ----------
+struct Node { char op; long value = 0; std::unique_ptr<Node> l, r; };
+using P = std::unique_ptr<Node>;
+
+struct Parser {
+    std::string s; std::size_t i = 0;
+    explicit Parser(std::string src) : s(std::move(src)) {}
+    char peek() { while (i < s.size() && s[i] == ' ') ++i; return i < s.size() ? s[i] : 0; }
+    [[noreturn]] void fail(const char* m) { throw std::runtime_error("column " + std::to_string(i) + ": " + m); }
+    P node(char op, P l = nullptr, P r = nullptr) { auto n = std::make_unique<Node>(); n->op = op; n->l = std::move(l); n->r = std::move(r); return n; }
+    P expr() { P x = term(); while (peek() == '+' || peek() == '-') { char o = s[i++]; x = node(o, std::move(x), term()); } return x; }
+    P term() { P x = unary(); while (peek() == '*' || peek() == '/') { char o = s[i++]; x = node(o, std::move(x), unary()); } return x; }
+    P unary() { if (peek() == '-') { ++i; return node('n', unary()); } return primary(); }
+    P primary() {
+        char c = peek();
+        if (c == '(') { ++i; P e = expr(); if (peek() != ')') fail("expected ')'"); ++i; return e; }
+        if (c == 'a' || c == 'b') { ++i; return node(c); }
+        if (!std::isdigit((unsigned char)c)) fail("expected a number, a, b or '('");
+        P n = node('#');
+        while (i < s.size() && std::isdigit((unsigned char)s[i])) n->value = n->value * 10 + (s[i++] - '0');
+        return n;
+    }
+    P parse() { P e = expr(); if (peek()) fail("unexpected text"); return e; }
+};
+
+// ---------- back end: the stack-based code generator from the project ----------
+void gen(const Node& n, std::vector<std::string>& out) {
+    switch (n.op) {
+        case '#': out.push_back("mov rax, " + std::to_string(n.value)); return;
+        case 'a': out.push_back("mov rax, rdi"); return;
+        case 'b': out.push_back("mov rax, rsi"); return;
+        case 'n': gen(*n.l, out); out.push_back("neg rax"); return;
+    }
+    gen(*n.r, out);
+    out.push_back("push rax");
+    gen(*n.l, out);
+    out.push_back("pop rcx");
+    switch (n.op) {
+        case '+': out.push_back("add rax, rcx"); break;
+        case '-': out.push_back("sub rax, rcx"); break;
+        case '*': out.push_back("imul rax, rcx"); break;
+        case '/': out.push_back("cqo"); out.push_back("idiv rcx"); break;  // rdx:rax / rcx
+    }
+}
+
+// ---------- the simulator from the project ----------
+long simulate(const std::vector<std::string>& code, long a, long b) {
+    std::map<std::string, long> reg{{"rax", 0}, {"rcx", 0}, {"rdx", 0}, {"rdi", a}, {"rsi", b}};
+    std::vector<long> stack;
+    for (const std::string& line : code) {
+        std::istringstream in(line);
+        std::string op, x, y;
+        in >> op >> x >> y;
+        if (!x.empty() && x.back() == ',') x.pop_back();
+        auto val = [&](const std::string& s) { return reg.count(s) ? reg[s] : std::stol(s); };
+        if (op == "mov") reg[x] = val(y);
+        else if (op == "add") reg[x] += val(y);
+        else if (op == "sub") reg[x] -= val(y);
+        else if (op == "imul") reg[x] *= val(y);
+        else if (op == "neg") reg[x] = -reg[x];
+        else if (op == "push") stack.push_back(reg[x]);
+        else if (op == "pop") { reg[x] = stack.back(); stack.pop_back(); }
+        else if (op == "cqo") reg["rdx"] = reg["rax"] < 0 ? -1 : 0;
+        else if (op == "idiv") { long d = val(x); long q = reg["rax"] / d; reg["rdx"] = reg["rax"] % d; reg["rax"] = q; }
+        else if (op == "ret") break;
+        else throw std::runtime_error("simulator: unknown instruction " + op);
+    }
+    return reg["rax"];
+}
+
+long eval(const Node& n, long a, long b) {
+    switch (n.op) {
+        case '#': return n.value;  case 'a': return a;  case 'b': return b;
+        case 'n': return -eval(*n.l, a, b);
+        case '+': return eval(*n.l, a, b) + eval(*n.r, a, b);
+        case '-': return eval(*n.l, a, b) - eval(*n.r, a, b);
+        case '*': return eval(*n.l, a, b) * eval(*n.r, a, b);
+        default:  return eval(*n.l, a, b) / eval(*n.r, a, b);
+    }
+}
+
+// Returns true if the node is now a number.
+bool fold(P& n) {
+    if (n->op == '#' || n->op == 'a' || n->op == 'b') return n->op == '#';
+    bool l = fold(n->l), r = n->r ? fold(n->r) : true;
+    if (!l || !r) return false;
+    long x = n->l->value, y = n->r ? n->r->value : 0;
+    if (n->op == '/' && y == 0) return false;          // leave x / 0 for run time
+    long v = n->op == 'n' ? -x : n->op == '+' ? x + y : n->op == '-' ? x - y
+           : n->op == '*' ? x * y : x / y;
+    n = std::make_unique<Node>(); n->op = '#'; n->value = v;
+    return true;
+}
+
+int main() {
+    for (const char* src : {"a * (2 + 3) - 8 / 4 * b", "(1 + 2) * (3 + 4)", "b - -(6 / 3)"}) {
+        P tree = Parser{src}.parse();
+        std::vector<std::string> before, after;
+        gen(*tree, before);
+        fold(tree);
+        gen(*tree, after);
+        bool ok = simulate(after, 7, 3) == simulate(before, 7, 3);
+        std::printf("%-26s %2zu instructions -> %2zu after folding, same answer at a=7, b=3: %s\n",
+                    src, before.size(), after.size(), ok ? "yes" : "no");
+        for (const std::string& line : after) std::printf("    %s\n", line.c_str());
+    }
+    return 0;
+}
+```
+
+```text
+a * (2 + 3) - 8 / 4 * b    22 instructions -> 13 after folding, same answer at a=7, b=3: yes
+    mov rax, rsi
+    push rax
+    mov rax, 2
+    pop rcx
+    imul rax, rcx
+    push rax
+    mov rax, 5
+    push rax
+    mov rax, rdi
+    pop rcx
+    imul rax, rcx
+    pop rcx
+    sub rax, rcx
+(1 + 2) * (3 + 4)          13 instructions ->  1 after folding, same answer at a=7, b=3: yes
+    mov rax, 21
+b - -(6 / 3)               11 instructions ->  5 after folding, same answer at a=7, b=3: yes
+    mov rax, -2
+    push rax
+    mov rax, rsi
+    pop rcx
+    sub rax, rcx
+```
+
+</Run>
+
+`fold` works bottom-up: it folds both children first, and if both are now numbers it computes the operator and turns the node into a number. `(1 + 2) * (3 + 4)` becomes a single `mov rax, 21`. In the first expression only the parts without variables fold, so `a * (2 + 3) - 8 / 4 * b` becomes `a * 5 - 2 * b`, and nine instructions disappear. Dividing by a constant zero must not be folded, since the program would crash at compile time instead of at run time; the solution leaves such a node alone. This is the same pass GCC runs on GIMPLE, done on the tree instead.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Use the operands directly
+
+The stack-machine generator pushes and pops for every operator. When the right side of an operator is a number or a name, x86-64 can use it directly: `add rax, rsi` or `imul rax, 4`. Change the generator to do that, and check the results by simulation.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Immediate and register operands" lang="cpp">
+
+```cpp
+#include <cctype>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+// Exercise 2: use the operand forms x86 already has. When the right-hand side
+// is a number or a variable, there is no need to push and pop: "add rax, 5" and
+// "add rax, rsi" are single instructions. Only idiv can't take a number, so the
+// divisor goes into rcx first.
+
+// ---------- front end: parse straight into a tree ----------
+struct Node { char op; long value = 0; std::unique_ptr<Node> l, r; };
+using P = std::unique_ptr<Node>;
+
+struct Parser {
+    std::string s; std::size_t i = 0;
+    explicit Parser(std::string src) : s(std::move(src)) {}
+    char peek() { while (i < s.size() && s[i] == ' ') ++i; return i < s.size() ? s[i] : 0; }
+    [[noreturn]] void fail(const char* m) { throw std::runtime_error("column " + std::to_string(i) + ": " + m); }
+    P node(char op, P l = nullptr, P r = nullptr) { auto n = std::make_unique<Node>(); n->op = op; n->l = std::move(l); n->r = std::move(r); return n; }
+    P expr() { P x = term(); while (peek() == '+' || peek() == '-') { char o = s[i++]; x = node(o, std::move(x), term()); } return x; }
+    P term() { P x = unary(); while (peek() == '*' || peek() == '/') { char o = s[i++]; x = node(o, std::move(x), unary()); } return x; }
+    P unary() { if (peek() == '-') { ++i; return node('n', unary()); } return primary(); }
+    P primary() {
+        char c = peek();
+        if (c == '(') { ++i; P e = expr(); if (peek() != ')') fail("expected ')'"); ++i; return e; }
+        if (c == 'a' || c == 'b') { ++i; return node(c); }
+        if (!std::isdigit((unsigned char)c)) fail("expected a number, a, b or '('");
+        P n = node('#');
+        while (i < s.size() && std::isdigit((unsigned char)s[i])) n->value = n->value * 10 + (s[i++] - '0');
+        return n;
+    }
+    P parse() { P e = expr(); if (peek()) fail("unexpected text"); return e; }
+};
+
+// ---------- back end: the stack-based code generator from the project ----------
+void gen(const Node& n, std::vector<std::string>& out) {
+    switch (n.op) {
+        case '#': out.push_back("mov rax, " + std::to_string(n.value)); return;
+        case 'a': out.push_back("mov rax, rdi"); return;
+        case 'b': out.push_back("mov rax, rsi"); return;
+        case 'n': gen(*n.l, out); out.push_back("neg rax"); return;
+    }
+    gen(*n.r, out);
+    out.push_back("push rax");
+    gen(*n.l, out);
+    out.push_back("pop rcx");
+    switch (n.op) {
+        case '+': out.push_back("add rax, rcx"); break;
+        case '-': out.push_back("sub rax, rcx"); break;
+        case '*': out.push_back("imul rax, rcx"); break;
+        case '/': out.push_back("cqo"); out.push_back("idiv rcx"); break;  // rdx:rax / rcx
+    }
+}
+
+// ---------- the simulator from the project ----------
+long simulate(const std::vector<std::string>& code, long a, long b) {
+    std::map<std::string, long> reg{{"rax", 0}, {"rcx", 0}, {"rdx", 0}, {"rdi", a}, {"rsi", b}};
+    std::vector<long> stack;
+    for (const std::string& line : code) {
+        std::istringstream in(line);
+        std::string op, x, y;
+        in >> op >> x >> y;
+        if (!x.empty() && x.back() == ',') x.pop_back();
+        auto val = [&](const std::string& s) { return reg.count(s) ? reg[s] : std::stol(s); };
+        if (op == "mov") reg[x] = val(y);
+        else if (op == "add") reg[x] += val(y);
+        else if (op == "sub") reg[x] -= val(y);
+        else if (op == "imul") reg[x] *= val(y);
+        else if (op == "neg") reg[x] = -reg[x];
+        else if (op == "push") stack.push_back(reg[x]);
+        else if (op == "pop") { reg[x] = stack.back(); stack.pop_back(); }
+        else if (op == "cqo") reg["rdx"] = reg["rax"] < 0 ? -1 : 0;
+        else if (op == "idiv") { long d = val(x); long q = reg["rax"] / d; reg["rdx"] = reg["rax"] % d; reg["rax"] = q; }
+        else if (op == "ret") break;
+        else throw std::runtime_error("simulator: unknown instruction " + op);
+    }
+    return reg["rax"];
+}
+
+long eval(const Node& n, long a, long b) {
+    switch (n.op) {
+        case '#': return n.value;  case 'a': return a;  case 'b': return b;
+        case 'n': return -eval(*n.l, a, b);
+        case '+': return eval(*n.l, a, b) + eval(*n.r, a, b);
+        case '-': return eval(*n.l, a, b) - eval(*n.r, a, b);
+        case '*': return eval(*n.l, a, b) * eval(*n.r, a, b);
+        default:  return eval(*n.l, a, b) / eval(*n.r, a, b);
+    }
+}
+
+bool leaf(const Node& n) { return n.op == '#' || n.op == 'a' || n.op == 'b'; }
+std::string operand(const Node& n) {
+    return n.op == 'a' ? "rdi" : n.op == 'b' ? "rsi" : std::to_string(n.value);
+}
+
+void gen2(const Node& n, std::vector<std::string>& out) {
+    if (leaf(n) || n.op == 'n') {
+        if (n.op == 'n') { gen2(*n.l, out); out.push_back("neg rax"); }
+        else out.push_back("mov rax, " + operand(n));
+        return;
+    }
+    std::string rhs = "rcx";
+    if (leaf(*n.r)) {
+        gen2(*n.l, out);
+        rhs = operand(*n.r);
+        if (n.op == '/') { out.push_back("mov rcx, " + rhs); rhs = "rcx"; }
+    } else {
+        gen2(*n.r, out);
+        out.push_back("push rax");
+        gen2(*n.l, out);
+        out.push_back("pop rcx");
+    }
+    switch (n.op) {
+        case '+': out.push_back("add rax, " + rhs); break;
+        case '-': out.push_back("sub rax, " + rhs); break;
+        case '*': out.push_back("imul rax, " + rhs); break;
+        case '/': out.push_back("cqo"); out.push_back("idiv " + rhs); break;
+    }
+}
+
+int main() {
+    for (const char* src : {"(a + b) * (a - b)", "2 * a - 10 / b", "a * 3 + b * 4 - 5"}) {
+        P tree = Parser{src}.parse();
+        std::vector<std::string> plain, better;
+        gen(*tree, plain);
+        gen2(*tree, better);
+        bool ok = true;
+        for (auto [a, b] : {std::pair{7L, 3L}, std::pair{-12L, 5L}, std::pair{100L, -9L}})
+            ok = ok && simulate(better, a, b) == eval(*tree, a, b);
+        std::printf("%-20s %2zu -> %2zu instructions, correct on 3 inputs: %s\n",
+                    src, plain.size(), better.size(), ok ? "yes" : "no");
+        for (const std::string& line : better) std::printf("    %s\n", line.c_str());
+    }
+    return 0;
+}
+```
+
+```text
+(a + b) * (a - b)    13 ->  7 instructions, correct on 3 inputs: yes
+    mov rax, rdi
+    sub rax, rsi
+    push rax
+    mov rax, rdi
+    add rax, rsi
+    pop rcx
+    imul rax, rcx
+2 * a - 10 / b       14 ->  9 instructions, correct on 3 inputs: yes
+    mov rax, 10
+    mov rcx, rsi
+    cqo
+    idiv rcx
+    push rax
+    mov rax, 2
+    imul rax, rdi
+    pop rcx
+    sub rax, rcx
+a * 3 + b * 4 - 5    17 ->  8 instructions, correct on 3 inputs: yes
+    mov rax, rsi
+    imul rax, 4
+    push rax
+    mov rax, rdi
+    imul rax, 3
+    pop rcx
+    add rax, rcx
+    sub rax, 5
+```
+
+</Run>
+
+`gen2` asks whether the right child is a leaf. If it is, it generates the left side into `rax` and applies the operator to the leaf's operand in the same instruction, with no push or pop. Only when the right side is itself an expression does it fall back to the stack. Division is the exception: `idiv` can't take an immediate, so the divisor goes into `rcx` first. `a * 3 + b * 4 - 5` drops from 17 instructions to 8. A real back end goes further with a register allocator, keeping several values in registers at once so that no stack traffic is needed at all, but this one change is already the kind of thing instruction selection does. The output assembles and runs with real GCC and gives the same answers.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find a dependency cycle
+
+A build graph must have no cycles, or there is no order to build it in. Write a function that finds a cycle in a dependency graph and prints it, and test it on a graph where a generated header depends on the program that generates it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Cycle detection with three colours" lang="cpp">
+
+```cpp
+#include <algorithm>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+
+// Exercise 3: a build graph must have no cycles, or there is no order to build
+// it in. make prints "Circular a <- b dependency dropped" and carries on;
+// Ninja refuses with "dependency cycle: a -> b -> a". This finds the cycle with a
+// depth-first search that colours each node: white (not seen), grey (on the
+// current path) or black (finished). Reaching a grey node means a cycle.
+
+using Graph = std::map<std::string, std::vector<std::string>>;
+enum Colour { White, Grey, Black };
+
+bool dfs(const Graph& g, const std::string& n, std::map<std::string, Colour>& c,
+         std::vector<std::string>& path, std::vector<std::string>& cycle) {
+    c[n] = Grey;
+    path.push_back(n);
+    auto it = g.find(n);
+    if (it != g.end())
+        for (const std::string& d : it->second) {
+            if (c[d] == Grey) {                                   // back to the current path
+                auto start = std::find(path.begin(), path.end(), d);
+                cycle.assign(start, path.end());
+                cycle.push_back(d);
+                return true;
+            }
+            if (c[d] == White && dfs(g, d, c, path, cycle)) return true;
+        }
+    path.pop_back();
+    c[n] = Black;
+    return false;
+}
+
+void check(const char* name, const Graph& g) {
+    std::map<std::string, Colour> c;
+    std::vector<std::string> path, cycle;
+    for (const auto& [n, _] : g)
+        if (c[n] == White && dfs(g, n, c, path, cycle)) break;
+    std::printf("%s: ", name);
+    if (cycle.empty()) { std::printf("no cycle, can be built\n"); return; }
+    std::printf("dependency cycle:");
+    for (std::size_t i = 0; i < cycle.size(); ++i) std::printf("%s %s", i ? " ->" : "", cycle[i].c_str());
+    std::printf("\n");
+}
+
+int main() {
+    Graph ok = {{"app", {"main.o", "util.o"}}, {"main.o", {"main.c", "util.h"}}, {"util.o", {"util.c", "util.h"}}};
+    Graph bad = ok;
+    bad["util.h"] = {"config.h"};                 // a generated header...
+    bad["config.h"] = {"app"};                    // ...made by running the app itself
+    check("good build", ok);
+    check("bad build", bad);
+    return 0;
+}
+```
+
+```text
+good build: no cycle, can be built
+bad build: dependency cycle: app -> main.o -> util.h -> config.h -> app
+```
+
+</Run>
+
+The search colours each target white (not visited), grey (on the current path) or black (finished, with no cycle below it). Meeting a grey node means the path has come back to itself, and the part of the path from that node on is the cycle. Meeting a black node is fine: it was reached by another route and has already been checked. This is depth-first search, and with the order in which nodes turn black it is also how a build system works out a valid build order, a topological sort. Ninja stops with "dependency cycle: app -> main.o -> util.h -> config.h -> app"; make prints a warning about a circular dependency, drops one edge and carries on, which usually hides the mistake.
+
+</details>
+
+</div>

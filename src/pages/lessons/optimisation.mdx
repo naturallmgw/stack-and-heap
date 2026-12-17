@@ -7,8 +7,8 @@ module: k12
 meta: Core · Internals · about 75 minutes · 8 programs · 5-question quiz · 3 exercises
 lede: "The compiler does not translate your code line by line. It is free to produce any machine code that behaves the same as your program, and at -O2 it rewrites a great deal: it copies functions into their callers, works out values at compile time, deletes code whose results nobody reads and turns loops into SIMD instructions. This lesson shows what the optimisation levels do, why inlining matters more than any single trick, how aliasing and floating-point rules limit the optimiser, and what link-time and profile-guided optimisation add. The project gets a loop vectorised and proves it from the compiler's own report."
 next:
-  href: "#track-f"
-  label: "Back to the course map"
+  href: lessons/inside-the-toolchain/
+  label: "Next: inside the toolchain"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';
@@ -563,15 +563,15 @@ int main() {
 ```
 
 ```text
-<source>:20:23: optimized: loop vectorized using 16 byte vectors
-<source>:14:23: optimized: loop vectorized using 16 byte vectors
-<source>:14:23: optimized:  loop versioned for vectorization because of possible aliasing
-<source>:14:23: optimized: loop vectorized using 8 byte vectors
-<source>:20:23: optimized: loop vectorized using 16 byte vectors
-<source>:20:23: optimized: loop vectorized using 8 byte vectors
-<source>:33:23: optimized: loop vectorized using 16 byte vectors
-<source>:42:23: optimized: loop vectorized using 16 byte vectors
-<source>:51:23: optimized: loop vectorized using 16 byte vectors
+example.c:20:23: optimized: loop vectorized using 16 byte vectors
+example.c:14:23: optimized: loop vectorized using 16 byte vectors
+example.c:14:23: optimized:  loop versioned for vectorization because of possible aliasing
+example.c:14:23: optimized: loop vectorized using 8 byte vectors
+example.c:20:23: optimized: loop vectorized using 16 byte vectors
+example.c:20:23: optimized: loop vectorized using 8 byte vectors
+example.c:33:23: optimized: loop vectorized using 16 byte vectors
+example.c:42:23: optimized: loop vectorized using 16 byte vectors
+example.c:51:23: optimized: loop vectorized using 16 byte vectors
 
 out[10] = 11.0, all three versions agree: yes
 sum_ints = 8386560, sum_floats = 4193280.0
