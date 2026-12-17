@@ -1,23 +1,65 @@
 ---
 layout: ../../layouts/Lesson.astro
-title: References vs pointers
+title: "From C to C++"
 track: p
 num: 1
 module: p1
-meta: C++ · Intermediate · about 30 minutes · after Foundations 7
-lede: A pointer is a variable that holds an address. A reference is a second name for an object that already exists. Almost every difference follows from that.
+meta: C++ · Intermediate · about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "C++ began as C with more to say. Everything you learned in the C track still compiles, but C++ gives you better ways to write most of it: strings that manage their own memory, references that can't be null, functions that share a name, namespaces that keep libraries apart, and a compiler that works out types for you. This lesson moves you across, shows exactly what each new feature does underneath, and ends by rewriting the C word counter in idiomatic C++."
 next:
   href: lessons/classes-and-objects/
   label: "Next: classes and objects"
 ---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
 
-## Step through it
+## <span class="sec-tag">The picture</span>Same machine, safer spellings
 
-Press Next line and watch memory on the right. Pay attention to the line near the end: it is the most common mistake people make with references.
+<Fig name="p1-c-to-cpp" wide caption="Most of what this lesson adds is a safer way to write something you already do in C. On the right, a reference and a pointer both lead to the same int. The pointer is a separate variable that holds an address; the reference is a second name for the int itself, so assigning to it changes the int rather than what it refers to." />
+
+Three ideas carry this lesson:
+
+1. **C++ keeps C's machine model.** Objects still live on the stack, in static storage or on the heap, functions still compile to the same calls, and nothing in this lesson adds a garbage collector or a hidden runtime. A C++ program costs what the equivalent C costs.
+2. **The new features move checks to compile time.** A reference can't be null, an overload is chosen by type, `nullptr` can't be mistaken for an integer, `std::string` can't overflow a buffer. Each one turns a class of run-time bugs into either a compile error or something that can't be written.
+3. **Write C++ as C++.** Code that compiles as both languages is rarely good C++. The goal is to reach for `std::string`, references and the standard library first, and for raw pointers and arrays only when you need what they do.
+
+## <span class="sec-tag">The theory</span>What C++ adds on day one
+
+### Building C++
+
+The C++ compilers are the same programs under other names: `g++` and `clang++`, or `cl` for MSVC, which picks the language from the file extension. Use `.cpp` for source files and `.hpp` or `.h` for headers. The standard headers drop the `.h`: `iostream`, `string`, `vector`. The C library is still there, renamed with a `c` in front and its names placed in `std`: `cstdio`, `cstring`, `cmath`.
+
+```console
+$ g++ -std=c++23 -Wall -Wextra -O2 hello.cpp -o hello
+```
+
+Pick the standard explicitly. C++11 started "modern" C++, C++17 and C++20 added most of what this course uses, and C++23 is current. Each is a superset of the one before, apart from a few removed features.
+
+### Namespaces
+
+C has one global space for every function name, so libraries prefix their names by hand: `SDL_Init`, `png_read_info`, `sqlite3_open`. C++ gives the prefix a name of its own. Everything in the standard library is inside `namespace std`, which is why you write `std::string`. You can open any namespace again and add to it, and nest them: `company::net::connect`.
+
+`using std::string;` brings one name into the current scope, and `using namespace std;` brings all of them. The second is fine in a small `.cpp` file and a real problem in a header, where it silently changes the meaning of every file that includes it. This course writes `std::` everywhere.
+
+### iostream and std::string
+
+`std::cout << x` prints `x`, and the compiler picks the right output code from the type of `x`, so there's no format string to get wrong. `std::cin >> x` reads a whitespace-separated value into `x`, and `std::getline(std::cin, line)` reads a whole line. `'\n'` ends a line; `std::endl` ends it and also flushes the stream, which is slower and rarely what you need.
+
+`std::string` is the replacement for `char` arrays. It owns a block of characters on the heap, frees it when the string goes out of scope, and grows when you append. `+` and `+=` join strings, `==` compares the text (not the address), and `size()`, `find()`, `substr()`, `starts_with()` and `ends_with()` do what they say. Short strings (up to 15 characters with GCC's library, 22 with Clang's) are stored inside the string object itself, so they never touch the heap. When a C function needs a `const char*`, `s.c_str()` gives one.
+
+### References
+
+A **reference** is a second name for an object that already exists. `int& r = score;` doesn't create a new `int`; from then on `r` and `score` are the same object. That gives references three rules that pointers don't have:
+
+- A reference must be bound when it is created, and it can't be bound to nothing. There is no null reference.
+- It can't be re-bound. `r = bonus;` doesn't make `r` refer to `bonus`; it copies the value of `bonus` into `score`.
+- You use it like the object itself: no `*` to reach the value, no `&` at the call site.
+
+The main use is in function parameters. `void normalise(std::string& s)` can change the caller's string; `void print(const std::string& s)` reads it without making a copy. Step through the stepper below and watch the line where `r = bonus` runs.
 
 <div class="stepper" data-s="refs"></div>
-
-## Side by side
 
 | | Pointer `int* p` | Reference `int& r` |
 |---|---|---|
@@ -29,56 +71,434 @@ Press Next line and watch memory on the right. Pay attention to the line near th
 | `sizeof` gives | Size of the pointer, 8 on 64-bit | Size of the object |
 | Can go in a `std::vector` | Yes | No, use `std::reference_wrapper` |
 
-## Which one for function parameters
+Which one for a parameter:
+
+- **Small values** such as `int`, `double` or a pointer: pass by value. Copying 8 bytes is cheaper than going through an address.
+- **Large objects you only read**, such as a `std::string` or a `std::vector`: `const T&`.
+- **Objects you change**: `T&`.
+- **Something that may be absent**: a pointer, where `nullptr` means "none", or `std::optional` for a value.
+
+A reference to a `const` can bind to a temporary, and when it does, the temporary lives as long as the reference. That is why `print(std::string("hi"))` works with a `const std::string&` parameter. A plain `T&` can't bind to a temporary, because changing a value that is about to disappear is almost certainly a mistake.
+
+### Overloading and default arguments
+
+C++ lets several functions share a name if their parameter types differ. The compiler chooses one at compile time by ranking how well each argument converts: an exact match beats a promotion (`char` to `int`, `float` to `double`), which beats a standard conversion (`int` to `double`, a pointer to `bool`), which beats a conversion through a constructor (`const char*` to `std::string`). If two candidates tie, the call is ambiguous and doesn't compile.
+
+To keep overloads apart in the object file, the compiler **mangles** each name with its parameter types: `show(int)` becomes `_Z4showi` and `show(double)` becomes `_Z4showd`. `c++filt` turns them back into readable names. Mangling is why calling a C function from C++ needs `extern "C"`, which Core 2 covers.
+
+A **default argument** fills in a parameter the caller leaves off: `greet(name, greeting = "Hello")`. Defaults go from the right, and they belong in the declaration, usually in the header, not repeated in the definition.
+
+### auto, range-for and nullptr
+
+`auto x = expr;` gives `x` the type of `expr`. It saves typing long names such as iterator types, and it can't leave a variable uninitialised, since there is nothing to deduce from. It drops references and top-level `const`, so `auto x = r;` copies; write `auto&` or `const auto&` when you want a reference.
+
+`for (T x : container)` visits every element of an array, a `std::vector`, a `std::string`, a `std::map` or anything with `begin()` and `end()`. `x` is a copy unless you write `T&`, which changes the elements, or `const T&`, which reads big ones without copying. With a map, `for (const auto& [key, value] : m)` unpacks each pair; that is a **structured binding**.
+
+`nullptr` is the null pointer in C++. In C, `NULL` is usually `0` or `((void*)0)`, and in C++ it is an integer, which picks the wrong overload when a function has both an `int` and a pointer version. `nullptr` has its own type that converts to any pointer and to no integer.
+
+<Callout kind="core">
+None of these features exist in the machine code. Namespaces and overloads become mangled names, a reference usually becomes a pointer that the compiler won't let you misuse, auto is the type the compiler worked out, and a range-for is the same loop as an index or pointer loop. std::string is an ordinary struct with a pointer, a size and a capacity. Core 7 and Core 8 show the generated assembly and the object layouts.
+</Callout>
+
+## <span class="sec-tag">The code</span>C++ for C programmers
+
+<Run title="1. Namespaces, iostream and std::string" lang="cpp">
 
 ```cpp
+#include <iostream>
 #include <string>
-#include <vector>
+#include <cctype>
 
-void print_all(const std::vector<std::string>& names); // read a big object, no copy
-void normalise(std::string& s);                         // change the caller's object
-void maybe_log(const char* message);                    // nullptr means "no message"
-void take_small(int n);                                 // small values: copying is fine
+// A namespace is a named box for names. Two libraries can both have a
+// function called area, and geometry::area and land::area never clash.
+namespace geometry {
+    double area(double w, double h) { return w * h; }
+}
+namespace land {
+    double area(double hectares) { return hectares * 10000.0; }   // in m2
+}
+
+int main() {
+    std::string first = "Ada";                   // std::string owns its characters
+    std::string last  = "Lovelace";
+    std::string full  = first + " " + last;       // + joins strings, no strcat or buffers
+
+    std::cout << "Hello, " << full << "!\n";
+    std::cout << "length: " << full.size() << '\n';
+    std::cout << "first letter: " << full[0] << ", last: " << full.back() << '\n';
+    std::cout << "starts with Ada? " << std::boolalpha << full.starts_with("Ada") << '\n';
+    std::cout << "position of Love: " << full.find("Love") << '\n';
+    std::cout << "surname in capitals: ";
+    for (char c : last) std::cout << char(std::toupper(c));
+    std::cout << '\n';
+
+    full += ", 1815";                             // grows by itself
+    std::cout << full << " (" << full.size() << " chars)\n";
+
+    std::cout << "garden: " << geometry::area(4.0, 2.5) << " m2\n";
+    std::cout << "field:  " << land::area(1.5) << " m2\n";
+
+    using geometry::area;                         // bring one name into scope
+    std::cout << "shed:   " << area(2.0, 3.0) << " m2\n";
+    return 0;
+}
 ```
 
-Here is the same swap written both ways. The reference version can't be handed a null pointer, and the call site reads like normal code.
+```text
+Hello, Ada Lovelace!
+length: 12
+first letter: A, last: e
+starts with Ada? true
+position of Love: 4
+surname in capitals: LOVELACE
+Ada Lovelace, 1815 (18 chars)
+garden: 10 m2
+field:  15000 m2
+shed:   6 m2
+```
+
+</Run>
+
+`full = first + " " + last` builds a new string without any buffer or length arithmetic, and `+=` grows it in place. `full[0]` and `full.back()` read single characters, and the range-for walks every `char`. Both `geometry::area` and `land::area` exist at once because each is in its own namespace; `using geometry::area;` then lets one of them be called without the prefix. The cast in `char(std::toupper(c))` is there because `toupper` returns an `int`, which `cout` would print as a number.
+
+<Run title="2. References and pointers side by side" lang="cpp">
 
 ```cpp
+#include <iostream>
+
+// A pointer holds an address and can change which object it points to.
+// A reference is another name for one object, fixed when it is created.
 void swap_ptr(int* a, int* b) { int t = *a; *a = *b; *b = t; }
 void swap_ref(int& a, int& b) { int t = a;  a = b;  b = t; }
 
-// calling them:
-swap_ptr(&x, &y);
-swap_ref(x, y);
+int main() {
+    int score = 20, bonus = 100;
+
+    int& r = score;          // r IS score from now on
+    int* p = &score;         // p holds score's address
+
+    r += 5;                  // changes score
+    std::cout << "score " << score << ", r " << r << ", *p " << *p << '\n';
+    std::cout << "same address? " << std::boolalpha << (&r == &score) << '\n';
+
+    p = &bonus;              // a pointer can be re-pointed
+    r = bonus;               // a reference can't: this COPIES 100 into score
+    std::cout << "after r = bonus: score " << score << ", bonus " << bonus << '\n';
+    bonus = 1;
+    std::cout << "after bonus = 1: score " << score << ", *p " << *p << '\n';
+
+    int x = 1, y = 2;
+    swap_ptr(&x, &y);        // the caller must write & and could pass nullptr
+    std::cout << "swap_ptr: x " << x << ", y " << y << '\n';
+    swap_ref(x, y);          // reads like a normal call, can't be null
+    std::cout << "swap_ref: x " << x << ", y " << y << '\n';
+
+    std::cout << "sizeof(r) " << sizeof(r) << " (the int), sizeof(p) " << sizeof(p) << " (the pointer)\n";
+    return 0;
+}
 ```
 
-## The dangling reference trap
+```text
+score 25, r 25, *p 25
+same address? true
+after r = bonus: score 100, bonus 100
+after bonus = 1: score 100, *p 1
+swap_ptr: x 2, y 1
+swap_ref: x 1, y 2
+sizeof(r) 4 (the int), sizeof(p) 8 (the pointer)
+```
+
+</Run>
+
+`&r == &score` is true: a reference has no separate identity, so taking its address gives the object's address. The two lines after it are the whole difference between the two. `p = &bonus` moves the pointer; `r = bonus` copies 100 into `score`, and setting `bonus` to 1 afterwards doesn't touch `score`. The two swaps do the same work, and at `-O2` they compile to the same instructions; only the call sites differ. `sizeof(r)` is the size of the `int`, because `r` is the `int`.
+
+<Run title="3. Overloading and default arguments" lang="cpp">
 
 ```cpp
+#include <iostream>
+#include <string>
+
+// Overloading: one name, several functions. The compiler picks the one whose
+// parameter types match the arguments best, at compile time.
+void show(int n)                { std::cout << "int:    " << n << '\n'; }
+void show(double d)             { std::cout << "double: " << d << '\n'; }
+void show(const std::string& s) { std::cout << "string: \"" << s << "\" (" << s.size() << ")\n"; }
+void show(bool b)               { std::cout << "bool:   " << std::boolalpha << b << '\n'; }
+
+// Default arguments fill in what the caller leaves off, from the right.
+std::string greet(const std::string& name, const std::string& greeting = "Hello",
+                  char end = '!') {
+    return greeting + ", " + name + end;
+}
+
+int main() {
+    show(42);
+    show(3.5);
+    show(std::string("text"));
+    show(true);
+    show('A');          // a char promotes to int, the best match here
+    show("text");       // surprise: a string literal is a const char*, and
+                        // pointer -> bool beats the user-defined conversion to string
+    // show(7L);        // won't compile: long -> int and long -> double tie
+    std::cout << greet("Ada") << '\n';
+    std::cout << greet("Ada", "Good morning") << '\n';
+    std::cout << greet("Ada", "Hi", '.') << '\n';
+    return 0;
+}
+```
+
+```text
+int:    42
+double: 3.5
+string: "text" (4)
+bool:   true
+int:    65
+bool:   true
+Hello, Ada!
+Good morning, Ada!
+Hi, Ada.
+```
+
+</Run>
+
+Each call picks the overload whose parameter matches best. `show('A')` prints 65 through `show(int)`, because promoting `char` to `int` beats converting it to `double`. The interesting line is `show("text")`, which prints `bool: true`. A string literal is a `const char*`, and converting a pointer to `bool` is a standard conversion, which beats the user-defined conversion to `std::string`. Adding an overload for `const char*`, or writing `"text"s` with `using namespace std::literals`, fixes it. The commented-out `show(7L)` shows the other way overloading fails: `long` converts equally well to `int`, `double` and `bool`, so the compiler refuses to guess.
+
+<Run title="4. auto, range-for, structured bindings and nullptr" lang="cpp">
+
+```cpp
+#include <cstddef>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+void which(int)         { std::cout << "  called which(int)\n"; }
+void which(const char*) { std::cout << "  called which(const char*)\n"; }
+
+int main() {
+    // auto: the compiler works out the type from the initialiser.
+    auto count = 3;                    // int
+    auto ratio = 0.5;                  // double
+    auto name  = std::string("Ada");   // std::string ("Ada" alone would be const char*)
+    std::map<std::string, int> ages{{"Ada", 36}, {"Alan", 41}, {"Grace", 85}};
+    auto it = ages.find("Alan");       // instead of std::map<std::string,int>::iterator
+    std::cout << count * ratio << ' ' << name << ' ' << it->second << '\n';
+
+    // Range-for: visit every element. By value gets a copy...
+    std::vector<int> v{1, 2, 3, 4};
+    for (int x : v) x *= 10;
+    std::cout << "by value:     ";
+    for (int x : v) std::cout << x << ' ';
+    // ...by reference changes the real elements.
+    for (int& x : v) x *= 10;
+    std::cout << "\nby reference: ";
+    for (const auto& x : v) std::cout << x << ' ';
+    std::cout << '\n';
+
+    // Structured bindings unpack each key/value pair.
+    for (const auto& [who, age] : ages) std::cout << who << " is " << age << '\n';
+
+    // nullptr is a real null pointer. NULL and 0 are integers in disguise.
+    std::cout << "which(0):\n";       which(0);
+    std::cout << "which(nullptr):\n"; which(nullptr);
+    const char* none = nullptr;
+    std::cout << "none is " << (none ? "set" : "null") << '\n';
+    return 0;
+}
+```
+
+```text
+1.5 Ada 41
+by value:     1 2 3 4 
+by reference: 10 20 30 40 
+Ada is 36
+Alan is 41
+Grace is 85
+which(0):
+  called which(int)
+which(nullptr):
+  called which(const char*)
+none is null
+```
+
+</Run>
+
+`auto name = std::string("Ada")` is a `std::string`, but `auto name = "Ada"` would have been a `const char*`. The first range-for changes copies and leaves `v` as it was; the second, with `int&`, multiplies the real elements. The map loop unpacks each key and value by name, in sorted key order. `which(0)` calls the `int` version, because 0 is an integer; `which(nullptr)` calls the pointer version. With `which(NULL)`, GCC and Clang both refuse the call as ambiguous, and on compilers where `NULL` is plain `0` it silently calls the `int` version.
+
+<Run title="5. A reference must not outlive its object" check="nowarn" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+#include <vector>
+
+// A reference must never outlive the object it names.
+
 const std::string& bad() {
-    std::string s = "temp";
-    return s;        // s is destroyed here, so the caller gets a reference to nothing
+    std::string local = "temporary";
+    return local;                 // warning: local is destroyed when bad returns
 }
 
 std::string good() {
-    std::string s = "temp";
-    return s;        // returned by value; the compiler moves or elides the copy
+    std::string local = "safe";
+    return local;                 // returned by value: moved, or built in place
+}
+
+std::string make() { return "lifetime extended"; }
+
+int main() {
+    std::string s = good();
+    std::cout << s << '\n';
+
+    // A const reference to a temporary keeps the temporary alive as long
+    // as the reference. This is the only case where that happens.
+    const std::string& kept = make();
+    std::cout << kept << '\n';
+
+    // References into a container go stale when the container reallocates.
+    std::vector<int> v{1, 2, 3};
+    v.reserve(3);
+    std::cout << "capacity before: " << v.capacity() << '\n';
+    int& first = v[0];
+    std::cout << "first = " << first << '\n';
+    v.push_back(4);               // may move every element to a new block...
+    std::cout << "capacity after:  " << v.capacity() << '\n';
+    // ...so 'first' may now refer to freed memory. Index again instead:
+    std::cout << "v[0] = " << v[0] << '\n';
+    (void)first;
+    (void)&bad;                   // bad() is never called: calling it is undefined
+    return 0;
 }
 ```
 
-Never return a reference or pointer to a local variable. Compile with `-Wall` and the compiler will usually catch this one for you.
+```text
+safe
+lifetime extended
+capacity before: 3
+first = 1
+capacity after:  6
+v[0] = 1
+```
 
-## Under the hood
+</Run>
 
-Compilers usually implement a reference as a hidden pointer, so `swap_ptr` and `swap_ref` compile to the same machine code. The difference is in the rules the compiler enforces, not in speed. You'll see this for yourself in Core 7, Reading assembly.
+The warning above the output is GCC catching `bad()`, which returns a reference to a local string that no longer exists once the function returns. Using that reference is undefined behaviour, so `bad()` is never called here. `good()` returns by value, which is cheap: the string is moved or built straight into `s`. `kept` binds a `const` reference to a temporary, which extends the temporary's life to match. The vector shows a quieter version of the same trap: `push_back` past the capacity moves every element to a new block, and `first` still names the old one. The fix is to hold an index, or to take the reference after the last insertion. Foundations 9's sanitizers catch mistakes like these at run time.
+
+## <span class="sec-tag">Build it</span>The word counter, in idiomatic C++
+
+Foundations 6 ended with a word, line and letter counter in C, built from `getchar`, a 256-byte line buffer, `strcpy` and an `in_word` flag. The project rewrites it the way C++ would. `std::getline` reads a line of any length into a `std::string`, so there is no buffer to overflow and no long lines to cut. A `std::istringstream` splits the line into words with `>>`, which skips whitespace for you. `std::array` replaces the raw letter counts, and a `std::map` adds something the C version couldn't do easily: a count for every word, kept in alphabetical order.
+
+The counts live in one `Counts` struct, and `count_line` takes it by reference, so each line updates the caller's totals without pointers. Paste any text into the input box and run it again.
+
+<Run title="Project: the word counter in idiomatic C++" lang="cpp" stdin="It was the best of times,
+it was the worst of times,
+it was the age of wisdom,
+it was the age of foolishness...">
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <iostream>
+#include <map>
+#include <ranges>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+// The word counter from Foundations 6, rewritten in idiomatic C++. No fixed-size
+// buffers, no strcpy, no in_word flag: getline reads a whole line of any
+// length, and a string stream splits it into words.
+
+struct Counts {
+    long lines = 0, words = 0, chars = 0;
+    std::string longest;
+    std::array<int, 26> letters{};          // {} sets all 26 to zero
+    std::map<std::string, int> word_freq;   // kept sorted by word
+};
+
+std::string normalise(const std::string& word) {
+    std::string out;
+    for (char c : word)
+        if (std::isalpha(static_cast<unsigned char>(c)))
+            out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+void count_line(const std::string& line, Counts& c) {   // & : update the caller's Counts
+    ++c.lines;
+    c.chars += static_cast<long>(line.size()) + 1;      // +1 for the '\n' getline removed
+    if (line.size() > c.longest.size()) c.longest = line;
+
+    for (char ch : line)
+        if (std::isalpha(static_cast<unsigned char>(ch)))
+            ++c.letters[std::tolower(static_cast<unsigned char>(ch)) - 'a'];
+
+    std::istringstream words(line);
+    for (std::string w; words >> w; ) {
+        ++c.words;
+        if (auto key = normalise(w); !key.empty()) ++c.word_freq[key];
+    }
+}
+
+int main() {
+    Counts c;
+    for (std::string line; std::getline(std::cin, line); )
+        count_line(line, c);
+
+    std::cout << "lines " << c.lines << ", words " << c.words << ", chars " << c.chars << '\n';
+    std::cout << "longest line: \"" << c.longest << "\"\n";
+
+    std::vector<std::pair<char, int>> by_letter;
+    for (int i = 0; i < 26; ++i) by_letter.emplace_back(static_cast<char>('a' + i), c.letters[i]);
+    std::ranges::stable_sort(by_letter, [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::cout << "most common letters:";
+    for (const auto& [letter, n] : by_letter | std::views::take(5))
+        std::cout << ' ' << letter << '=' << n;
+    std::cout << '\n';
+
+    std::cout << "words used more than once:";
+    for (const auto& [word, n] : c.word_freq)
+        if (n > 1) std::cout << ' ' << word << '=' << n;
+    std::cout << '\n';
+    return 0;
+}
+```
+
+```text
+lines 4, words 24, chars 112
+longest line: "it was the age of foolishness..."
+most common letters: s=12 t=12 e=10 i=8 o=8
+words used more than once: age=2 it=4 of=4 the=4 times=2 was=4
+```
+
+</Run>
+
+The first two lines match the C program exactly for the same input. The top five letters come out in the same order too: `stable_sort` keeps letters with equal counts in alphabetical order, just as the C version's repeated scan did. Things to notice:
+
+- `std::array letters` with `{}` is zero-filled and knows its own size, and `c.letters[i]` costs exactly what the C array index costs.
+- `normalise` strips punctuation and lowercases, so "It" and "it" count as the same word. `static_cast` to `unsigned char` keeps `isalpha` defined for bytes above 127.
+- `if (auto key = normalise(w); !key.empty())` declares a variable that exists only for that `if`.
+- There is no `malloc`, `free` or fixed size anywhere. Every string and the map clean up after themselves when `main` returns; C++ 2 and C++ 3 explain how.
 
 ## Check yourself
 
-<div class="quiz" data-q="refs"></div>
+<Quiz q={[
+{q:"int a = 1, b = 2; int& r = a; r = b; What is a now?", o:["1","2","r now refers to b and a is still 1","It doesn't compile"], a:1, w:"r is another name for a. Assigning to r copies b's value into a. A reference can never be re-bound."},
+{q:"Which call does show(\"hi\") pick, given show(bool) and show(const std::string&)?", o:["show(const std::string&)","show(bool)","It is ambiguous","Neither, it doesn't compile"], a:1, w:"\"hi\" is a const char*. Pointer to bool is a standard conversion, which ranks above the user-defined conversion to std::string."},
+{q:"Why write nullptr instead of NULL in C++?", o:["nullptr is faster","NULL is an integer in C++ and can pick an int overload","NULL doesn't exist in C++","nullptr can be dereferenced safely"], a:1, w:"nullptr has its own type that converts only to pointers, so overload resolution can't mistake it for 0."},
+{q:"How should a function take a large std::vector that it only reads?", o:["By value","By const reference","By pointer, always","By non-const reference"], a:1, w:"const std::vector<T>& avoids the copy and promises not to change the caller's vector."},
+{q:"for (auto x : v) x *= 2; What happens to v?", o:["Every element doubles","Nothing: x is a copy","It doesn't compile","Only the first element changes"], a:1, w:"auto drops references, so x is a copy of each element. Write auto& x to change v."}
+]} />
 
 ## Exercises
 
-### 1. Predict the output
+<div class="ex">
+
+#### <span>Ex 1</span>Predict the output
+
+Without running it, work out what this prints, then check:
 
 ```cpp
 int a = 1, b = 2;
@@ -89,45 +509,152 @@ std::cout << a << b << r;
 ```
 
 <details>
-<summary>Show the answer</summary>
+<summary>Show a solution</summary>
 
-It prints `232`. `r = b` copies 2 into `a`; changing `b` afterwards doesn't touch `a`, and `r` is still `a`.
+<Run title="Predict the output" lang="cpp">
+
+```cpp
+#include <iostream>
+
+int main() {
+    int a = 1, b = 2;
+    int& r = a;      // r is another name for a
+    r = b;           // copies 2 into a; r still names a
+    b = 3;           // a is unchanged
+    std::cout << a << b << r << '\n';
+    return 0;
+}
+```
+
+```text
+232
+```
+
+</Run>
+
+It prints `232`. `r = b` copies 2 into `a`, and `r` is still `a`. Setting `b` to 3 afterwards doesn't change `a`, so `a` and `r` both print 2.
 
 </details>
 
-### 2. Write clamp
+</div>
 
-Write `void clamp(int& v, int lo, int hi)` that forces `v` into the range lo to hi.
+<div class="ex">
+
+#### <span>Ex 2</span>clamp, two ways
+
+Write `clamp`, which forces a variable into a range by changing the caller's variable. Give it an `int` version that takes the range, and a `double` version whose range defaults to 0 to 1.
 
 <details>
 <summary>Show a solution</summary>
 
+<Run title="clamp with references, an overload and default arguments" lang="cpp">
+
 ```cpp
+#include <iostream>
+#include <string>
+
+// Two overloads of clamp: one changes an int in place, one a double.
+// The reference parameter is what lets the function change the caller's variable.
 void clamp(int& v, int lo, int hi) {
     if (v < lo) v = lo;
     else if (v > hi) v = hi;
 }
+
+void clamp(double& v, double lo = 0.0, double hi = 1.0) {   // defaults: clamp to [0, 1]
+    if (v < lo) v = lo;
+    else if (v > hi) v = hi;
+}
+
+int main() {
+    int volume = 140;
+    clamp(volume, 0, 100);
+    std::cout << "volume " << volume << '\n';
+
+    int floor_level = -3;
+    clamp(floor_level, 0, 10);
+    std::cout << "floor " << floor_level << '\n';
+
+    double opacity = 1.7;
+    clamp(opacity);                 // uses the default range
+    std::cout << "opacity " << opacity << '\n';
+
+    double temp = 21.5;
+    clamp(temp, 18.0, 24.0);        // already in range: unchanged
+    std::cout << "temp " << temp << '\n';
+    return 0;
+}
 ```
+
+```text
+volume 100
+floor 0
+opacity 1
+temp 21.5
+```
+
+</Run>
+
+The reference parameter is what lets `clamp(volume, 0, 100)` change `volume`. The `double` version is an overload of the same name, and its defaults let `clamp(opacity)` work with no range at all. Calling `clamp(volume)` on the `int` wouldn't compile: the `int` version has no defaults, and an `int` can't bind to a `double&`.
 
 </details>
 
-### 3. Make it safer
+</div>
 
-Rewrite `void find_max(const int* data, int n, int* out)` so it uses a reference for `out` and `std::span` for the data. What can no longer go wrong?
+<div class="ex">
+
+#### <span>Ex 3</span>Make find_max safe
+
+The C version is `void find_max(const int* data, int n, int* out)`. Rewrite it so a wrong length, a null pointer and an empty array are all impossible to get wrong.
 
 <details>
 <summary>Show a solution</summary>
 
-```cpp
-#include <span>
+<Run title="find_max with std::span and std::optional" lang="cpp">
 
-void find_max(std::span<const int> data, int& out) {
-    out = data[0];
+```cpp
+#include <iostream>
+#include <optional>
+#include <span>
+#include <vector>
+
+// The C version: void find_max(const int* data, int n, int* out);
+// The caller can pass a wrong n, a null data or a null out, and there is no
+// way to say "there was no maximum" for an empty array.
+//
+// std::span carries the pointer and the length together, and std::optional
+// says "maybe a value" in the type, so none of those mistakes can be written.
+std::optional<int> find_max(std::span<const int> data) {
+    if (data.empty()) return std::nullopt;
+    int best = data[0];
     for (int x : data)
-        if (x > out) out = x;
+        if (x > best) best = x;
+    return best;
+}
+
+int main() {
+    std::vector<int> temps{31, 29, 35, 33};
+    int fixed[] = {-4, -9, -2};
+    std::vector<int> none;
+
+    for (std::span<const int> s : {std::span<const int>(temps), std::span<const int>(fixed),
+                                   std::span<const int>(none)}) {
+        if (auto m = find_max(s)) std::cout << "max of " << s.size() << " values: " << *m << '\n';
+        else                      std::cout << "no values, no maximum\n";
+    }
+    return 0;
 }
 ```
 
-The caller can't pass a null `out`, and the length can't get out of step with the data. An empty span still needs a check before `data[0]`.
+```text
+max of 4 values: 35
+max of 3 values: -2
+no values, no maximum
+```
+
+</Run>
+
+`std::span` carries the pointer and the length together, and it converts from a vector or a plain array, so the length can't drift out of step with the data. Returning `std::optional` instead of writing through a pointer removes the null `out` and gives the empty case a real answer. `if (auto m = find_max(s))` is true only when there is a value, and `*m` reads it.
 
 </details>
+
+</div>
