@@ -1,29 +1,89 @@
 ---
 layout: ../../layouts/Lesson.astro
-title: "Stack vs heap: where your variables live"
+title: "Memory layout of a running program"
 track: k
 num: 3
 module: k3
-meta: Core · Internals · about 35 minutes · after Foundations 7
-lede: Every variable in a C or C++ program lives in one of a few regions of memory. Knowing which one tells you how long it lives, who cleans it up and what can go wrong.
+meta: Core · Internals · about 70 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "Every variable in a C or C++ program lives somewhere in the process's address space: in a section loaded from the program file, on the heap, on a stack or in a mapping of its own. Which region it lands in decides how long it lives, who frees it and what happens when you misuse it. This lesson takes the address space apart: sections and segments, virtual memory and pages, demand paging, per-page permissions, and the randomised layout that changes on every run. Then the programs find their own variables in /proc/self/maps, and the project prints a readable map of the whole process."
 next:
   href: lessons/calling-conventions/
   label: "Next: the stack and calling conventions"
 ---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
 
-## The map of a running program
+## <span class="sec-tag">The picture</span>One address space, many mappings
 
-This is a typical layout on Linux. Pick a region to see what lives there.
+<Fig name="k3-memory-map" wide caption="On the left, the address space of a typical Linux process, low addresses at the bottom. The program file supplies the code, the constants and the globals; the heap grows up from just above them; libraries and big allocations are mapped higher up, and the stack starts near the top and grows down. On the right, the same space at the level the hardware sees: runs of 4 KB pages, each mapped to a physical frame or to nothing, each with its own read, write and execute bits." />
+
+Three ideas carry this lesson:
+
+1. **Every address your program sees is virtual.** A pointer holds a position in the process's own address space, not a place in RAM. The processor translates it, page by page, through a table the kernel keeps for each process.
+2. **The address space is a list of mappings, each with permissions.** Code is readable and executable, constants are read-only, data is readable and writable. Where an object lives follows from its storage duration: automatic objects on the stack, static ones in the program's sections, allocated ones on the heap or in their own mapping.
+3. **The structure is fixed; the positions are not.** The regions always come in roughly the same order, but on every run the kernel slides each one to a random place. Bugs that depend on an exact address stop working, and so do most attacks.
+
+## <span class="sec-tag">The theory</span>From the program file to a running process
+
+### Where each kind of object lives
+
+C and C++ give every object a **storage duration**, and the storage duration picks the region:
+
+| What you wrote | Storage duration | Where it lives | Lifetime |
+|---|---|---|---|
+| A local variable, a parameter | automatic | the stack of the thread running the function | until the block ends |
+| A global or a `static` local with a nonzero initialiser | static | `.data` | the whole run |
+| A global or a `static` local that starts at zero | static | `.bss` | the whole run |
+| A `const` global, a string literal | static | `.rodata` | the whole run |
+| What `malloc` or `new` returns | allocated | the heap, or a mapping of its own if it's big | until it is freed |
+| The functions themselves | | `.text` | the whole run |
+
+`thread_local` objects add a fifth case: one copy per thread, in a block next to that thread's stack. Pick a region in the map below to see what lives there.
 
 <div class="mmap"></div>
 
-## Step through it
+### Sections and segments
 
-Watch frames appear on the stack when a function is called and vanish when it returns, while the heap block stays until it is freed.
+The compiler sorts what it generates into named **sections** in the object file: machine code into `.text`, constants and string literals into `.rodata`, initialised globals into `.data`, and zero-initialised globals into `.bss`. The linker (Core 2) then gathers sections with the same permissions into **segments**, and records them in the executable's program headers. The program headers are all the kernel reads when it starts the program; section names are only for tools.
+
+`.bss` is the one that surprises people. Its contents are known to be zero, so the file stores only its size, and the kernel hands out zeroed pages when the program starts. Here is a program with an 8 MB zeroed array and a 64 KB initialised one:
+
+```console
+$ size ./a.out
+   text    data     bss     dec     hex filename
+   2898   66200 8388840 8457938  810ed2 ./a.out
+$ readelf -lW ./a.out | grep -E 'Type|LOAD'
+  Type   Offset   VirtAddr           FileSiz  MemSiz   Flg Align
+  LOAD   0x000000 0x0000000000000000 0x000808 0x000808 R   0x1000
+  LOAD   0x001000 0x0000000000001000 0x0003f9 0x0003f9 R E 0x1000
+  LOAD   0x002000 0x0000000000002000 0x000288 0x000288 R   0x1000
+  LOAD   0x002d88 0x0000000000003d88 0x010298 0x810380 RW  0x1000
+```
+
+The file is 80 KB. The last segment takes 0x10298 bytes from the file, the 64 KB array and a little more, but fills 0x810380 bytes of memory: the difference is the 8 MB of `.bss`. The four `LOAD` lines are the four permission sets, read-only headers, read and execute for code, read-only for constants, and read and write for data. Each one starts on a page boundary, because permissions can only change from one page to the next.
+
+### Virtual memory and pages
+
+Each process has its own **virtual address space**. On x86-64 Linux the user half runs from 0 up to 0x7fff_ffff_ffff, 128 TB, and the kernel lives in the top half, where user code can't reach it. The processor's memory management unit translates every load, store and instruction fetch through the process's **page table**, which maps virtual **pages** of 4 KB to physical **frames** of RAM. Two processes can both use address 0x404000 and reach different frames; that is how processes are kept apart.
+
+Each page table entry carries the permissions: present or not, writable or not, user or kernel, and executable or not (the NX bit). A load from a page that isn't present, or a store to a read-only page, makes the processor stop and hand control to the kernel. That is a **page fault**. What the kernel does next depends on why it happened:
+
+- **The page is valid but has no frame yet.** The kernel finds a frame, fills it with zeros or with the right part of a file, updates the table and lets the instruction run again. The program never notices. This is a minor fault, or a major fault if it had to wait for the disk.
+- **The address isn't mapped at all, or the access breaks the page's permissions.** The kernel sends the process `SIGSEGV`, a segmentation fault.
+
+### Demand paging
+
+Mapping memory and using it are different things. `mmap` and `malloc` only reserve a range of addresses; frames are handed out one page at a time, on the first touch. That is **demand paging**, and it is why a process can map far more than the machine has. `ps` and `top` show both numbers: VSZ, the size of every mapping, and RSS, the resident set, the pages that currently have frames.
+
+The same trick makes `fork` cheap. The child gets a copy of the parent's page table, with every writable page marked read-only in both. Nothing is copied until one of them writes a page; the fault then gives the writer a private copy of that one page. That is **copy-on-write**.
+
+### The stack
+
+Each thread has one stack. The main thread's starts near the top of the user half and grows down; on Linux it can grow to the limit that `ulimit -s` shows, 8192 KB by default, and the kernel extends the mapping as the program touches pages below it. Threads created later get fixed-size stacks that the thread library maps with `mmap`, each with an unmapped **guard page** below it, so running off the end faults instead of overwriting something. Core 4 takes frames apart instruction by instruction. Step through a call and watch frames come and go while the heap block stays:
 
 <div class="stepper" data-s="mem"></div>
-
-## Stack and heap compared
 
 | | Stack | Heap |
 |---|---|---|
@@ -34,7 +94,42 @@ Watch frames appear on the stack when a function is called and vanish when it re
 | When it runs out | Stack overflow crash | `malloc` returns `NULL`; `new` throws `std::bad_alloc` |
 | Typical bug | Returning a pointer to a local | Leaks, double free, use after free |
 
-## In C++, most heap use is hidden
+### The heap and the mmap area
+
+The classic **heap** sits just above `.bss` and ends at the **program break**. glibc's `malloc` raises the break with the `brk` system call when it needs more room for small blocks, and `/proc/self/maps` shows the result as `[heap]`. A request of 128 KB or more, the default mmap threshold, skips the heap: `malloc` asks for a mapping of its own, and `free` gives it straight back to the kernel. Shared libraries, memory-mapped files and thread stacks share that **mmap area**, which grows down from below the stack. Core 5 builds an allocator on these two calls.
+
+### Permissions, W^X and ASLR
+
+Every mapping has its own permissions, and modern systems keep to one rule: no page is both writable and executable at once, **W^X**. Code can't be changed, and data can't be run, so an attacker who manages to write bytes into a buffer can't jump to them. A JIT compiler that has to generate code maps a page writable, fills it, then switches it to executable.
+
+**Address space layout randomisation**, ASLR, moves every region to a random place on each run. The stack, the mmap area and the heap move on any Linux system with ASLR on, which is the default (`/proc/sys/kernel/randomize_va_space` is 2). The program's own code and data move only if it was built as a **position-independent executable**, PIE, which most distributions now do by default; `-no-pie` builds a program that always loads at 0x400000. Everything moves by whole pages, so the low 12 bits of an address, its offset inside the page, stay the same; the stack also gets a random offset inside its first page. For debugging, `setarch -R ./prog` runs one program with randomisation off.
+
+### Reading /proc/self/maps
+
+Linux shows the mappings of every process as a text file. Each line is one mapping: its address range, its permissions, the offset into the file, the device and inode, and a name.
+
+```console
+$ cat /proc/self/maps
+56138cd5c000-56138cd5e000 r--p 00000000 fe:00 59  /usr/bin/cat
+56138cd5e000-56138cd63000 r-xp 00002000 fe:00 59  /usr/bin/cat
+56138cd63000-56138cd65000 r--p 00007000 fe:00 59  /usr/bin/cat
+...
+5613ba8a2000-5613ba8c3000 rw-p 00000000 00:00 0   [heap]
+7f1643e00000-7f1643e28000 r--p 00000000 fe:00 44  /usr/lib/x86_64-linux-gnu/libc.so.6
+7f1643e28000-7f1643fb1000 r-xp 00028000 fe:00 44  /usr/lib/x86_64-linux-gnu/libc.so.6
+...
+7f164409f000-7f16440a1000 r-xp 00000000 00:00 0   [vdso]
+...
+7fff9fad2000-7fff9fafa000 rw-p 00000000 00:00 0   [stack]
+```
+
+The fourth permission letter is `p` for a private mapping, copy-on-write, or `s` for one shared with other processes. A mapping with no name is anonymous memory: big `malloc` blocks, thread stacks and the zeroed tail of `.bss` that didn't fit on the last file page. `[vdso]` is a small library the kernel maps into every process so calls like `clock_gettime` don't need a real system call.
+
+<Callout kind="core">
+The C standard says nothing about stacks, heaps or sections; it only says how long objects live. Everything in this lesson is how a typical compiler, linker and kernel make those lifetimes real on x86-64 Linux. Windows and macOS use the same ideas under other names: PE sections and VirtualAlloc, Mach-O segments and vm_map. The rules that hold everywhere are the ones the standard gives you, and they are enough to avoid every bug in this lesson.
+</Callout>
+
+### In C++, most heap use is hidden
 
 ```cpp
 #include <vector>
@@ -45,68 +140,655 @@ void f() {
 }                             // v's destructor frees the heap block here
 ```
 
-This pattern, where a stack object owns heap memory and frees it in its destructor, is called RAII. It's the main way C++ avoids the leaks you saw in C, and it gets its own module in C++ 3.
+This pattern, where a stack object owns heap memory and frees it in its destructor, is called RAII. It's the main way C++ avoids the leaks you saw in C, and C++ 3 covers it in full. A `std::string` of up to 15 characters (with GCC's library) doesn't touch the heap at all, because it keeps short text inside the object.
 
-## Check yourself
+## <span class="sec-tag">The code</span>Programs that find their own memory
 
-<div class="quiz" data-q="mem"></div>
-
-## Exercises
-
-### 1. See the regions for yourself
-
-Run this a few times and compare the addresses.
+<Run title="1. Where each kind of variable lives">
 
 ```c
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
 
-int global = 1;
+// Six kinds of storage. For each one, find the line of /proc/self/maps whose
+// address range contains it, and print that mapping's permissions and name.
+
+int initialised = 42;          // .data: has a starting value stored in the file
+int zeroed;                    // .bss: starts at 0, so the file stores only its size
+const char *message = "hi";    // the pointer is in .data; "hi" itself is in .rodata
+
+static void where(const char *what, const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char perms[8], path[400] = "";
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %399[^\n]", &lo, &hi, perms, path) < 3) continue;
+        if (a < lo || a >= hi) continue;
+        const char *name = path[0] == '\0'     ? "(anonymous)"
+                         : path[0] == '['      ? path
+                         : strstr(path, "libc") ? "the C library"
+                         : "the program file";
+        printf("%-34s %s  %s\n", what, perms, name);
+        break;
+    }
+    if (f) fclose(f);
+}
 
 int main(void) {
-    int local = 2;
+    int local = 7;
     int *heap = malloc(sizeof *heap);
-    printf("text   %p\n", (void *)main);
-    printf("data   %p\n", (void *)&global);
-    printf("heap   %p\n", (void *)heap);
-    printf("stack  %p\n", (void *)&local);
+    *heap = 9;
+
+    printf("%-34s %s  %s\n", "", "perm", "mapping");
+    where("main (code, .text)", (void *)main);
+    where("\"hi\" (string literal, .rodata)", message);
+    where("initialised (global, .data)", &initialised);
+    where("zeroed (global, .bss)", &zeroed);
+    where("*heap (malloc)", heap);
+    where("local (inside main)", &local);
+    where("printf (in a shared library)", (void *)printf);
+
+    // Sort the six addresses and print the regions from low to high.
+    struct region { const char *name; uintptr_t a; } r[] = {
+        {"text", (uintptr_t)main}, {"rodata", (uintptr_t)message},
+        {"data", (uintptr_t)&initialised}, {"bss", (uintptr_t)&zeroed},
+        {"heap", (uintptr_t)heap}, {"stack", (uintptr_t)&local}};
+    int n = sizeof r / sizeof r[0];
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && r[j - 1].a > r[j].a; j--) {
+            struct region t = r[j]; r[j] = r[j - 1]; r[j - 1] = t;
+        }
+    printf("\nlow to high:");
+    for (int i = 0; i < n; i++) printf(" %s", r[i].name);
+    printf("\n");
     free(heap);
     return 0;
 }
 ```
 
-<details>
-<summary>Show what to look for</summary>
+```text
+                                   perm  mapping
+main (code, .text)                 r-xp  the program file
+"hi" (string literal, .rodata)     r--p  the program file
+initialised (global, .data)        rw-p  the program file
+zeroed (global, .bss)              rw-p  the program file
+*heap (malloc)                     rw-p  [heap]
+local (inside main)                rw-p  [stack]
+printf (in a shared library)       r-xp  the C library
 
-On Linux you'll usually see text lowest, then data, then heap, with the stack far above. The numbers change every run because of address space layout randomisation (ASLR), a security feature. The cast of `main` to `void *` works on Linux, macOS and Windows but isn't guaranteed by the C standard.
+low to high: text rodata data bss heap stack
+```
 
-</details>
+</Run>
 
-### 2. Find the bug
+`where` reads `/proc/self/maps` line by line and prints the one mapping whose range holds the address. The code is in an `r-xp` mapping of the program file, the string literal in an `r--p` one, and both globals in the `rw-p` part; `.data` and `.bss` share a page here because both are small. The heap and the stack are anonymous mappings named by the kernel, and `printf` lives in the C library's executable mapping. The last line sorts the six addresses and shows the classic order. Run it again: the addresses change, the order doesn't.
 
-Find the bug and fix it two ways.
+<Run title="2. Read-only literals and the free .bss">
+
+```c
+#define _POSIX_C_SOURCE 200809L
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+
+// Two facts about the sections in an executable file:
+//  - .rodata is mapped read-only, so writing to a string literal crashes;
+//  - .bss takes no room in the file, however big it is.
+
+char big_zeroed[8 << 20];                      // 8 MB in .bss
+char big_set[64 * 1024] = {1};                 // 64 KB in .data: every byte is in the file
+
+static sigjmp_buf back;
+static void on_segv(int sig) { (void)sig; siglongjmp(back, 1); }
+
+int main(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = on_segv;
+    sigaction(SIGSEGV, &sa, NULL);
+
+    char copy[] = "hello";                      // an array: the bytes are copied to the stack
+    char *literal = "hello";                    // a pointer to the bytes in .rodata
+    copy[0] = 'J';
+    printf("array copy after change: %s\n", copy);
+
+    if (sigsetjmp(back, 1) == 0) {
+        literal[0] = 'J';                       // undefined behaviour; here, a crash
+        printf("wrote to the literal (this line is not reached)\n");
+    } else {
+        printf("writing to the literal: segmentation fault, caught\n");
+    }
+
+    struct stat st;
+    stat("/proc/self/exe", &st);
+    long kb = (long)(st.st_size / 1024);
+    printf("big_zeroed is %zu KB and big_set is %zu KB\n", sizeof big_zeroed / 1024, sizeof big_set / 1024);
+    printf("executable file at least 64 KB (holds big_set):     %s\n", kb >= 64 ? "yes" : "no");
+    printf("executable file under 1 MB (no room for big_zeroed): %s\n", kb < 1024 ? "yes" : "no");
+
+    big_zeroed[5 << 20] = 1;                    // still usable memory at run time
+    printf("big_zeroed[0] = %d, big_set[0] = %d\n", big_zeroed[0], big_set[0]);
+    return 0;
+}
+```
+
+```text
+array copy after change: Jello
+writing to the literal: segmentation fault, caught
+big_zeroed is 8192 KB and big_set is 64 KB
+executable file at least 64 KB (holds big_set):     yes
+executable file under 1 MB (no room for big_zeroed): yes
+big_zeroed[0] = 0, big_set[0] = 1
+```
+
+</Run>
+
+`copy` is an array, so its initialiser is copied onto the stack and changing it is fine. `literal` points into `.rodata`, and the store into it hits a read-only page: the processor faults, the kernel sends `SIGSEGV`, and the handler jumps back with `siglongjmp`. Writing to a string literal is undefined behaviour in C, and `const char *` is the honest type for it; the fault is just how Linux enforces it. The two arrays show the `.bss` rule: 8 MB of zeros cost nothing in the file, while 64 KB that start with a single 1 must all be stored.
+
+<Run title="3. Pages: demand paging and per-page permissions">
+
+```c
+#define _DEFAULT_SOURCE
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+// Virtual memory is handed out in pages. Asking for memory only reserves
+// addresses; a physical page is found the first time each page is touched.
+
+static int resident(unsigned char *base, size_t pages, long ps) {
+    unsigned char vec[64];
+    mincore(base, pages * ps, vec);               // one byte per page: bit 0 = in RAM
+    int n = 0;
+    for (size_t i = 0; i < pages; i++) n += vec[i] & 1;
+    return n;
+}
+
+static sigjmp_buf back;
+static void on_segv(int sig) { (void)sig; siglongjmp(back, 1); }
+
+int main(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    printf("page size: %ld bytes\n", ps);
+
+    size_t pages = 64;
+    unsigned char *m = mmap(NULL, pages * ps, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("mapped %zu pages (%zu KB) at a page-aligned address: %s\n", pages, pages * ps / 1024,
+           (unsigned long)m % ps == 0 ? "yes" : "no");
+    printf("pages in RAM before touching: %d of %zu\n", resident(m, pages, ps), pages);
+
+    for (int i = 0; i < 10; i++) m[i * ps] = 1;   // one byte in each of the first 10 pages
+    printf("pages in RAM after touching 10: %d of %zu\n", resident(m, pages, ps), pages);
+
+    m[20 * ps + 100] = 1;                         // a byte in the middle of page 20
+    printf("after one more byte in page 20: %d of %zu\n", resident(m, pages, ps), pages);
+
+    // Permissions are per page. Make page 30 a guard page and touch it.
+    struct sigaction sa = {0};
+    sa.sa_handler = on_segv;
+    sigaction(SIGSEGV, &sa, NULL);
+    mprotect(m + 30 * ps, ps, PROT_NONE);
+    m[29 * ps + ps - 1] = 1;                      // last byte of page 29: fine
+    printf("last byte of page 29: written\n");
+    if (sigsetjmp(back, 1) == 0) {
+        m[30 * ps] = 1;                           // first byte of page 30: fault
+        printf("first byte of page 30: written (not reached)\n");
+    } else {
+        printf("first byte of page 30: segmentation fault, caught\n");
+    }
+
+    munmap(m, pages * ps);
+    return 0;
+}
+```
+
+```text
+page size: 4096 bytes
+mapped 64 pages (256 KB) at a page-aligned address: yes
+pages in RAM before touching: 0 of 64
+pages in RAM after touching 10: 10 of 64
+after one more byte in page 20: 11 of 64
+last byte of page 29: written
+first byte of page 30: segmentation fault, caught
+```
+
+</Run>
+
+`mmap` reserves 64 pages and `mincore` asks the kernel which of them have frames. None do until they're touched; each write into a new page costs one page fault and one frame, and touching page 20 once brings in just that page. Then `mprotect` takes every permission away from page 30. The last byte of page 29 is still fine and the first byte of page 30 faults, one byte apart, because permissions belong to pages, not to variables. Thread stacks use exactly this guard page.
+
+<Run title="4. ASLR: what moves between runs" check="skip">
+
+```c
+#define _DEFAULT_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <elf.h>
+
+// ASLR: address space layout randomisation. Every time a program starts, the
+// kernel picks new base addresses for the program, the heap, the stack and
+// each library. This program runs itself three times and compares.
+
+int global;
+
+static void report(void) {                // what each run prints
+    int local;
+    void *heap = malloc(16);
+    printf("%lx %lx %lx %lx %lx\n", (unsigned long)(void *)report, (unsigned long)&global,
+           (unsigned long)heap, (unsigned long)&local, (unsigned long)(void *)printf);
+    free(heap);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) { report(); return 0; }  // we are one of the child runs
+
+    const char *names[] = {"code", "global", "heap", "stack", "library"};
+    unsigned long a[3][5];
+    for (int run = 0; run < 3; run++) {
+        int fd[2];
+        if (pipe(fd) != 0) { perror("pipe"); return 1; }
+        pid_t pid = fork();
+        if (pid == 0) {                   // child: send stdout into the pipe, start afresh
+            dup2(fd[1], 1);
+            close(fd[0]); close(fd[1]);
+            char *args[] = {argv[0], "child", NULL};
+            execv("/proc/self/exe", args);
+            _exit(127);
+        }
+        close(fd[1]);
+        FILE *in = fdopen(fd[0], "r");
+        if (fscanf(in, "%lx %lx %lx %lx %lx", &a[run][0], &a[run][1], &a[run][2],
+                   &a[run][3], &a[run][4]) != 5) { printf("child run failed\n"); return 1; }
+        fclose(in);
+        waitpid(pid, NULL, 0);
+    }
+
+    FILE *self = fopen("/proc/self/exe", "rb");     // is this program position-independent?
+    Elf64_Ehdr h = {0};
+    if (self) { if (fread(&h, sizeof h, 1, self) != 1) h.e_type = 0; fclose(self); }
+    printf("built as: %s\n\n", h.e_type == ET_DYN ? "a position-independent executable (PIE)"
+                                                 : "a fixed-address executable (not PIE)");
+
+    printf("%-8s %-22s %s\n", "", "differs between runs?", "offset inside its page");
+    for (int k = 0; k < 5; k++) {
+        int moved = a[0][k] != a[1][k] || a[1][k] != a[2][k];
+        int same_low = (a[0][k] & 0xfff) == (a[1][k] & 0xfff) && (a[1][k] & 0xfff) == (a[2][k] & 0xfff);
+        printf("%-8s %-22s %s\n", names[k], moved ? "yes" : "no",
+               same_low ? "the same every run" : "changes");
+    }
+    long gap0 = (long)(a[0][1] - a[0][0]), gap1 = (long)(a[1][1] - a[1][0]);
+    printf("\ndistance from code to global the same in every run: %s\n", gap0 == gap1 ? "yes" : "no");
+    printf("(the program's sections always move together, if they move at all)\n");
+    return 0;
+}
+```
+
+```text
+built as: a fixed-address executable (not PIE)
+
+         differs between runs?  offset inside its page
+code     no                     the same every run
+global   no                     the same every run
+heap     yes                    the same every run
+stack    yes                    changes
+library  yes                    the same every run
+
+distance from code to global the same in every run: yes
+(the program's sections always move together, if they move at all)
+```
+
+</Run>
+
+The program starts itself three times with `execv`, a fresh process and a fresh layout each time, collects five addresses from each run through a pipe, and compares them. Compiler Explorer's GCC builds without PIE, so the program's own code and global stay put at the same address in every run, while the heap, the stack and the C library move. Build it on your own machine, where PIE is usually the default, and the first two lines say `yes` too. Either way every offset inside a page stays the same except the stack's, and the distance from code to global never changes: the program's sections move as one block, which is why code can reach its globals with an address relative to the instruction pointer (Core 7).
+
+## <span class="sec-tag">Build it</span>A map of your own process
+
+The project turns `/proc/self/maps` into something you can read at a glance. Each line is one mapping: its start address, its permissions, its size in KB, a short name, and which of the program's own objects it holds. At the end it adds up the address space and counts any mapping that breaks W^X. A small `malloc` and a 1 MB one are both probed, so you can see the 1 MB block land in an anonymous mapping of its own, outside `[heap]`.
+
+<Run title="5. Project: a readable map of this process" check="skip">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+// The project: print a readable map of this process from /proc/self/maps,
+// one line per mapping, and mark where our own variables landed.
+
+int initialised = 1;          // .data
+int zeroed;                   // .bss
+const int table[4] = {1, 2, 3, 4};  // .rodata
+
+struct probe { const char *name; uintptr_t addr; };
+
+static const char *short_name(const char *path, char *buf, size_t n) {
+    if (path[0] == '\0') return "(anonymous)";
+    if (path[0] == '[') return path;                      // [heap], [stack], [vdso] ...
+    const char *slash = strrchr(path, '/');
+    snprintf(buf, n, "%s", slash ? slash + 1 : path);     // file name only
+    return buf;
+}
+
+int main(void) {
+    int local = 0;
+    char *small = malloc(100);                            // from the heap
+    char *large = malloc(1 << 20);                        // 1 MB: glibc uses mmap for this
+    struct probe probes[] = {
+        {"main", (uintptr_t)main},       {"table", (uintptr_t)table},
+        {"initialised", (uintptr_t)&initialised}, {"zeroed", (uintptr_t)&zeroed},
+        {"small", (uintptr_t)small},     {"large", (uintptr_t)large},
+        {"local", (uintptr_t)&local},    {"printf", (uintptr_t)printf},
+    };
+    int nprobes = sizeof probes / sizeof probes[0];
+
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) { perror("/proc/self/maps"); return 1; }
+    char line[512], buf[128];
+    unsigned long total = 0, writable = 0, executable = 0;
+    int count = 0, wx = 0;
+    printf("%-14s %-5s %9s  %-22s %s\n", "start", "perm", "size", "what", "holds");
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char perms[8], path[400] = "";
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %399[^\n]", &lo, &hi, perms, path) < 3) continue;
+        unsigned long kb = (hi - lo) / 1024;
+        printf("%014lx %-5s %6lu KB  %-22s", lo, perms, kb, short_name(path, buf, sizeof buf));
+        for (int i = 0; i < nprobes; i++)
+            if (probes[i].addr >= lo && probes[i].addr < hi) printf(" %s", probes[i].name);
+        printf("\n");
+        total += kb; count++;
+        if (perms[1] == 'w') writable += kb;
+        if (perms[2] == 'x') executable += kb;
+        if (perms[1] == 'w' && perms[2] == 'x') wx++;
+    }
+    fclose(f);
+    printf("\n%d mappings, %lu KB of address space: %lu KB writable, %lu KB executable\n",
+           count, total, writable, executable);
+    printf("mappings that are both writable and executable: %d\n", wx);
+
+    free(small);
+    free(large);
+    return 0;
+}
+```
+
+```text
+start          perm       size  what                   holds
+00000000400000 r--p       4 KB  output.s
+00000000401000 r-xp       4 KB  output.s               main
+00000000402000 r--p       4 KB  output.s               table
+00000000403000 r--p       4 KB  output.s
+00000000404000 rw-p       4 KB  output.s               initialised zeroed
+00000039e10000 rw-p     132 KB  [heap]                 small
+007f4771c00000 r--p     160 KB  libc.so.6
+007f4771c28000 r-xp    1572 KB  libc.so.6              printf
+007f4771db1000 r--p     316 KB  libc.so.6
+007f4771e00000 r--p      16 KB  libc.so.6
+007f4771e04000 rw-p       8 KB  libc.so.6
+007f4771e06000 rw-p      52 KB  (anonymous)
+007f4771e85000 rw-p    1040 KB  (anonymous)            large
+007f4771f94000 rw-p       8 KB  (anonymous)
+007f4771f96000 r--p      16 KB  [vvar]
+007f4771f9a000 r--p       8 KB  [vvar_vclock]
+007f4771f9c000 r-xp       8 KB  [vdso]
+007f4771f9e000 r--p       4 KB  ld-linux-x86-64.so.2
+007f4771f9f000 r-xp     172 KB  ld-linux-x86-64.so.2
+007f4771fca000 r--p      40 KB  ld-linux-x86-64.so.2
+007f4771fd4000 r--p       8 KB  ld-linux-x86-64.so.2
+007f4771fd6000 rw-p       8 KB  ld-linux-x86-64.so.2
+007ffe24d70000 rw-p     160 KB  [stack]                local
+ffffffffff600000 --xp       4 KB  [vsyscall]
+
+24 mappings, 3752 KB of address space: 1412 KB writable, 1760 KB executable
+mappings that are both writable and executable: 0
+```
+
+</Run>
+
+Read it from the top. The program file comes first, cut into pages with different permissions: headers `r--p`, code `r-xp`, constants `r--p`, then `rw-p` for `.data` and `.bss`. The heap follows, then a big gap, then the 1 MB block, the C library in the same four permission sets, a few anonymous mappings the library uses, the kernel's `[vvar]` and `[vdso]`, the dynamic loader `ld-linux`, and finally the stack. The executable mappings add up to far more than the program's own code, almost all of it the C library, and the writable total is mostly the 1 MB block and the stack reserve. No mapping is both writable and executable. Your addresses will differ on every run, and on your own machine the program will sit near 0x55… or 0x56… instead of 0x400000 if it is built as PIE.
+
+Things to try: allocate a 200 KB and a 100 KB block and see which one gets its own mapping; start a thread with `pthread_create` and find its stack and guard page; `mmap` a file and watch it appear with the file's name.
+
+## Check yourself
+
+<Quiz q={[
+{q:"Where does static int calls; inside a function live?", o:["On the stack, in that function's frame","In .bss, with the zero-initialised globals","On the heap","In .rodata"], a:1, w:"A static local has static storage duration: it lives for the whole run and keeps its value between calls. It starts at zero, so it goes in .bss, in the program's rw-p mapping. Only its name is local to the function."},
+{q:"A program has an 8 MB global array with no initialiser. Roughly how much does it add to the size of the executable file?", o:["8 MB","4 MB, because the file is compressed","Next to nothing: .bss records only its size","It depends on the optimisation level"], a:2, w:"A zero-initialised global goes in .bss, and the program header gives it a memory size bigger than its file size. The kernel supplies zeroed pages at startup, so the file only stores how many bytes are needed."},
+{q:"A program maps 1 GB with mmap and then writes one byte into each of 10 different pages. How much physical memory does that mapping use?", o:["1 GB","About 40 KB: one 4 KB frame per page touched","Nothing until the program exits","512 MB, half the mapping"], a:1, w:"Demand paging hands out frames one page at a time, on the first touch. Ten pages touched means ten page faults and ten 4 KB frames. The rest of the gigabyte is only reserved address space."},
+{q:"With glibc's default settings, where does malloc(256 * 1024) usually put the block?", o:["In [heap], by raising the program break","In a new anonymous mapping of its own","On the stack","In .bss"], a:1, w:"256 KB is above the default mmap threshold of 128 KB, so malloc asks the kernel for a mapping of its own, and free returns it at once. Smaller blocks come from [heap], which grows with brk."},
+{q:"ASLR is on and the same library function's address is printed on three runs. What stays the same?", o:["Nothing at all","The whole address","The low 12 bits, its offset inside the page","The high 12 bits"], a:2, w:"ASLR moves mappings by whole 4 KB pages, so an address's offset inside its page, the low 12 bits, is fixed by the library file. Only the stack also gets a random offset inside its page."},
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Fix make_array two ways
+
+This function compiles with only a warning, and the caller gets garbage or a crash. Explain why using this lesson's map, then fix it twice: once with the heap and once with memory the caller provides.
 
 ```c
 int *make_array(void) {
-    int arr[4] = {1, 2, 3, 4};
+    int arr[4] = { 1, 2, 3, 4 };
     return arr;
 }
 ```
 
 <details>
-<summary>Show the answer</summary>
+<summary>Show a solution</summary>
 
-`arr` lives in `make_array`'s stack frame, which is gone once it returns. Either allocate with `malloc` and have the caller `free` it, or have the caller pass in a buffer to fill.
+<Run title="make_array, fixed two ways">
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+// The bug: returning the address of a local array, which dies with the frame.
+//   int *make_array(void) { int arr[4] = {1, 2, 3, 4}; return arr; }
+
+// Fix 1: allocate on the heap. The caller now owns the block and must free it.
+int *make_array_heap(void) {
+    int *arr = malloc(4 * sizeof *arr);
+    if (!arr) return NULL;
+    for (int i = 0; i < 4; i++) arr[i] = i + 1;
+    return arr;
+}
+
+// Fix 2: let the caller provide the memory, wherever it lives.
+void fill_array(int *out, size_t n) {
+    for (size_t i = 0; i < n; i++) out[i] = (int)i + 1;
+}
+
+int main(void) {
+    int *a = make_array_heap();
+    if (!a) return 1;
+    printf("heap:   %d %d %d %d\n", a[0], a[1], a[2], a[3]);
+    free(a);
+
+    int b[4];                       // on the caller's stack: lives as long as main
+    fill_array(b, 4);
+    printf("caller: %d %d %d %d\n", b[0], b[1], b[2], b[3]);
+    return 0;
+}
+```
+
+```text
+heap:   1 2 3 4
+caller: 1 2 3 4
+```
+
+</Run>
+
+`arr` has automatic storage, so it lives in `make_array`'s stack frame, and that frame is gone as soon as the function returns. The next call reuses the same stack bytes. The heap version gives the block a lifetime that doesn't depend on any frame, so the caller now owns it and must `free` it. The second version moves the decision to the caller, who can pass a local array, a global or a heap block. That is the pattern most C libraries use, because it leaves allocation to whoever knows how long the data has to live. GCC catches the original with `-Wreturn-local-addr`, and AddressSanitizer reports it at run time as a stack use after return.
 
 </details>
+</div>
 
-### 3. Overflow the stack on purpose
+<div class="ex">
 
-Write a recursive function with no base case, run it, and see what happens. Then check your stack limit with `ulimit -s`.
+#### <span>Ex 2</span>Predict, then check
+
+Before you run it, write down which mapping you expect to hold each of these: a global `int` with no initialiser, a `const double` global, a `static const char` array, a string literal, a copy made by `strdup`, a compound literal inside `main`, a function parameter and a `static` local. Then write a program that checks each one against `/proc/self/maps`.
 
 <details>
-<summary>Show the answer</summary>
+<summary>Show a solution</summary>
 
-Each call adds a frame until the stack runs out and the program crashes with a segmentation fault. `ulimit -s` prints the limit in kilobytes, typically 8192. With optimisation on, a compiler may turn some recursion into a loop, so try it with `-O0`.
+<Run title="Which mapping holds each one?">
+
+```c
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+// Predict, then check: which mapping holds each of these?
+
+int counter;                             // global, zero
+const double rate = 0.15;                // global const
+static const char banner[] = "v1.0";     // file-scope const array
+
+static const char *where(const void *p) {
+    static char result[64];
+    uintptr_t a = (uintptr_t)p;
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    snprintf(result, sizeof result, "not found");
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char perms[8], path[400] = "";
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %399[^\n]", &lo, &hi, perms, path) < 3) continue;
+        if (a < lo || a >= hi) continue;
+        snprintf(result, sizeof result, "%s %s", perms,
+                 path[0] == '[' ? path : path[0] ? "program file" : "(anonymous)");
+        break;
+    }
+    if (f) fclose(f);
+    return result;
+}
+
+static void show(const char *what, const void *p) { printf("%-36s %s\n", what, where(p)); }
+
+static void inner(int param) {
+    static int calls;                    // static local: lives all program long
+    calls++;
+    show("parameter of a function", &param);
+    show("static local variable", &calls);
+}
+
+int main(void) {
+    int *compound = (int[]){1, 2, 3};    // compound literal inside a function
+    char *dup = strdup("copied text");   // strdup calls malloc
+
+    show("global int, no initialiser", &counter);
+    show("const double global", &rate);
+    show("static const char array", banner);
+    show("string literal \"copied text\"", "copied text");
+    show("copy made by strdup", dup);
+    show("compound literal in main", compound);
+    inner(5);
+    free(dup);
+    return 0;
+}
+```
+
+```text
+global int, no initialiser           rw-p program file
+const double global                  r--p program file
+static const char array              r--p program file
+string literal "copied text"         r--p program file
+copy made by strdup                  rw-p [heap]
+compound literal in main             rw-p [stack]
+parameter of a function              rw-p [stack]
+static local variable                rw-p program file
+```
+
+</Run>
+
+The three `const` objects and the literal all land in `r--p`, `.rodata`: the compiler knows they never change, so it puts them where a write would fault. The zero global and the `static` local share the `rw-p` part of the program file, `.bss`. `strdup` calls `malloc`, so its copy is on the heap. The surprise for many people is the compound literal: inside a function it has automatic storage, like a local array, so it is on the stack and dies when `main` returns. At file scope the same literal would be static. A parameter is a local variable that the caller fills in, so it is on the stack too, at least once the compiler needs its address.
 
 </details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Watch the heap grow
+
+Use `sbrk(0)` to read the program break before and after 2000 calls to `malloc(1000)`, and check that the small blocks are inside `[heap]`. Then allocate 4 MB in one call and find out where it went, and why its address ends in `010`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="The heap grows, big blocks go elsewhere">
+
+```c
+#define _DEFAULT_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+
+// Watch the heap grow: the "program break" is the top of the [heap] mapping.
+// Small malloc calls push it up with brk; a large one gets a mapping of its own.
+
+static int in_heap(const void *p) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    int found = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi;
+        char path[64] = "";
+        if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %63s", &lo, &hi, path) < 2) continue;
+        if ((uintptr_t)p >= lo && (uintptr_t)p < hi) { found = path[0] == '[' && path[1] == 'h'; break; }
+    }
+    if (f) fclose(f);
+    return found;
+}
+
+int main(void) {
+    free(malloc(1));                       // make sure the heap exists
+    char *before = sbrk(0);
+
+    void *blocks[2000];
+    for (int i = 0; i < 2000; i++) blocks[i] = malloc(1000);   // about 2 MB in small pieces
+    char *after = sbrk(0);
+    long grew = (long)(after - before);
+    printf("program break moved up: %s\n", grew > 0 ? "yes" : "no");
+    printf("by at least 1.9 MB: %s\n", grew >= 1900 * 1024 ? "yes" : "no");
+    printf("first small block inside [heap]: %s\n", in_heap(blocks[0]) ? "yes" : "no");
+
+    void *big = malloc(4 << 20);           // 4 MB in one piece
+    printf("4 MB block inside [heap]: %s\n", in_heap(big) ? "yes" : "no (a mapping of its own)");
+    printf("4 MB block is page-aligned + 16: %s\n", ((uintptr_t)big & 0xfff) == 16 ? "yes" : "no");
+
+    free(big);
+    for (int i = 0; i < 2000; i++) free(blocks[i]);
+    return 0;
+}
+```
+
+```text
+program break moved up: yes
+by at least 1.9 MB: yes
+first small block inside [heap]: yes
+4 MB block inside [heap]: no (a mapping of its own)
+4 MB block is page-aligned + 16: yes
+```
+
+</Run>
+
+2000 blocks of 1000 bytes is about 2 MB, plus a 16-byte header on each, so the break moves up by at least 1.9 MB, in steps of 128 KB or more as `malloc` calls `brk`. The 4 MB request is above the mmap threshold, so it gets an anonymous mapping of its own, outside `[heap]`. Its address is 16 bytes past a page boundary because glibc keeps a 16-byte chunk header at the start of the mapping and hands you the address just after it. `free` on that block calls `munmap`, and the memory goes straight back to the kernel. Core 5 builds both paths of an allocator from scratch.
+
+</details>
+</div>
