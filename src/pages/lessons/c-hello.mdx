@@ -1,19 +1,51 @@
 ---
 layout: ../../layouts/Lesson.astro
-title: Hello, World, and what happens when you build it
+title: "Hello, World, and what happens when you build it"
 track: f
 num: 1
 module: f1
-meta: Foundations · Beginner · in C · about 25 minutes
-lede: You'll write your first C program, build and run it, then take the build apart into its steps so none of it is magic.
+meta: Foundations · Beginner · about 40 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "You'll set up a compiler, write your first C program, build it and run it. Then you'll take the build apart into its four steps, so that nothing between your source file and the running program is magic, and learn to read the warnings that will save you from most beginner bugs."
 next:
   href: lessons/types-and-variables/
   label: "Next: types and variables"
 ---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
 
-## The program
+## <span class="sec-tag">The picture</span>From a text file to a running program
 
-Save this as `hello.c`:
+<Fig name="f1-build" wide caption="One <code>gcc</code> command runs four tools in a row: the preprocessor, the compiler, the assembler and the linker. Each turns one file into the next, and you can stop after any of them. When you run the result, the operating system loads it into memory and calls <code>main</code>, and the value <code>main</code> returns comes back to the shell as the exit status." />
+
+Three ideas carry this lesson:
+
+1. **C and C++ are compiled.** You write text, and a compiler translates the whole program into machine code for your processor before it runs. The result is a file that runs on its own, without the compiler.
+2. **Building is several steps, not one.** Preprocessing, compiling, assembling and linking each do one job. When something goes wrong, knowing which step complained tells you what kind of mistake it is.
+3. **Warnings are free bug reports.** A C program can compile and still be wrong. Turning on warnings from the first day costs nothing and catches mistakes the language itself allows.
+
+## <span class="sec-tag">The theory</span>Tools, a first program and the build
+
+### What you need
+
+To write C or C++ you need a text editor, a terminal and a compiler. Any editor works; VS Code, CLion, Vim and Emacs all have good C and C++ support. The compiler depends on your system:
+
+- **Linux:** GCC is usually one command away. On Ubuntu or Debian, `sudo apt install build-essential` installs `gcc`, `g++` and `make`; `sudo apt install clang` adds Clang.
+- **macOS:** run `xcode-select --install`. This installs Apple's Clang, which also answers to the name `gcc`.
+- **Windows:** install Visual Studio (the free Community edition) with the "Desktop development with C++" workload, which gives you Microsoft's compiler `cl`. If you'd rather use GCC or Clang, install WSL (Linux inside Windows) or MSYS2.
+
+You don't need anything installed to follow this course: every program on this site has a **Run it** button that compiles and runs it on Compiler Explorer, a free online service, and an **Edit** button so you can change it first.
+
+### The three big compilers
+
+- **GCC**, the GNU Compiler Collection, is the standard compiler on Linux. `gcc` compiles C and `g++` compiles C++.
+- **Clang** is part of the LLVM project. It is the default on macOS, Android and FreeBSD, and is known for clear error messages. `clang` and `clang++` take nearly all the same flags as GCC.
+- **MSVC**, Microsoft Visual C++, is the compiler in Visual Studio. Its flags look different: `/W4` instead of `-Wall`, `/O2` instead of `-O2`.
+
+All three follow the same ISO standards for C and C++, so standard code builds with any of them. Each also has extensions of its own. This course uses standard C17 and C++23 and points out when something works only on one compiler.
+
+### The first program, line by line
 
 ```c
 #include <stdio.h>
@@ -24,91 +56,382 @@ int main(void) {
 }
 ```
 
-- `#include <stdio.h>` pastes in the standard input/output header, which tells the compiler that `printf` exists and what it takes.
-- `int main(void)` is where every C program starts. It hands an `int` back to the operating system, and `(void)` means it takes no arguments.
-- `printf("Hello, World!\n");` prints the text. `\n` is the newline character.
-- `return 0;` ends `main` and reports success to whoever started the program.
+- `#include <stdio.h>` asks the preprocessor to paste in the **header** for standard input and output. The header doesn't contain `printf` itself; it declares it, so the compiler knows the name exists and what arguments it takes.
+- `int main(void)` defines the function where every C program starts. It returns an `int` to the operating system, and `void` in the parentheses means it takes no arguments.
+- The braces hold the function's **body**. Each statement in it ends with a semicolon.
+- `printf("Hello, World!\n");` calls the library function `printf` with one argument, a **string literal**. `\n` is an escape sequence meaning "newline"; without it, your shell's prompt appears on the same line as the output.
+- `return 0;` ends `main` and gives the operating system the **exit status** 0, which means success.
 
-## Build it and run it
+Whitespace doesn't matter to the compiler: the whole program could be on one line. Indentation is for people, and every team picks a style and sticks to it.
 
-```console
-$ gcc -Wall -Wextra -std=c17 hello.c -o hello
-$ ./hello
-Hello, World!
-$ echo $?
-0
-```
+### Building, step by step
 
-`-Wall -Wextra` turn on the warnings you want from day one, and `-std=c17` picks the language version. Clang takes the same flags. On Windows with Visual Studio, open a Developer Command Prompt and run `cl /W4 hello.c`, then `hello.exe`.
+`gcc -Wall -Wextra -std=c17 hello.c -o hello` looks like one step but runs four programs:
 
-## Watch the build, one step at a time
+1. **Preprocessing.** Lines starting with `#` are handled here. `#include` pastes in a file, `#define` makes a macro, and comments are removed. The output is still C, only much longer: about 800 lines for `hello.c` on Linux. `gcc -E hello.c` prints it.
+2. **Compiling.** The compiler proper checks the C (syntax, types, names) and translates it into **assembly language** for your processor. Almost every error message you'll see comes from here. `gcc -S hello.c` writes `hello.s`.
+3. **Assembling.** The assembler turns the assembly text into machine code bytes in an **object file**, `hello.o`. It has your code, but the call to `printf` still points nowhere. `gcc -c hello.c` stops here.
+4. **Linking.** The linker joins your object files with the C library, where `printf` actually lives, fixes up every call and address, and writes the **executable** `hello`. An "undefined reference" error comes from this step: something was declared but never defined anywhere the linker could find.
 
-That one `gcc` command really runs four tools in a row. Pick a step to see what goes in, what comes out and the command that stops right after it.
+When you type `./hello`, the operating system's **loader** maps the executable into memory, connects it to the shared C library, and calls `main`. When `main` returns, the exit status goes back to the shell, where `echo $?` shows it (on Windows, `echo %errorlevel%`).
+
+<Callout kind="core">A C program becomes an executable in four steps: the preprocessor pastes in headers and expands macros, the compiler turns C into assembly, the assembler turns assembly into machine code, and the linker joins your code with the library code it calls. Core 1 and Core 2 open each step up in detail.</Callout>
+
+### Watch the build, one step at a time
+
+Pick a step to see what goes in, what comes out and the command that stops right after it.
 
 <div class="pipe"></div>
 
-## Mistakes everyone makes
+### Flags worth knowing on day one
 
-- Writing `void main()`. Standard C requires `main` to return `int`.
-- Forgetting `\n`, so your shell prompt ends up glued to the output.
-- Ignoring warnings. In C, a warning is often a real bug that happens to compile.
-- Running `hello` instead of `./hello` on Linux and macOS. The shell doesn't look in the current folder unless you say so.
+- `-Wall -Wextra`: turn on the most useful warnings. Despite its name, `-Wall` isn't all of them.
+- `-std=c17` or `-std=c++23`: choose the language version, so your code doesn't depend on a compiler's default.
+- `-o name`: name the output file. Without it you get `a.out` on Linux and macOS.
+- `-g`: include debugging information, so a debugger can show your source lines.
+- `-O2`: optimise. Programs run much faster; debugging gets a little harder.
+- `-Werror`: treat every warning as an error. Many projects use it in their automated builds.
+- `-fsanitize=address,undefined`: add run-time checks that catch memory and arithmetic bugs as they happen. Foundations 9 shows them in action.
 
-## Check yourself
+### Errors and warnings
 
-<div class="quiz" data-q="hello"></div>
+An **error** means the compiler couldn't make sense of the program, and it stops. A **warning** means the program is valid C but the compiler thinks it probably doesn't do what you meant, and it carries on. Read every message from the top: one missing semicolon or brace can cause a screen of errors after it, and fixing the first often clears the rest. Each message names the file, line and column, as in `hello.c:4:5: error: expected ';' before 'return'`.
 
-## Exercises
+## <span class="sec-tag">The code</span>First programs
 
-### 1. Count what the preprocessor made
-
-Run `gcc -E hello.c | wc -l` to count the lines the preprocessor produced from your 6-line file.
-
-<details>
-<summary>Show the answer</summary>
-
-Several hundred lines on Linux with glibc, and more with other C libraries. Nearly all of it is declarations from `stdio.h` and the headers it includes.
-
-</details>
-
-### 2. Take the include away
-
-Delete the `#include` line, build with `-Wall`, and read the message. Then put it back.
-
-<details>
-<summary>Show the answer</summary>
-
-Recent compilers stop with an error about an implicit declaration of `printf`; older ones only warn. Either way, the include is what tells the compiler that `printf` exists and what arguments it takes.
-
-</details>
-
-### 3. Change the exit status
-
-Change `return 0;` to `return 42;`, rebuild, run, and print `$?`.
-
-<details>
-<summary>Show the answer</summary>
-
-The shell prints `42`. Scripts use this exit status to tell whether a program succeeded.
-
-</details>
-
-### 4. Print two values
-
-Print a name and an age on two lines with a single `printf`, using `%s` and `%d`.
-
-<details>
-<summary>Show a solution</summary>
+<Run title="1. Hello, World">
 
 ```c
 #include <stdio.h>
 
 int main(void) {
-    const char *name = "Ada";
-    int age = 20;
-    printf("%s\n%d\n", name, age);
+    printf("Hello, World!\n");
     return 0;
 }
 ```
 
+```text
+Hello, World!
+```
+
+</Run>
+
+Press **Run it** to compile and run it on Compiler Explorer. **Edit** lets you change the program first: try removing the `\n`, or the semicolon after `printf(...)`, and read what the compiler says.
+
+<Run title="2. printf and its format string">
+
+```c
+#include <stdio.h>
+
+// printf is "print formatted": the first argument is a format string, and each
+// % in it is replaced by the next argument, written the way the letter says.
+int main(void) {
+    const char *name = "Ada";
+    int year = 1843;
+    double pi = 3.14159265;
+
+    printf("Name: %s\n", name);              // %s: a string
+    printf("Year: %d\n", year);              // %d: an int, in decimal
+    printf("Pi:   %f\n", pi);                // %f: a double, 6 decimals by default
+    printf("Pi:   %.2f\n", pi);              // .2: only 2 decimals
+    printf("[%5d] [%-5d]\n", 42, 42);        // width 5, right then left aligned
+    printf("Tab\tseparated\tcolumns\n");     // \t is a tab character
+    printf("A quote: \" and a backslash: \\\n");
+    printf("100%% done\n");                  // %% prints one %
+    return 0;
+}
+```
+
+```text
+Name: Ada
+Year: 1843
+Pi:   3.141593
+Pi:   3.14
+[   42] [42   ]
+Tab	separated	columns
+A quote: " and a backslash: \
+100% done
+```
+
+</Run>
+
+`printf` prints its first argument, the **format string**, and replaces each `%` code in it with the next argument. The letter says how: `%d` for an `int`, `%f` for a `double`, `%s` for a string. Numbers between `%` and the letter set the width and the precision. Inside a string, a backslash starts an escape sequence: `\n` newline, `\t` tab, `\"` a quote and `\\` a backslash. The format string and the arguments must match; `printf("%d", 3.5)` is a bug that the compiler warns about with `-Wall`, because `printf` can't check the types itself.
+
+<Run title="3. Three bugs the compiler warns about" check="nowarn">
+
+```c
+#include <stdio.h>
+
+// This compiles, but it has three mistakes. The compiler warns about each one
+// because the build uses -Wall -Wextra. Read the warnings, then the output.
+int main(void) {
+    int count = 3;
+    int unused = 7;                          // warning: unused variable
+    unsigned limit = 2;
+
+    if (count = 5)                           // warning: = is assignment, not ==
+        printf("count is 5?\n");
+
+    int below = -1;
+    if (below < limit)                       // warning: signed vs unsigned
+        printf("-1 is less than 2\n");
+    else
+        printf("-1 is NOT less than 2 (it became a huge unsigned number)\n");
+
+    printf("count is now %d\n", count);
+    return 0;
+}
+```
+
+```text
+count is 5?
+-1 is NOT less than 2 (it became a huge unsigned number)
+count is now 5
+```
+
+</Run>
+
+This program compiles and runs, and every line of output is wrong. The warnings above the output explain why. `if (count = 5)` assigns 5 and then tests it, which is always true; comparison is `==`. `below < limit` compares a signed `int` with an `unsigned`, so C converts -1 to unsigned first, where it becomes 4,294,967,295. And `unused` is harmless but usually means you meant to use it. None of these is an error in C, which is exactly why the warnings matter. Exercise 1 asks you to fix them.
+
+<Run title="4. The same greeting in C++" lang="cpp">
+
+```cpp
+#include <iostream>
+#include <string>
+
+// The same first program in C++. iostream replaces stdio.h, std::cout replaces
+// printf, and << sends each value to the output in turn. std::string is a real
+// string type that knows its own length.
+int main() {
+    std::string name = "World";
+    std::cout << "Hello, " << name << "!\n";
+    std::cout << "That greeting has " << name.size() + 8 << " characters.\n";
+    return 0;
+}
+```
+
+```text
+Hello, World!
+That greeting has 13 characters.
+```
+
+</Run>
+
+C++ grew out of C, and the C program above is also valid C++ (with `<cstdio>` as the preferred name for the header). Idiomatic C++ uses streams instead: `std::cout` is the standard output, and `<<` sends each value to it in turn, with the type worked out by the compiler, so there's no format string to get wrong. `std::string` is a string that manages its own memory and knows its length. The C++ track starts from here.
+
+## <span class="sec-tag">Build it</span>Hello, World from two compilers
+
+The project builds a Hello, World that reports which compiler made it. Every compiler defines a few **predefined macros**: `__GNUC__` in GCC, `__clang__` in Clang, `_MSC_VER` in MSVC, and `__STDC_VERSION__` for the C standard in use. The preprocessor's `#if` picks the lines that apply, so the program prints different text depending on which compiler built it.
+
+<Run title="Which compiler built me?" check="skip">
+
+```c
+#include <stdio.h>
+
+// The project: a Hello, World that reports which compiler built it. Every
+// compiler defines a few macros you can test with #if. __clang__ only exists in
+// Clang, _MSC_VER only in Microsoft's compiler, and __GNUC__ in GCC (Clang also
+// defines it, so check __clang__ first).
+int main(void) {
+    printf("Hello, World!\n\n");
+
+#if defined(__clang__)
+    printf("compiler:     Clang %d.%d.%d\n", __clang_major__, __clang_minor__, __clang_patchlevel__);
+#elif defined(__GNUC__)
+    printf("compiler:     GCC %d.%d.%d\n", __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
+#elif defined(_MSC_VER)
+    printf("compiler:     MSVC %d\n", _MSC_VER);
+#else
+    printf("compiler:     unknown\n");
+#endif
+
+#ifdef __STDC_VERSION__
+    printf("C standard:   %ldL\n", (long)__STDC_VERSION__);  // 201710L means C17
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    printf("target:       x86-64\n");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    printf("target:       ARM64\n");
+#endif
+    printf("pointer size: %zu bytes\n", sizeof(void *));
+    printf("int size:     %zu bytes\n", sizeof(int));
+    printf("long size:    %zu bytes\n", sizeof(long));
+#ifdef __OPTIMIZE__
+    printf("optimised:    yes\n");
+#else
+    printf("optimised:    no\n");
+#endif
+    return 0;
+}
+```
+
+```text
+Hello, World!
+
+compiler:     GCC 13.2.0
+C standard:   201710L
+target:       x86-64
+pointer size: 8 bytes
+int size:     4 bytes
+long size:    8 bytes
+optimised:    yes
+```
+
+</Run>
+
+The Run button uses GCC 13.2. To compare, press **Open in Compiler Explorer**, change the compiler in the drop-down to a recent Clang, and run it again. On a Linux machine with both installed, the two builds look like this:
+
+```console
+$ gcc -std=c17 -O2 -Wall -Wextra which.c -o which-gcc && ./which-gcc | sed -n 3p
+compiler:     GCC 13.3.0
+$ clang -std=c17 -O2 -Wall -Wextra which.c -o which-clang && ./which-clang | sed -n 3p
+compiler:     Clang 18.1.3
+```
+
+Things to notice:
+
+- Clang also defines `__GNUC__` so that code written for GCC builds with it, which is why the program tests `__clang__` first.
+- `201710L` is how C17 identifies itself. C11 is `201112L` and C23 is `202311L`.
+- The sizes are not fixed by the language. `long` is 8 bytes on 64-bit Linux and macOS but 4 bytes with MSVC on Windows, even on the same computer. Foundations 2 picks this up.
+- Build it once more without `-O2` and the last line changes to "optimised: no": `__OPTIMIZE__` is only defined when optimisation is on.
+
+Two more things to try on your own machine: `gcc -E hello.c | wc -l` counts what the preprocessor produced from your 6-line file, and `gcc -S hello.c` followed by `cat hello.s` shows the assembly, where your string and a call to `puts` (GCC replaces a `printf` with no `%` codes by the simpler `puts`) are easy to spot.
+
+## Check yourself
+
+<Quiz q={[
+  {q:"Which step of the build turns #include lines into the contents of the header?", o:["The preprocessor","The compiler","The assembler","The linker"], a:0, w:"The preprocessor handles every line that starts with #. It pastes the header in before the compiler proper sees the code."},
+  {q:"You get the message: undefined reference to 'print_report'. Which step reported it, and what does it mean?", o:["The preprocessor: a header is missing","The compiler: a syntax error","The linker: the function was declared or called but its definition was not found","The loader: the program is too large"], a:2, w:"The compiler accepts a call to any declared function. Only the linker, joining all the object files and libraries, discovers that no definition exists."},
+  {q:"What does return 0; at the end of main do?", o:["Prints 0","Ends the program and reports success to whoever started it","Frees all memory","Restarts main"], a:1, w:"The return value of main becomes the program's exit status. 0 means success, and shells and scripts can read it with echo $?."},
+  {q:"A program has if (x = 5) where the author meant to compare. What happens?", o:["It fails to compile","It compares x with 5","It assigns 5 to x and the condition is always true, and -Wall warns about it","It crashes"], a:2, w:"= is assignment. The value of the assignment is 5, which counts as true. It is valid C, so only a warning flags it."},
+  {q:"Why does every program on this site build with -Wall -Wextra?", o:["They make the program faster","They catch likely mistakes that are still valid C or C++","They are required by the standard","They make the program smaller"], a:1, w:"Many real bugs are legal code: assignment in a condition, signed and unsigned comparison, unused results. Warnings point them out at no cost."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Clear the warnings
+
+Fix program 3 so that it builds with no warnings and prints what its messages claim.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Program 3, fixed">
+
+```c
+#include <stdio.h>
+
+// The program from 3, fixed. It now builds with no warnings at all.
+int main(void) {
+    int count = 3;                           // the unused variable is gone
+    unsigned limit = 2;
+
+    if (count == 5)                          // == compares, = would assign
+        printf("count is 5?\n");
+
+    int below = -1;
+    if (below < (int)limit)                  // compare as signed ints on purpose
+        printf("-1 is less than 2\n");
+    else
+        printf("-1 is NOT less than 2\n");
+
+    printf("count is now %d\n", count);
+    return 0;
+}
+```
+
+```text
+-1 is less than 2
+count is now 3
+```
+
+</Run>
+
+The unused variable is gone, the assignment became a comparison, and the comparison of `below` with `limit` now converts `limit` to `int` on purpose, so -1 stays -1. The cast says to the reader and the compiler that you thought about the types. Another fix is to make `limit` an `int` in the first place, which is usually better: use unsigned types for bit patterns and sizes, and plain `int` for ordinary counting.
+
 </details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A receipt
+
+Print a small receipt with three items, a quantity and a price for each, and a total, with the columns lined up. Use only `printf`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Lined-up columns with printf widths">
+
+```c
+#include <stdio.h>
+
+// A receipt with lined-up columns. %-12s pads a string to 12 characters on the
+// right, %3d pads a number to 3 characters on the left, and %8.2f prints a
+// double in 8 characters with 2 decimals.
+int main(void) {
+    printf("%-12s %3s %8s\n", "item", "qty", "price");
+    printf("%-12s %3d %8.2f\n", "notebook", 2, 3.50);
+    printf("%-12s %3d %8.2f\n", "pen", 10, 0.75);
+    printf("%-12s %3d %8.2f\n", "backpack", 1, 24.99);
+    printf("%-12s %3s %8.2f\n", "total", "", 2 * 3.50 + 10 * 0.75 + 24.99);
+    return 0;
+}
+```
+
+```text
+item         qty    price
+notebook       2     3.50
+pen           10     0.75
+backpack       1    24.99
+total               39.49
+```
+
+</Run>
+
+A number between `%` and the letter is the minimum width: the value is padded with spaces to fill it. A minus sign pads on the right instead, which lines text up on the left. `%8.2f` means 8 characters wide with 2 digits after the point, so all the prices line up on the decimal point. The total row passes an empty string `""` for the quantity column so its spacing matches the other rows.
+
+</details>
+
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>One file, two languages
+
+Write one source file that builds as C and as C++ and says which language it was built as, with the language version.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="C or C++?">
+
+```c
+#include <stdio.h>
+
+// One file that is valid C and valid C++. Every C++ compiler defines
+// __cplusplus; a C compiler doesn't, but defines __STDC_VERSION__ instead.
+int main(void) {
+#ifdef __cplusplus
+    printf("Hello from C++, version %ldL\n", (long)__cplusplus);
+#else
+    printf("Hello from C, version %ldL\n", (long)__STDC_VERSION__);
+#endif
+    return 0;
+}
+```
+
+```text
+Hello from C, version 201710L
+```
+
+</Run>
+
+Every C++ compiler defines `__cplusplus`, and a C compiler never does, so `#ifdef __cplusplus` picks the right line. The Run button builds it as C. Build it as C++ with `g++ -x c++ -std=c++23 both.c` (the `-x c++` tells g++ to treat a `.c` file as C++), and it prints `Hello from C++, version 202100L` with GCC 13, which is how GCC 13 labels its C++23 mode until the standard's final number, `202302L`, is adopted. Real headers use this same test to share one file between C and C++, often to wrap their declarations in `extern "C"`, which Core 2 explains.
+
+</details>
+
+</div>
