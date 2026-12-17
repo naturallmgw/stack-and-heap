@@ -147,6 +147,8 @@ This pattern, where a stack object owns heap memory and frees it in its destruct
 <Run title="1. Where each kind of variable lives">
 
 ```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -190,7 +192,10 @@ int main(void) {
     where("zeroed (global, .bss)", &zeroed);
     where("*heap (malloc)", heap);
     where("local (inside main)", &local);
-    where("printf (in a shared library)", (void *)printf);
+    // The real printf, inside the C library. Writing just printf could give a
+    // small stub in our own code instead (Core 2 explains why), so ask the
+    // dynamic linker for the next definition after this program's own.
+    where("printf (in a shared library)", dlsym(RTLD_NEXT, "printf"));
 
     // Sort the six addresses and print the regions from low to high.
     struct region { const char *name; uintptr_t a; } r[] = {
@@ -225,7 +230,7 @@ low to high: text rodata data bss heap stack
 
 </Run>
 
-`where` reads `/proc/self/maps` line by line and prints the one mapping whose range holds the address. The code is in an `r-xp` mapping of the program file, the string literal in an `r--p` one, and both globals in the `rw-p` part; `.data` and `.bss` share a page here because both are small. The heap and the stack are anonymous mappings named by the kernel, and `printf` lives in the C library's executable mapping. The last line sorts the six addresses and shows the classic order. Run it again: the addresses change, the order doesn't.
+`where` reads `/proc/self/maps` line by line and prints the one mapping whose range holds the address. The code is in an `r-xp` mapping of the program file, the string literal in an `r--p` one, and both globals in the `rw-p` part; `.data` and `.bss` share a page here because both are small. The heap and the stack are anonymous mappings named by the kernel, and `printf` lives in the C library's executable mapping. The program asks for it with `dlsym(RTLD_NEXT, "printf")` rather than writing `printf`: in a program built without PIE, as Compiler Explorer builds it, the plain name gives the address of a small stub in the program's own code, the PLT entry from Core 2, so that every file agrees on one address for the function. The last line sorts the six addresses and shows the classic order. Run it again: the addresses change, the order doesn't.
 
 <Run title="2. Read-only literals and the free .bss">
 
@@ -367,7 +372,8 @@ first byte of page 30: segmentation fault, caught
 <Run title="4. ASLR: what moves between runs" check="skip">
 
 ```c
-#define _DEFAULT_SOURCE
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -385,7 +391,7 @@ static void report(void) {                // what each run prints
     int local;
     void *heap = malloc(16);
     printf("%lx %lx %lx %lx %lx\n", (unsigned long)(void *)report, (unsigned long)&global,
-           (unsigned long)heap, (unsigned long)&local, (unsigned long)(void *)printf);
+           (unsigned long)heap, (unsigned long)&local, (unsigned long)dlsym(RTLD_NEXT, "printf"));
     free(heap);
 }
 
@@ -458,6 +464,8 @@ The project turns `/proc/self/maps` into something you can read at a glance. Eac
 <Run title="5. Project: a readable map of this process" check="skip">
 
 ```c
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -488,7 +496,7 @@ int main(void) {
         {"main", (uintptr_t)main},       {"table", (uintptr_t)table},
         {"initialised", (uintptr_t)&initialised}, {"zeroed", (uintptr_t)&zeroed},
         {"small", (uintptr_t)small},     {"large", (uintptr_t)large},
-        {"local", (uintptr_t)&local},    {"printf", (uintptr_t)printf},
+        {"local", (uintptr_t)&local},    {"printf", (uintptr_t)dlsym(RTLD_NEXT, "printf")},
     };
     int nprobes = sizeof probes / sizeof probes[0];
 
@@ -530,33 +538,38 @@ start          perm       size  what                   holds
 00000000402000 r--p       4 KB  output.s               table
 00000000403000 r--p       4 KB  output.s
 00000000404000 rw-p       4 KB  output.s               initialised zeroed
-00000039e10000 rw-p     132 KB  [heap]                 small
-007f4771c00000 r--p     160 KB  libc.so.6
-007f4771c28000 r-xp    1572 KB  libc.so.6              printf
-007f4771db1000 r--p     316 KB  libc.so.6
-007f4771e00000 r--p      16 KB  libc.so.6
-007f4771e04000 rw-p       8 KB  libc.so.6
-007f4771e06000 rw-p      52 KB  (anonymous)
-007f4771e85000 rw-p    1040 KB  (anonymous)            large
-007f4771f94000 rw-p       8 KB  (anonymous)
-007f4771f96000 r--p      16 KB  [vvar]
-007f4771f9a000 r--p       8 KB  [vvar_vclock]
-007f4771f9c000 r-xp       8 KB  [vdso]
-007f4771f9e000 r--p       4 KB  ld-linux-x86-64.so.2
-007f4771f9f000 r-xp     172 KB  ld-linux-x86-64.so.2
-007f4771fca000 r--p      40 KB  ld-linux-x86-64.so.2
-007f4771fd4000 r--p       8 KB  ld-linux-x86-64.so.2
-007f4771fd6000 rw-p       8 KB  ld-linux-x86-64.so.2
-007ffe24d70000 rw-p     160 KB  [stack]                local
+0000002b5fa000 rw-p     132 KB  [heap]                 small
+0070a570e00000 r--p     160 KB  libc.so.6
+0070a570e28000 r-xp    1568 KB  libc.so.6              printf
+0070a570fb0000 r--p     316 KB  libc.so.6
+0070a570fff000 r--p      16 KB  libc.so.6
+0070a571003000 rw-p       8 KB  libc.so.6
+0070a571005000 rw-p      52 KB  (anonymous)
+0070a57103c000 rw-p    1040 KB  (anonymous)            large
+0070a571140000 r--p      64 KB  libm.so.6
+0070a571150000 r-xp     508 KB  libm.so.6
+0070a5711cf000 r--p     352 KB  libm.so.6
+0070a571227000 r--p       4 KB  libm.so.6
+0070a571228000 rw-p       4 KB  libm.so.6
+0070a571229000 rw-p       8 KB  (anonymous)
+0070a57122b000 r--p      16 KB  [vvar]
+0070a57122f000 r--p       8 KB  [vvar_vclock]
+0070a571231000 r-xp       8 KB  [vdso]
+0070a571233000 r--p       4 KB  ld-linux-x86-64.so.2
+0070a571234000 r-xp     172 KB  ld-linux-x86-64.so.2
+0070a57125f000 r--p      40 KB  ld-linux-x86-64.so.2
+0070a571269000 r--p       8 KB  ld-linux-x86-64.so.2
+0070a57126b000 rw-p       8 KB  ld-linux-x86-64.so.2
+007ffe25d71000 rw-p     132 KB  [stack]                local
 ffffffffff600000 --xp       4 KB  [vsyscall]
 
-24 mappings, 3752 KB of address space: 1412 KB writable, 1760 KB executable
+29 mappings, 4652 KB of address space: 1388 KB writable, 2264 KB executable
 mappings that are both writable and executable: 0
 ```
 
 </Run>
 
-Read it from the top. The program file comes first, cut into pages with different permissions: headers `r--p`, code `r-xp`, constants `r--p`, then `rw-p` for `.data` and `.bss`. The heap follows, then a big gap, then the 1 MB block, the C library in the same four permission sets, a few anonymous mappings the library uses, the kernel's `[vvar]` and `[vdso]`, the dynamic loader `ld-linux`, and finally the stack. The executable mappings add up to far more than the program's own code, almost all of it the C library, and the writable total is mostly the 1 MB block and the stack reserve. No mapping is both writable and executable. Your addresses will differ on every run, and on your own machine the program will sit near 0x55… or 0x56… instead of 0x400000 if it is built as PIE.
+Read it from the top. The program file comes first, cut into pages with different permissions: headers `r--p`, code `r-xp`, constants `r--p`, then `rw-p` for `.data` and `.bss`. The heap follows, then a huge gap, then the mmap area: the C library in the same four permission sets, an anonymous mapping the library uses, the 1 MB block in an anonymous mapping of its own, the maths library that Compiler Explorer links in, the kernel's `[vvar]` and `[vdso]`, the dynamic loader `ld-linux`, and finally, far above, the stack. The executable mappings add up to far more than the program's own 4 KB of code, almost all of it the two libraries, and the writable total is mostly the 1 MB block, the heap and the stack. No mapping is both writable and executable. Your addresses will differ on every run, and on your own machine the program will sit near 0x55… or 0x56… instead of 0x400000 if it is built as PIE.
 
 Things to try: allocate a 200 KB and a 100 KB block and see which one gets its own mapping; start a thread with `pthread_create` and find its stack and guard page; `mmap` a file and watch it appear with the file's name.
 
